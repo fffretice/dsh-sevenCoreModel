@@ -20,6 +20,8 @@ import { z } from 'zod';
 import { SENSITIVE_RE } from './sensitive.js';
 import { serializeModelData } from './qq-model-view.js';
 import { EMOTION_LABELS } from './sticker-semantics.js';
+// 2026-11-22：记忆检索带图的输出标记（和 memory-topics 的 readTopic 用同一套口径）。
+import { formatMediaMarker } from './memory-media.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -1033,10 +1035,19 @@ server.tool(
 );
 
 // ── 记忆主题层工具（只读，二代仿真模式；对应 bridge 的 /api/socialV2/memory-*） ──
+// 2026-11-21（review P0）：规则体检/安静自己/视觉工具不再跟 memoryTopics 共用一个闸门——
+// 关掉记忆主题会顺手把视觉和安静功能一起摘掉。下面这三个各有独立开关。
+const __visionToolsOn = cfg.socialV2?.tools?.vision !== false;
+const __quietSelfOn = cfg.socialV2?.tools?.quietSelf !== false;
+const __rulesCheckOn = cfg.socialV2?.tools?.rulesCheck !== false;
 // 三个工具共用一个开关 socialV2.tools.memoryTopics：它们是同一套「先看目录、再读正文、
 // 找不到就搜」的入口，分开开关只会让模型看到半套工具（有目录却读不到内容）。
 // 外层 if 在**注册期**就把工具整个摘掉（和本文件其它开关一致），关掉后连描述都不占 token。
 if (cfg.socialV2?.tools?.memoryTopics !== false) {
+
+
+
+
   server.tool(
     'qq_memory_topics',
     '列出你记忆里的主题（像目录一样）。每条含主题名、事实条数与最近日期；想知道某个主题的细节，再用 qq_memory_topic 读全文。',
@@ -1102,7 +1113,7 @@ if (cfg.socialV2?.tools?.memoryTopics !== false) {
 
   server.tool(
     'qq_memory_search',
-    '在所有记忆主题里搜关键词（只读），返回命中的主题和那一行事实。想找「以前是不是记过这件事」但记不清在哪个主题时用。',
+    '在所有记忆主题里搜关键词（只读），返回命中的主题和那一行事实。想找「以前是不是记过这件事」但记不清在哪个主题时用。带图的事实行尾会标 📎N张图（括号里是相册 id，可以用 qq_describe_image 看、qq_send_image 发）。',
     {
       key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
@@ -1122,7 +1133,8 @@ if (cfg.socialV2?.tools?.memoryTopics !== false) {
         if (!hits.length) return { content: [{ type: 'text', text: `没有找到包含「${String(q)}」的内容` }] };
         const lines = hits.map((hit) => {
           const topic = String(hit?.topic ?? '').trim() || '未命名';
-          return `- [${topic}] ${String(hit?.line ?? '').trim()}`;
+          // 2026-11-22：这条命中带图时补 ` 📎` 标记；没带图的行输出和以前逐字一致。
+          return `- [${topic}] ${String(hit?.line ?? '').trim()}${formatMediaMarker(hit?.media)}`;
         });
         return { content: [{ type: 'text', text: lines.join('\n') }] };
       } catch (error) {
@@ -1131,6 +1143,140 @@ if (cfg.socialV2?.tools?.memoryTopics !== false) {
     }
   );
 }
+
+  // 2026-11-21（review P0）：独立开关，不再跟 memoryTopics 共用闸门。
+  if (__visionToolsOn) {
+    // 2026-11-20：规则体检（只读）。让她自己看得见规则全貌和「多久没用」，
+    // 判断权给她——「这条还要不要留」由她答，执行（归档/删除）还是脚本做。
+    // 2026-11-21：她的视觉能力——描述图片/视频帧（本地 SmolVLM2，英文输出）。
+    server.tool(
+      'qq_describe_image',
+      '看一眼图片或视频截图，说说画面里是什么（只读）。收到图看不懂、或者想知道视频里在干嘛时用。也可以传 album:<id> 直接看相册里那张，或直接传 bili_watch 返回的封面/关键帧图片路径（一次最多 12 张）。',
+      {
+        key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
+        token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+        images: z.array(z.string()).describe('图片文件路径列表（最多 12 张）；也可以写 album:<id> 直接看相册里那张'),
+        question: z.string().optional().describe('想问什么（可选，默认「画面里是什么」）')
+      },
+      async ({ key, token, images, question }) => {
+        try {
+          const data = await agentApi('/api/socialV2/describe-image', {
+            method: 'POST',
+            headers: { 'x-agent-token': token, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ key, images, question: question || '' }),
+            timeoutMs: 130000
+          });
+          if (data?.ok !== true) {
+            return { content: [{ type: 'text', text: `看不了：${errorText(data?.error, '桥接未返回 ok')}` }], isError: true };
+          }
+          return { content: [{ type: 'text', text: `${data.text}\n（这是英文描述，你自己转述成中文就行。）` }] };
+        } catch (error) {
+          return { content: [{ type: 'text', text: `看不了：${error?.message ?? error}` }], isError: true };
+        }
+      }
+    );
+  }
+
+  // 2026-11-21（review P0）：独立开关，不再跟 memoryTopics 共用闸门。
+  if (__visionToolsOn) {
+    // 2026-11-21：描述 B 站视频画面（先 bili_watch 抽帧，再喂给本地视觉模型）。
+    server.tool(
+      'qq_describe_video',
+      '说说一个 B 站视频画面里到底在发生什么（只读）。需要用 bili_watch 抽过帧之后再用（debrief / frames / sheet 跑过一次即可）：读的是缓存帧目录里 manifest.files 登记的帧，兼容 fast-*.jpg。',
+      {
+        key: z.string().describe('会话 key'),
+        token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+        bv: z.string().describe('BV 号，如 BV1xx411c7mD'),
+        question: z.string().optional().describe('想问什么（可选）')
+      },
+      async ({ key, token, bv, question }) => {
+        try {
+          const data = await agentApi('/api/socialV2/describe-video', {
+            method: 'POST',
+            headers: { 'x-agent-token': token, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ key, bv, question: question || '' }),
+            timeoutMs: 130000
+          });
+          if (data?.ok !== true) {
+            return { content: [{ type: 'text', text: `看不了：${errorText(data?.error, '桥接未返回 ok')}` }], isError: true };
+          }
+          return { content: [{ type: 'text', text: `（看了 ${data.frames} 帧）\n${data.text}\n（英文描述，你自己转述成中文。）` }] };
+        } catch (error) {
+          return { content: [{ type: 'text', text: `看不了：${error?.message ?? error}` }], isError: true };
+        }
+      }
+    );
+  }
+
+  // 2026-11-21（review P0）：独立开关，不再跟 memoryTopics 共用闸门。
+  if (__quietSelfOn) {
+    // 2026-11-20：她自己决定「先不管群一会儿」。用不用、多久，她定。
+    server.tool(
+      'qq_quiet_self',
+      '想先不管群一会儿、去做自己的事时用。这段时间群里的普通消息不会叫你（@ 你和私聊照常）。多久你自己定。',
+      {
+        key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
+        token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+        minutes: z.number().describe('静音多少分钟（5-180，你自己定）')
+      },
+      async ({ key, token, minutes }) => {
+        try {
+          const data = await agentApi('/api/socialV2/quiet-self', {
+            method: 'POST',
+            headers: { 'x-agent-token': token, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ key, minutes }),
+            timeoutMs: 15000
+          });
+          if (data?.ok !== true) {
+            return { content: [{ type: 'text', text: `设置失败：${errorText(data?.error, '桥接未返回 ok')}` }], isError: true };
+          }
+          return { content: [{ type: 'text', text: `好，这 ${data.minutes} 分钟我先不管群里的普通消息（@ 你和私聊照常）。` }] };
+        } catch (error) {
+          return { content: [{ type: 'text', text: `设置失败：${error?.message ?? error}` }], isError: true };
+        }
+      }
+    );
+  }
+
+  // 2026-11-21（review P0）：独立开关，不再跟 memoryTopics 共用闸门。
+  if (__rulesCheckOn) {
+    server.tool(
+      'qq_rules_check',
+      '看看自己现在的规矩有哪些、总共多少字、哪几条很久没用过了（只读）。想知道「我有哪些规矩」「哪条好久没用了」时用。',
+      {
+        key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
+        token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）')
+      },
+      async ({ key, token }) => {
+        try {
+          const args = new URLSearchParams({ key });
+          const data = await agentApi(`/api/socialV2/rules-check?${args.toString()}`, {
+            headers: { 'x-agent-token': token },
+            timeoutMs: 15000
+          });
+          if (data?.ok !== true) {
+            return { content: [{ type: 'text', text: `查规则失败：${errorText(data?.error, '桥接未返回 ok')}` }], isError: true };
+          }
+          const sections = Array.isArray(data.sections) ? data.sections : [];
+          const stale = Array.isArray(data.stale) ? data.stale : [];
+          const lines = [`你现在的规矩：${data.chars} 字（上限 ${data.limit}），分 ${sections.length} 节`];
+          for (const sec of sections.slice(0, 12)) lines.push(`- ${sec.title}：${sec.items} 条`);
+          if (stale.length) {
+            lines.push('');
+            lines.push('很久没用过的（只是天数，不代表该删——要不要留你自己判断）：');
+            for (const it of stale.slice(0, 8)) lines.push(`- ${it.days} 天：${it.text}`);
+          } else {
+            lines.push('');
+            lines.push('没有特别久没用过的条目。');
+          }
+          return { content: [{ type: 'text', text: lines.join('\n') }] };
+        } catch (error) {
+          return { content: [{ type: 'text', text: `查规则失败：${error?.message ?? error}` }], isError: true };
+        }
+      }
+    );
+  }
+
 
 server.tool(
   'qq_slang_query',
@@ -1315,6 +1461,42 @@ server.tool(
         timeoutMs: 20000
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `翻相册失败：${error?.message ?? error}` }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_list_album',
+  '翻自己的相册，看看收过哪些图（只读）。每条有 id / 备注 / 谁发的 / 什么时候 / 文件还在不在；拿到 id 就能用 qq_describe_image 传 album:<id> 再看一眼。',
+  {
+    key: z.string().describe('会话 key'),
+    token: z.string().describe('会话令牌'),
+    limit: z.number().optional().describe('最多看几张，默认 20、上限 50')
+  },
+  async ({ key, token, limit }) => {
+    try {
+      const q = new URLSearchParams({ key });
+      if (limit != null) q.set('limit', String(limit));
+      const data = await agentApi(`/api/socialV2/album-list?${q.toString()}`, {
+        headers: { 'x-agent-token': token },
+        timeoutMs: 20000
+      });
+      const items = Array.isArray(data?.items) ? data.items : [];
+      if (!items.length) {
+        return { content: [{ type: 'text', text: '相册还是空的——收到带图的消息时用 qq_keep_photo 收进来。' }] };
+      }
+      const lines = items.map((it) => {
+        const id = String(it?.id ?? '');
+        const note = String(it?.note ?? '').trim() || '（没写备注）';
+        const from = String(it?.from ?? '').trim() || '来源未知';
+        const when = Number(it?.at) ? new Date(Number(it.at)).toLocaleString('zh-CN', { hour12: false }) : '时间未知';
+        const gone = it?.hasFile === true ? '' : '｜文件已丢失';
+        return `- ${id}｜${note}｜来自 ${from}｜${when}${gone}`;
+      });
+      const head = `相册里共 ${data?.total ?? items.length} 张，这里是最近 ${items.length} 张（看某张用 qq_describe_image 传 album:<id>）：`;
+      return { content: [{ type: 'text', text: `${head}\n${lines.join('\n')}` }] };
     } catch (error) {
       return { content: [{ type: 'text', text: `翻相册失败：${error?.message ?? error}` }], isError: true };
     }
@@ -1564,7 +1746,7 @@ server.tool(
 
 server.tool(
   'qq_leave_note',
-  '给助手留一句话，他不在线，事后才看到。适合：发现哪里不对（额度、工具、表情库）、想让他改个设置、报告 bug、想问一件事。不用道谢或客套，一句话说清楚就行；他很少马上回，重要的事可以多写一句。',
+  '给助手（PM/助手）留一句话，他不在线，事后才看到。适合：发现哪里不对（额度、工具、表情库）、想让他改个设置、报告 bug、想问一件事。不用道谢或客套，一句话说清楚就行；他很少马上回，重要的事可以多写一句。',
   {
     key: z.string().describe('会话 key'),
     token: z.string().describe('会话令牌'),

@@ -15,6 +15,8 @@ All local. No cloud account, no remote database:
 | Character | `surfcore/roles/*.md` | the personality and rules you wrote |
 | Memory card | `~/.dsh/surfcore/characters/<id>/` | what she remembers, the diary, Bilibili ledger |
 | Runtime state | `surfcore/state/` | emotion, drive, causal log, logs, conversation snapshots |
+| Experience state | `surfcore/state/experience/` | experience records (context windows), shadow preview, scene profiles, source registry — off by default |
+| Perception caches | `surfcore/state/voice-transcripts.json`, `surfcore/state/album/` | local voice transcripts and image album (media only, never shipped) |
 | Console token | `surfcore/state/console-token` | local console auth |
 
 `state/` contains **raw conversation content** (recent messages in `social-v2.json`, lines in `bridge.log`).

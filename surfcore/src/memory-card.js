@@ -51,6 +51,28 @@ export const INBOX_SEEN_KEEP = 5000;
 /** 容量告警阈值：80% / 90% / 100%（用户明确要求的三档）。 */
 export const MEMORY_CAPACITY_THRESHOLDS = Object.freeze([0.8, 0.9, 1.0]);
 
+// 2026-11-22（PM3 fix3 P1-1；fix5b 更新注释）：QQ inbox 里「带 media 指针」的记录，重要度保底下限。
+// 纯图记录的正文只有 `[图片]`（<6 字会 −12），群友单图算出来 importance=1——真实图片记忆不该
+// 因为正文短就被当成「信息量低」。16 的依据：普通群聊记录基础分是 8，带图记录给 16 有个基本权重，
+// 又低于主人权重（32/42 起步）和 pinned 门槛（60），不会反过来把主人记忆挤掉。
+// 2026-11-22（PM3 fix5b）：淘汰保护已经改由 MEDIA_RECORD_KEEP_MAX 独立上限负责——media 记录不再
+// 参与普通条数淘汰，importance 16 不再靠「满卡淘汰时排在普通记录之后」活下来（旧注释已过期）。
+// 这个下限保留是为了给带图记录一个合理的基础权重：清晰度、渲染排序、提示词展示都还看 importance。
+// 只给带 media 的行走下限，非 media 路径不受影响（也不是覆盖：本来更高的分保留）。
+export const MEMORY_MEDIA_MIN_IMPORTANCE = 16;
+
+// 2026-11-22（PM3 fix5）：带 media 记录（图片是证据）的独立条数上限。
+// 为什么需要：生产卡满 5000 条、每 10 分钟新增 40~60 条，media 记录 importance 保底只有 16，
+// 是卡面最低分——普通容量淘汰每 tick 都会先把这一批图当「最不重要」挤掉（实测批量 22 条后
+// 只活下 1 条 importance 48 的混排记录，纯图全灭）。所以普通淘汰必须跳过 media 记录，
+// 但图片证据也不能无限膨胀，在这里给它们一个单独、有界的上限。
+// 200 的依据：她两三周的看图量（每 10 分钟一批里实际带图的不多，一天十几张量级），
+// 足够让她记得最近见过什么，又不会让图片记录把 5000 条的卡越撑越满。
+// 2026-11-22（PM3 fix5b）：实际 keep = min(本常量, maxRecords-1)，与总卡上限联动（见 addMemoryRecord）；
+// prune 跳过 pinned / isInitial / 主人高分三类保护记录（和普通淘汰、每日衰减同口径），
+// 保护记录宁可让 media 暂时超过上限，也不能删掉锚点/主人记忆。淘汰同样调 memoryEvictHook 归档。
+export const MEDIA_RECORD_KEEP_MAX = 200;
+
 /** 清晰度阶梯：只允许按这个顺序一格一格地变。 */
 export const CLARITY_ORDER = Object.freeze(['vivid', 'clear', 'fuzzy', 'trace', 'forgotten']);
 export const CLARITY_LABEL = Object.freeze({
@@ -293,6 +315,15 @@ export function isRecapStatLine(text) {
   return RECAP_STAT_RE.test(String(text ?? ''));
 }
 
+// 2026-11-22（PM3 fix3 P2-2）：纯占位正文——整条正文只有一个或多个 `[图片]`/`[视频]` 占位符，
+// 没有任何实质文字。这种记录的信息全在 media 指针里，正文本身不可读；单独判「纯」是关键：
+// `[图片]看这个` 有正文，不算。提示词注入（memory-card）、主题行（memory-topics）、
+// 每日回顾（memory-digest）三处共用同一个口径，别各写一份正则。
+export const PURE_MEDIA_PLACEHOLDER_RE = /^(?:\[(?:图片|视频)\])+$/;
+export function isPureMediaPlaceholderText(text) {
+  return PURE_MEDIA_PLACEHOLDER_RE.test(String(text ?? '').trim());
+}
+
 // ── 2026-11-09（task-9 B2）：记录状态（Anthropic 文章「笔记要能核对、会过期」）──────
 // checked：原始 transcript / 引文核对通过的笔记；unconfirmed：二手笔记，待核对；
 // superseded：被新事实替代（保留不删，不进注入视图；完整卡可查）。
@@ -527,6 +558,9 @@ function normalizeRecord(item) {
     isInitial: raw.isInitial === true,
     firstMet: raw.firstMet === true,
     mergedFrom: asArray(raw.mergedFrom).map(String).slice(0, 20),
+    // 2026-11-22（review P0）：这个白名单不写 media，读盘时就把 media 全抹掉了——
+    // 结果是「存得进去、一个周期就没了」。所有新字段都必须在这里显式带出来。
+    media: normalizeMedia(raw.media),
   };
 }
 
@@ -637,12 +671,29 @@ export function refreshInitialState(card, now = Date.now()) {
 }
 
 /**
+ * 2026-11-22（PM3 fix4b P0，rev5）：给 designateFirstMeeting / mergeMemories 内部 addMemoryRecord
+ * 用的 config。这两处原来传 `{}` → normalize 后 maxRecords 走默认 600，5000 条的满卡上只要触发
+ * 一次「合并记忆」或「多选初次相遇」，addMemoryRecord 的容量淘汰会按 600 这条线大幅误裁
+ * （pinned / isInitial / 高分 owner 不动，生产卡只读副本实测 5000 条 → 只剩 1841/1840 条，
+ * 无关记录丢 3158 条；今天 PM2 测试误裁 3160 条就是这个根因）。
+ * 两道保险：
+ *   ① 透传调用方的真实 config（插件侧 applyMemoryCardAction 有 memoryCardConfig()，必须传进来）；
+ *   ② 淘汰上限绝不低于「当前卡面 + 1」——即使将来又有人漏传 config，一次合并也只会多 1 条临时记录，
+ *      不会把卡裁小。合并/多选随后会移除被合并的原记录（净收缩 ≥1 条），卡面不会停在超限态。
+ */
+function firstMeetingAddConfig(card, config = {}) {
+  const cfg = normalizeMemoryCardConfig(config);
+  const current = Array.isArray(card?.records) ? card.records.length : 0;
+  return { ...cfg, maxRecords: Math.max(Number(cfg.maxRecords) || 0, current + 1) };
+}
+
+/**
  * 管理员指定「和主人初次相遇」：
  *   · 选 1 条 → 把那条标成初次相遇；
  *   · 选多条 → 合并成一个「事件」记忆（原记录会从衰减卡移除，但全量卡已保留）。
  * 只能选主人的互动；调用方负责在删除前把这些记录归档到全量卡。
  */
-export function designateFirstMeeting(card, ids, { now = Date.now() } = {}) {
+export function designateFirstMeeting(card, ids, { now = Date.now(), config = {} } = {}) {
   const wanted = [...new Set(asArray(ids).map(String).filter(Boolean))].slice(0, 20);
   if (!wanted.length) return { ok: false, error: '至少选一条记忆' };
   const selected = wanted.map((id) => card.records.find((record) => record.id === id)).filter(Boolean);
@@ -694,7 +745,7 @@ export function designateFirstMeeting(card, ids, { now = Date.now() } = {}) {
       createdAt: firstAt,
       lastSeenAt: lastAt,
       manual: true,
-    }, {}, now);
+    }, firstMeetingAddConfig(card, config), now);
     if (!result.record) return { ok: false, error: '合并失败：内容为空' };
     event = result.record;
     event.mergedFrom = selected.map((record) => record.id);
@@ -721,7 +772,7 @@ export function designateFirstMeeting(card, ids, { now = Date.now() } = {}) {
  * - 合并事件默认置顶（pinned=true），方便用户之后管理；可传 pinned=false 取消；
  * - 不选「初次相遇」记录：合并它会留下失效的 meta，必须先恢复自动。
  */
-export function mergeMemories(card, ids, { title = '', pinned = true, now = Date.now() } = {}) {
+export function mergeMemories(card, ids, { title = '', pinned = true, now = Date.now(), config = {} } = {}) {
   const wanted = [...new Set(asArray(ids).map(String).filter(Boolean))].slice(0, 50);
   if (wanted.length < 2) return { ok: false, error: '至少选 2 条记忆才能合并成事件' };
   const selected = wanted.map((id) => card.records.find((record) => record.id === id)).filter(Boolean);
@@ -768,7 +819,7 @@ export function mergeMemories(card, ids, { title = '', pinned = true, now = Date
     lastSeenAt: lastAt,
     manual: true,
     pinned,
-  }, {}, now);
+  }, firstMeetingAddConfig(card, config), now);
   if (!result.record) return { ok: false, error: '合并失败：内容为空' };
   const event = result.record;
   event.kind = 'event';
@@ -1276,6 +1327,19 @@ export function scoreMemory(input = {}, config = {}) {
     importance = Number(input.manualImportance);
     reasons.push('手动设定');
   }
+  // 2026-11-22（PM3 fix3 P1-1）：重要度下限（调用方给的保底，不是覆盖）。
+  // 起因：满卡（生产 5000/5000）时 addMemoryRecord 按 importance 升序淘汰，群友单图纯消息
+  // 正文只有 `[图片]`（<6 字 −12）→ 重要度 1，写进去当场又被自己挤掉，media 记忆永远 0 条。
+  // 2026-11-22（PM3 fix5b）：media 记录已不参与普通淘汰（改由 MEDIA_RECORD_KEEP_MAX 独立上限管），
+  // 这个下限现在只负责给带图记录一个合理基础权重（清晰度/排序/展示），不再是防淘汰的关键。
+  // 加下限而不是把 media 塞进 manualImportance：主人/引用她这类本来分更高的记录不该被压到保底值。
+  if (Number.isFinite(Number(input.minImportance))) {
+    const floor = Math.round(clamp(Number(input.minImportance), 1, 100));
+    if (importance < floor) {
+      importance = floor;
+      reasons.push('重要度下限');
+    }
+  }
 
   let kind = 'event';
   if (isFirst) kind = 'first';
@@ -1309,6 +1373,54 @@ export function scoreMemory(input = {}, config = {}) {
     scope: input.scope ?? (source.startsWith('qq') ? 'qq' : (source.startsWith('bili') ? 'bili' : 'shared')),
     platform: input.platform ?? SOURCE_PLATFORM[source] ?? 'shared',
   };
+}
+
+// 2026-11-22：媒体指针的归一化。不校验文件是否存在（写入时可能还没落盘），
+// 只在读取时判断能不能用。
+// 2026-11-22（PM3 fix P1-1）：mediaIndex = 这条消息 `msg.media` 里的位置下标（0 起）。
+// messageId 只到「消息级」，没有 mediaIndex 就分不出同一条消息的几张图（相册反查/去重都用它）。
+// 老数据没有这个字段，缺省 0 = 当时只存了第 1 张。其余上限不变（4 条 / path·url 500 /
+// albumId·messageId 64 / desc 200）。
+function normalizeMedia(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((m) => {
+      if (!m || typeof m !== 'object') return null;
+      // 2026-11-22（PM3 fix3b P2-4）：kind 缺省按 image（和 memory-media.js projectMediaList 的
+      // `String(raw.kind || 'image')` 同口径）——bridge 写指针时总会带 kind（bridge.js:2231/2243），
+      // 缺省只影响手工/历史数据；不补这个缺省，`{ messageId }` 这种「有有效指针但没 kind」的
+      // 指针会在归一化时被整条丢掉，ingest 放行门就变成「有指针却不造记录」。
+      const kind = String(m.kind || 'image').toLowerCase();
+      // 2026-11-22（review P2）：canonical media 里还有 sticker/face，别把表情包指针丢掉。
+      if (!['image', 'video', 'audio', 'file', 'sticker', 'face'].includes(kind)) return null;
+      const path = String(m.path || '').slice(0, 500);
+      const albumId = String(m.albumId || '').slice(0, 64);
+      const messageId = String(m.messageId || '').slice(0, 64);
+      const desc = String(m.desc || m.summary || '').slice(0, 200);
+      const url = String(m.url || '').slice(0, 500);
+      // 2026-11-22（PM3 fix3 P1-2）：位置下标不夹上界。一条消息里的表情/face 也占位置，
+      // 表情排在图片前面时图片下标就是 1..4（消息可以带 9 图）——原来夹成 0..3 会把第 4 张
+      // 夹成 3、和前一图撞号，读侧按签名去重后那张图静默消失。
+      // 「单条最多 4 个指针」是数组长度上限（下面 .slice(0,4)），不是下标上限。
+      const index = Number(m.mediaIndex);
+      const mediaIndex = Number.isInteger(index) && index >= 0 ? index : 0;
+      // 2026-11-22（review P0）：原来只认 path/albumId/url，bridge 那边只给 messageId，
+      // 于是所有指针都被判空丢掉了——media 恒为 []。messageId 也是有效指针。
+      if (!path && !albumId && !url && !messageId) return null;
+      return { kind, path, albumId, messageId, mediaIndex, desc, url };
+    })
+    .filter(Boolean)
+    .slice(0, 4);
+}
+
+/**
+ * media 指纹：`messageId#mediaIndex` 逗号拼接。用于「同一句话是不是同一件事」的判断——
+ * 同一个人同一天连发 3 张纯图，文本都是 `[图片]`，只有媒体指纹能区分。
+ * 缺字段时用空串/0，和 normalizeMedia 的缺省口径一致。
+ */
+function mediaFingerprint(media) {
+  if (!Array.isArray(media) || !media.length) return '';
+  return media.map((m) => `${m?.messageId ?? ''}#${m?.mediaIndex ?? 0}`).join(',');
 }
 
 function makeRecord(input, config, now) {
@@ -1345,6 +1457,10 @@ function makeRecord(input, config, now) {
     private: input.private === true,
     manual: input.manual === true,
     sensitive: input.sensitive === true || SENSITIVE_TOPIC_RE.test(`${cleanTitle} ${cleanText}`),
+    // 2026-11-22：带媒体（图片）的记忆——她「记得」某张图时才拿得出来。
+    // media 是一个数组：[{ kind:'image', path:本地路径, albumId:相册id, desc:当时看到/说了什么 }]
+    // 只存指针不存 base64（5000 条记录塞不下图）；图本体在 state/album 或缓存目录。
+    media: normalizeMedia(input.media),
     // 全量卡归档标记：有值 = 已追加进 memory-card-full.jsonl，维护器不再重复归档。
     fullArchivedAt: String(input.fullArchivedAt ?? ''),
     botReply: String(input.botReply ?? '').slice(0, 600),
@@ -1377,10 +1493,22 @@ function findDuplicate(card, record) {
   }
   const windowMs = 2 * DAY_MS;
   const created = timeOf(record.createdAt, Date.now());
-  return card.records.find((item) => item.source === record.source
-    && item.speaker === record.speaker
-    && item.text === record.text
-    && Math.abs(timeOf(item.createdAt, created) - created) <= windowMs) ?? null;
+  const recordMediaKey = mediaFingerprint(record.media);
+  return card.records.find((item) => {
+    if (item.source !== record.source) return false;
+    if (item.speaker !== record.speaker) return false;
+    if (item.text !== record.text) return false;
+    if (Math.abs(timeOf(item.createdAt, created) - created) > windowMs) return false;
+    // 2026-11-22（PM3 fix P0-2）：文本相同不等于同一件事——同一个人同一天连发 3 张纯图，
+    // text 都是 `[图片]`，只按 source/speaker/text 去重会把 3 张塌成 1 条（P0-2 修好 ingest
+    // 后仍会丢 2 张）。两边都带 media 时再比一次媒体指纹；没有 media 的老路径不加任何条件，
+    // 旧行为（同文同日合并）逐字保持。
+    if (recordMediaKey) {
+      const itemMediaKey = mediaFingerprint(item.media);
+      if (itemMediaKey && itemMediaKey !== recordMediaKey) return false;
+    }
+    return true;
+  }) ?? null;
 }
 
 /** 加入一条记录；重复的只刷新 lastSeenAt，不重复占容量。 */
@@ -1392,6 +1520,22 @@ export function addMemoryRecord(card, input, config = {}, now = Date.now()) {
   if (duplicate) {
     duplicate.lastSeenAt = iso(now);
     duplicate.recallCount = Math.min(999, (Number(duplicate.recallCount) || 0) + 1);
+    // 2026-11-22（review P2）：同一句话第二次带图（例如同一个梗图重发），
+    // 新图的指针要并进来，不能因为文本重复就丢掉。
+    try {
+      const add = normalizeMedia(record.media);
+      if (add.length) {
+        // 2026-11-22（PM3 fix P1-1）：签名带 mediaIndex，同一条消息的第 2 张图不会被当成重复丢掉。
+        const keyOf = (x) => `${x.kind}|${x.albumId}|${x.messageId}|${x.path}|${x.mediaIndex ?? ''}`;
+        const have = new Set((duplicate.media || []).map(keyOf));
+        const merged = [...(duplicate.media || [])];
+        for (const m of add) {
+          const k = keyOf(m);
+          if (!have.has(k)) { merged.push(m); have.add(k); }
+        }
+        duplicate.media = merged.slice(0, 4);
+      }
+    } catch {}
     card.updatedAt = iso(now);
     return { added: false, record: duplicate };
   }
@@ -1401,12 +1545,61 @@ export function addMemoryRecord(card, input, config = {}, now = Date.now()) {
   // 条数上限：先丢最不重要、最老的（pinned / 主人重要记忆不动）。
   if (card.records.length > cfg.maxRecords) {
     const removable = card.records
+      // 2026-11-22（PM3 fix4 SPEC4-1）：刚插入的这条不参与本轮淘汰。原来满卡时按重要度升序
+      // 挑最低分，新 media 记录（importance 16）在「可淘汰记录全部 >16」的卡面上是唯一最低分
+      // → 写进去当场被自己挤掉，却仍返回 added:true（插件账本记成成功，静默丢图）。
+      // 排除自己后：卡里还有更低分的旧记录就先淘汰旧的；一条都不可淘汰时卡暂时 +1（容量告警在
+      // 维护器侧按 maxRecords 报），绝不吞掉刚写进来的这条。
+      .filter((item) => item.id !== record.id)
       .filter((item) => !item.pinned && !item.isInitial && !(item.tags.includes('owner') && item.importance >= cfg.minOwnerImportance))
+      // 2026-11-22（PM3 fix5）：带 media 指针的记录不参与普通条数淘汰。
+      // 满卡时它们 importance 保底只有 16、是全卡最低分，普通淘汰每 tick 都会先把先插入的图挤掉
+      // （同一批 60 条里，后面的 add 会把前面刚写进来的 media 记录当最低分淘汰，media 永远剩 0）。
+      // 它们改由下面的 MEDIA_RECORD_KEEP_MAX 单独封顶——图片是证据，不能被普通容量淘汰顺手丢掉。
+      .filter((item) => !(Array.isArray(item.media) && item.media.length))
       .sort((a, b) => (a.importance - b.importance) || (timeOf(a.createdAt, 0) - timeOf(b.createdAt, 0)));
     while (card.records.length > cfg.maxRecords && removable.length) {
       const victim = removable.shift();
       try { if (memoryEvictHook) memoryEvictHook(victim); } catch {}
       card.records = card.records.filter((item) => item.id !== victim.id);
+      card.stats.forgotten = (Number(card.stats.forgotten) || 0) + 1;
+    }
+  }
+  // 2026-11-22（PM3 fix5）：media 记录自己的上限（在普通条数淘汰之后单独 prune）。
+  // 普通淘汰已经跳过 media 记录，这里负责让图片证据有界：超过上限时只淘汰 createdAt 最旧的几条
+  // （新图优先留），淘汰同样调 memoryEvictHook 保持全量归档一致，并按普通淘汰的口径递增 stats.forgotten。
+  // 放在 if (card.records.length > cfg.maxRecords) 之外：即使没触发普通容量淘汰，media 也要封顶。
+  // 无 media 时 mediaRecords 为空、整段不执行，非 media 记录的行为与改前逐字一致。
+  // 2026-11-22（PM3 fix5b P1）：候选跳过三类保护记录（pinned / isInitial / 主人高分），和普通 trim、
+  // 每日衰减同口径——否则生产卡里那条唯一的 media（qq-owner/isInitial）攒到 200 条时会被 prune 删掉，
+  // 还会让 meta.firstMetRecordIds / firstOwnerRecordId 悬空。保护记录宁可让 media 暂时超过上限。
+  // 同时排除本轮刚插入的 record.id：它可能带着很旧的 createdAt（同 tick 补录），不能被自己 prune 掉。
+  // 上限与总卡上限联动（fix5b P2）：maxRecords 合法下限 100 时，media 单独留 200 会让卡面停在 201；
+  // keep = min(MEDIA_RECORD_KEEP_MAX, maxRecords-1)，给「本轮刚插入的那条」留一个位置。
+  const mediaRecords = card.records.filter((item) => Array.isArray(item.media) && item.media.length);
+  const mediaKeep = Math.min(MEDIA_RECORD_KEEP_MAX, Math.max(1, cfg.maxRecords - 1));
+  if (mediaRecords.length > mediaKeep) {
+    const isProtectedMedia = (item) => item.pinned === true || item.isInitial === true || ownerImportant(item, cfg);
+    const candidates = mediaRecords
+      .filter((item) => item.id !== record.id)
+      .filter((item) => !isProtectedMedia(item))
+      .sort((a, b) => timeOf(a.createdAt, 0) - timeOf(b.createdAt, 0));
+    // fix5b P2：按唯一 id 选受害者、逐个 hook + 精确删对象，保证 removed == hook 次数 == forgotten 增量。
+    // 原来用 Set 按 id 过滤：同一 id 的非 media 记录会被连带删掉，removed 会大于 hook/forgotten。
+    const needEvict = mediaRecords.length - mediaKeep;
+    const victims = [];
+    const seenVictimIds = new Set();
+    for (const item of candidates) {
+      if (victims.length >= needEvict) break;
+      if (seenVictimIds.has(item.id)) continue;
+      seenVictimIds.add(item.id);
+      victims.push(item);
+    }
+    for (const victim of victims) {
+      const index = card.records.indexOf(victim);
+      if (index === -1) continue;
+      try { if (memoryEvictHook) memoryEvictHook(victim); } catch {}
+      card.records.splice(index, 1);
       card.stats.forgotten = (Number(card.stats.forgotten) || 0) + 1;
     }
   }
@@ -1446,9 +1639,23 @@ export function ingestInboxLines(card, lines, config = {}, now = Date.now()) {
     try { item = JSON.parse(raw); } catch { continue; }
     if (!item || typeof item !== 'object') continue;
     const text = String(item.text ?? '').trim();
-    if (!text || text.startsWith('/') || /^\[(图片|表情|转发消息|拍一拍)\]/.test(text)) continue;
+    const itemMedia = Array.isArray(item.media) ? item.media : [];
+    // 2026-11-22（PM3 fix P0-2）：纯媒体消息的文本就是占位符（`[图片]`/`[表情]`/`[转发消息]`/
+    // `[拍一拍]`）。老规则把这类行整行丢掉，于是 bridge 写进来的图永远进不了记忆卡。
+    // 现在带有效 media 指针的占位行放行；没有有效指针的保持旧行为（纯图噪声不记忆）。
+    // 2026-11-22（PM3 fix3b P2-4）：放行门要的是「至少 1 个**归一化后还能落卡**的指针」，
+    // 不是「数组非空」（review3-bugs P2-4 原建议：normalizeMedia(item.media).length）。
+    // 空 messageId / 只有 desc / kind 不在白名单的指针，都会被 normalizeMedia 丢掉；只看数组长度
+    // 放行的话会造出 `media:[]` 的 `[图片]` 记录：正文没信息、图也调不出，还会按占位正文进提示词。
+    // 归一化后为空 = 当作「没有 media」走旧行为 continue（无 media 占位行本来也在这里 continue）。
+    if (!text || text.startsWith('/')
+      || (/^\[(图片|表情|转发消息|拍一拍)\]/.test(text) && normalizeMedia(itemMedia).length === 0)) continue;
     const at = timeOf(item.at, now);
-    const inboxKey = hash(`${dateOnly(at)}|${item.senderId ?? ''}|${text}`, 20);
+    // 2026-11-22（PM3 fix P0-2）：去重键带上媒体指纹。同一人同一天连发多张纯图时
+    // text 都是 `[图片]`，不带指纹只会记住每天第一张。没有 media 的行不加这一段，
+    // 去重键与旧口径逐字一致（inboxSeen 里已有的老 key 不失效）。
+    const mediaKey = itemMedia.length ? `|${mediaFingerprint(itemMedia)}` : '';
+    const inboxKey = hash(`${dateOnly(at)}|${item.senderId ?? ''}|${text}${mediaKey}`, 20);
     if (seen.has(inboxKey)) continue;
     seen.add(inboxKey);
 
@@ -1655,6 +1862,14 @@ export function ingestInboxLines(card, lines, config = {}, now = Date.now()) {
       groupId: item.groupId ?? '',
       private: isPrivate,
       conversationKey,
+      // 2026-11-22：这轮带着图，就把图的指针一起记下来——
+      // 以后她「记得」这张图时，才拿得出来（相册里有实图）。
+      media: Array.isArray(item.media) ? item.media : [],
+      // 2026-11-22（PM3 fix3 P1-1）：带图记录给保底重要度（不是覆盖：主人/引用她的更高分保留）。
+      // 满卡 5000/5000 时纯图记录 importance=1 会被当场淘汰，这条是让「群友发一张图」能落卡的关键。
+      // 2026-11-22（PM3 fix5b）：淘汰保护已改由 MEDIA_RECORD_KEEP_MAX 独立上限负责（media 不参与普通淘汰），
+      // 这里保留保底值是为了给带图记录合理的基础权重，不再承担「防被挤掉」的职责。
+      minImportance: itemMedia.length ? MEMORY_MEDIA_MIN_IMPORTANCE : undefined,
       tags: isOwner ? ['owner'] : [],
     }, cfg, now);
     if (result.added) {
@@ -1930,6 +2145,13 @@ function visibleFor(card, platform, cfg, { groupView = false, injectView = false
     // B2：已过期（superseded）的笔记也不进注入视图，完整卡仍保留。
     if (injectView && isRecapStatLine(record.text)) return false;
     if (injectView && record.status === 'superseded' && isNoteRecord(record)) return false;
+    // 2026-11-22（PM3 fix3 P2-2）：纯占位 + 带 media 的记录不进提示词渲染（卡里仍保留，检索照常可用）。
+    // 它们的信息全在 media 指针里，正文只是 `[图片]`/`[图片][图片]`；不过滤的话多图记录会占满
+    // 「最近记得的」（私聊 6 个 / 群 8 个名额），把真实记忆挤出去。
+    // 只过滤「带 media」的：生产卡里还有 4 条历史 `[视频]`（无 media），它们不是本轮媒体链路的
+    // 产物，保持旧行为逐字不变（非 media 路径不动是硬约束）。
+    if (injectView && Array.isArray(record.media) && record.media.length
+      && isPureMediaPlaceholderText(record.text)) return false;
     // 群聊视图：只收群里发生的 + 公开来源；私聊/桌宠/无法判断的旧记录一律不进。
     if (groupView && !canEnterGroupView(record)) return false;
     if (platform === 'bili') {
@@ -2459,6 +2681,8 @@ export function appendMemoryInboxEvent(paths, event = {}, { maxBytes = 1024 * 10
       groupId: String(event.groupId ?? ''),
       isOwner: event.isOwner === true,
       isSelf: event.isSelf === true,
+      // 2026-11-22：带图的记忆——相册 id / 消息 id / 描述，让她「记得那张图」时能调出来。
+      media: Array.isArray(event.media) ? event.media.slice(0, 4) : [],
       conversationKey: String(event.conversationKey ?? ''),
       private: event.private === true || event.kind === 'private',
       direct: event.direct === true,

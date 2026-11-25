@@ -81,7 +81,7 @@ curl -H "Authorization: Bearer <token>" http://127.0.0.1:3000/get_login_info
 ## 4. SurfCore
 
 ```bash
-cd ~/dsh-sixCoreAIModel/surfcore
+cd ~/dsh-sevenCoreModel/surfcore
 npm install
 cp config.example.json config.json
 ```
@@ -89,7 +89,7 @@ cp config.example.json config.json
 Edit `config.json`: `ownerQQ`, `allow.private`, `allow.groups`, `snowluma.accessToken`.
 
 > Keep the path free of spaces and non-ASCII characters — some scripts pass it to shell
-> commands without quoting. `~/dsh-sixCoreAIModel` is a good choice.
+> commands without quoting. `~/dsh-sevenCoreModel` is a good choice.
 
 ---
 
@@ -107,7 +107,7 @@ Then **restart DSH** (⌘Q, reopen) and go to `Settings → SurfCore → Diagnos
 ## 6. Start the bridge
 
 ```bash
-cd ~/dsh-sixCoreAIModel/surfcore
+cd ~/dsh-sevenCoreModel/surfcore
 npm start
 ```
 
@@ -145,7 +145,7 @@ Voice is not included by default — see [OPTIONAL.md](OPTIONAL.md).
 ## 8. Verify
 
 ```bash
-curl -s -H "x-console-token: $(cat ~/dsh-sixCoreAIModel/surfcore/state/console-token)" \
+curl -s -H "x-console-token: $(cat ~/dsh-sevenCoreModel/surfcore/state/console-token)" \
      http://127.0.0.1:3100/api/status
 ```
 

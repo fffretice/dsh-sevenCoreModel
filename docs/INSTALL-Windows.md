@@ -59,7 +59,7 @@ in `config.json` at whatever it does use.
 ## 4. SurfCore
 
 ```powershell
-cd D:\dsh-sixCoreAIModel\surfcore
+cd D:\dsh-sevenCoreModel\surfcore
 npm install
 copy config.example.json config.json
 ```
@@ -73,7 +73,7 @@ Open `config.json` in Notepad or VS Code and set:
 ```
 
 **Path rules**: do not put this under `C:\Program Files`, and do not put it on the Desktop if your
-Windows account name is non-ASCII (`C:\Users\张三\Desktop`). `D:\dsh-sixCoreAIModel` is a good choice.
+Windows account name is non-ASCII (`C:\Users\张三\Desktop`). `D:\dsh-sevenCoreModel` is a good choice.
 
 ---
 
@@ -105,8 +105,8 @@ You should see `[bridge] SnowLuma connected`. To keep it running:
 - **Proper**: create a Task Scheduler job:
   - Trigger: *At log on*
   - Action: start `node.exe`
-  - Arguments: `D:\dsh-sixCoreAIModel\surfcore\src\bridge.js`
-  - Start in: `D:\dsh-sixCoreAIModel\surfcore`
+  - Arguments: `D:\dsh-sevenCoreModel\surfcore\src\bridge.js`
+  - Start in: `D:\dsh-sevenCoreModel\surfcore`
 
 > The `scripts/*.sh` helpers are macOS/Linux only. On Windows the DSH plugin's `autoStartBridge`
 > handles restarts; the shell scripts are not needed.

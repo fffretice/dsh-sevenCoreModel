@@ -5,6 +5,121 @@ and how to re-verify.
 
 ---
 
+## 0. Version 2.0.0 (2026-11-25)
+
+**SevenCoreModel 2.0 — the seventh core: experience.**
+
+> **Name change.** From 2.0 the framework is called **SevenCoreModel**: personality, rules, memory,
+> emotion, causality, language and experience. The 1.1–1.4 sections below are kept exactly as they were
+> published — they say "six cores" / "six coupled cores" because that was the name at the time. Old tags
+> (`v1.1.0`–`v1.4.0`) and historical links are likewise left untouched.
+
+### What the seventh core adds
+
+By 1.4.0 the agent had an identity, a memory that forgets, a daily rhythm, and two hands (QQ + Bilibili).
+All six cores together solve one thing: **make behaviour change with state**. What they still cannot do is
+judge an experience: *did what I just did work? How do people do things around here? Next time I'm in a
+similar situation, which approach is more likely to work?* "Someone replied" is not "someone received it";
+silence is sometimes just a quiet room.
+
+2.0 adds the layer between "experience" and "judgement". Concretely (all verifiable in
+`src/experience-core.js` and its tests):
+
+- **Context-depth verdicts.** Every action records the **6 messages before and 8 after** it (senders,
+timestamps, quote relations). The judge returns `{direct, valence, type, evidence ≤2, confidence}` with
+  one of 7 outcome types: `engaged / answered / corrected / mocked / dismissed / called_out / ambient`.
+  Negative signals outrank positive ones (a correction is worth more than three acknowledgements).
+  Ambiguous signals ("?", "嗯", "哈哈") are always neutral. An empty window only becomes `dismissed` when
+  the environment was actually active (last-hour baseline, default ≥5); cold rooms, late nights and fresh
+  restarts do not count. The window closes at 45 minutes.
+- **Observational learning.** Interactions are sampled into observation records: informative fragments
+  only, **≤30 per day** (shared across sessions, reset daily), each a structured summary **≤120
+  characters** — no full text, no media, no other people's reaction wording (only reaction counts). In
+  private environments only the owner's preference statements are sampled; external (video/search/doc)
+  observations are `untrusted` with low reliability.
+- **Environment culture.** A pattern becomes "environment culture" only with **≥3 different people, ≥5
+  occurrences and ≥2 days** in the same environment (dimensions: language / topic / attitude / ritual /
+  address). Only environment-level aggregates and templated descriptions are stored — never an
+  individual's words. Refreshed weekly; when it falls below threshold, confidence decays (×0.7) instead of
+  being deleted (kept for audit). Negative culture is recorded too.
+- **Procedural skills.** A successful or failed action chain can be recorded as a reusable reference:
+  name, goal, ≤10 preconditions, ≤20 steps, success rate, ≤50 evidence refs. **References are never
+  executed**; when a body arrives, physical actions remain gated by the identity layer's capability tiers.
+- **Embodiment-ready data contract.** No QQ-specific fields: environment =
+  `{key, platform, visibility, place, people[], objects[], bodyState, selfNames[], topicTags[]}`, actions =
+  `speak / act / move / interact / acquire / pay`, outcome = goal reached + feedback + cost. The same
+  record structure is exercised by a grocery-shopping sample in the tests.
+- **Independent, removable, auditable.** A standalone module (2,674 lines, imports only `node:fs` and
+  `node:path`, no business cores) wired at exactly three points: collect on speak, settle on inbound
+  messages, inject at wake. **Off by default** (`experience.enabled: false`): when disabled it reads
+  nothing, writes nothing, injects nothing, and the wake prompt is **byte-for-byte identical** (A/B proof:
+  10 prompts = 2 conversations × 5 wake reasons). Initialisation failure is treated as "off". When
+  enabled, the default is `shadow` — it only writes `preview.jsonl` (what *would* be injected and which
+  sentence each verdict was based on); `live` requires a human decision. Env allowlist, per-env and global
+  kill switches included.
+- **Injection hygiene.** ≤300 characters, at most once per environment per 6 hours, assembled from three
+  sources (situation verdicts / related skill / environment culture). The block never echoes anyone's
+  original words; if it contains imperative phrasing (should / must / don't / remember…) it is discarded.
+  It writes no facts, changes no personality, touches no rules.
+- **Honest P0 boundary.** Verdicts are **deterministic heuristics — no model calls, no fetch, zero token
+  cost**, so they are auditable and reproducible; uncertain windows are marked `pending_deep`. The deeper
+  model-based induction layer (`tier1`) has its interface reserved and is off by default. `lessons.jsonl`
+  is an empty placeholder in P0.
+
+Verification: `node scripts/test-experience-core.mjs` (24 checks), `node scripts/test-experience-ab.mjs`
+(5 A/B checks — **skips** when the implementation-time baseline snapshot is unavailable, as in this
+package, because that 1.6 MB snapshot is deliberately not shipped), and
+`node scripts/verify-experience-prod.mjs` (production-state self-check on a copy of real data inside a
+temp dir; never touches production state).
+
+### Everything else since 1.4.0
+
+- **Perception layer (not tool calls).** Images are described on arrival by a local SmolVLM2-500M model;
+  inbound voice is transcribed locally with whisper.cpp. Wake prompts now carry **what she saw** and
+  **what she heard**, plus an elapsed-time line and a one-shot "that message didn't get out" notice.
+  Seeing, hearing, time and delivery-failure awareness are bottom-up inputs, not optional tools.
+- **Memory with images.** Memory records can carry media pointers (kind / album id / message id /
+  media index); retrieval returns them and the real album file. Pure-image records get their own bounded
+  quota instead of being evicted as "low information"; text-identical, image-different records no longer
+  collapse into one.
+- **Causal core v2.** Three scoring bugs fixed: one inbound message could credit several pending actions;
+  the prediction window was anchored at the wrong time; silent actions entered the response-rate
+  denominator. `CAUSAL_VERSION` 1 → 2, v1 counters archived, migration script included.
+- **Language layer.** Exclamation-reaction system (density cap 15 %, cluster suppression, 24-hour
+  down-frequency, per-word "sent vs. got a reply" ledger), trailing half-bracket statistics, and a
+  root-cause fix for one-time injections being consumed by the dry-run prompt pass.
+- **Reality intel.** Weather, air quality, sunrise/sunset, ISS, earthquakes, on-this-day and NASA APOD —
+  seven free sources, at most one injection every 4 hours, fully disableable. (New dependency:
+  `lunar-javascript`, used for the lunar-calendar line.)
+- **Five self-inspection tools.** Describe an image; describe a video (after `bili_watch` frames); browse
+  her own album; choose to go quiet for 5–180 minutes; inspect her rules and rules that have gone unused.
+- **Bilibili toolchain and audits.** Missing Bilibili credentials now produce an actionable hint instead
+  of an ENOENT stack trace; daily silent-failure checks, injection-size audit, bridge VM harness with
+  automatic import bindings.
+- **Plugin memory-media wiring.** Merge and multi-select first-meeting now pass the real memory-card
+  config, so a merge on a full card no longer trims thousands of unrelated records.
+
+### Compatibility and upgrade
+
+- Version **1.4.0 → 2.0.0**. The major bump reflects the framework rename and the new core; **default
+  behaviour is unchanged** — the experience core is off by default and shadow-only when enabled.
+- Existing configs work as-is: a missing `experience` section means "off"; legacy `experience.groups` is
+  mapped to the new environment keys (`group:<id>`).
+- The repository is renamed `dsh-sevenCoreModel`; old links redirect and install-path examples are
+  updated. No data migration is required for existing installs.
+
+### Privacy
+
+Same policy as previous releases, re-run from scratch for 2.0: no character card, memory card, diary,
+chat log, group ID, QQ number, token, API key, credential, voice sample or runtime state is included.
+Additions checked for this release: `state/experience/**` (experience-core state, including context
+windows and observation samples) and `scripts/fixtures/experience-ab/bridge-before.js` (a 1.6 MB
+implementation-time snapshot) are **explicitly not shipped**; the A/B script skips when the snapshot is
+missing. `config.example.json` ships with `experience.enabled: false`, `mode: "shadow"` and an empty env
+allowlist. Re-verify with `node scripts/release-audit.mjs` in `surfcore/` (high 0; the historical `mid`
+baseline comes from test fixtures and public IDs such as Bilibili oids) plus the manual denylist described
+in `docs/PRIVACY.md`.
+
 ## 0. Version 1.4.0 (2026-11-18)
 
 **yourDaughter 1.4.0 — she checks the sentence before she says it.**

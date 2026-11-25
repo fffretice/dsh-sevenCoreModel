@@ -14,7 +14,7 @@ Three layers, and they must be installed in this order:
 | --- | --- | --- |
 | **DSH** | the runtime that hosts the model, tools and plugins | you install the app; DSH manages itself |
 | **SnowLuma** | OneBot gateway that bridges QQ protocol (needs a QR login) | you download it and scan the code — **nobody can do this for you** |
-| **SurfCore** | bridge + six cores + plugin, i.e. "her" | a few commands, mostly automatic |
+| **SurfCore** | bridge + seven cores + plugin, i.e. "her" | a few commands, mostly automatic |
 
 **Only you can do these** (no program can):
 1. Scan the QR code to log the QQ account into SnowLuma.
@@ -44,8 +44,8 @@ Platform notes:
 
 Put the folder somewhere **without spaces or non-ASCII characters** in the path:
 
-- Windows: `D:\dsh-sixCoreAIModel`
-- macOS: `~/dsh-sixCoreAIModel`
+- Windows: `D:\dsh-sevenCoreModel`
+- macOS: `~/dsh-sevenCoreModel`
 
 ```bash
 cd surfcore

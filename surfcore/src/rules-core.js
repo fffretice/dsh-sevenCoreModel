@@ -75,9 +75,15 @@ function removeLine(text, section, ruleText) {
   const lines = text.split('\n');
   const markerIdx = lines.findIndex((l) => l.includes(MARKERS[section]));
   if (markerIdx < 0) return text;
+  // 2026-11-25 P0：线上规则行都带「（M/D）」后缀，而调用方（decay 候选、日记自评）传的是 meta
+  // 里的文本，没有后缀——原来精确相等比不到，删不掉原文却照样加印象，于是每条降级都
+  // 变成「原文 + 印象」重复（11-23/11-24 那两次 dupimp 的真根因）。
+  const norm = (v) => String(v || '').trim().replace(/^-\s*/, '').replace(/（\d{1,2}\/\d{1,2}）$/, '').trim();
+  const want = norm(ruleText);
   for (let i = markerIdx + 1; i < lines.length; i++) {
     if (lines[i].includes('<!-- AUTO:')) break;
-    if (lines[i].trim() === `- ${ruleText}` || lines[i].trim().slice(2) === ruleText) {
+    const cur = norm(lines[i]);
+    if (cur === want || (want.length >= 8 && cur.includes(want))) {
       lines.splice(i, 1);
       break;
     }
@@ -129,10 +135,18 @@ export function demoteRule(file, { section = 'owner', text } = {}) {
   const target = String(text || '').trim();
   if (!target) return false;
   if (!listAutoRules(body, section).some((r) => r.includes(target))) return false;
+  const before = body;
   body = removeLine(body, section, target);
   const impression = target.replace(/（\d+\/\d+）$/, '').trim();
-  const line = `- 好像有过「${impression.slice(0, 40)}」这回事，但细节记不清了`;
-  body = insertAfterMarker(body, 'impression', line);
+  const impPrefix = `- 好像有过「${impression.slice(0, 40)}」这回事`;
+  const hasImp = body.includes(impPrefix);
+  const removed = body !== before;
+  // 2026-11-25 P0（审查）：原文没删掉就不能返回 true——调用方（桥接日记自评）收到 true
+  // 会把 meta 条目删掉，规则却还在文件里注入，变成永久脱管。已不在且已有印象 = 幂等成功。
+  if (!removed) return hasImp;
+  // 去重：同一句话只留一条印象（自动降级和手工整理可能先后碰同一句）。
+  if (hasImp) { fs.writeFileSync(file, body); return true; }
+  body = insertAfterMarker(body, 'impression', `${impPrefix}这回事，但细节记不清了`.replace('这回事这回事', '这回事'));
   // 2026-11-06：降级从 14 天缩到 48 小时后，这节会涨得很快。
   // 只留最近 15 条——细节反正都写进记忆库了，这里只负责「提醒有这么回事」。
   body = trimImpressionSection(body, 15);

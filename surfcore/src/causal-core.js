@@ -23,7 +23,7 @@
  *   · Deci 1999：可预期的外部奖赏会削弱内在动机 → 所以这里不给分、不给等级
  */
 
-export const CAUSAL_VERSION = 1;
+export const CAUSAL_VERSION = 2;   // 2026-11-19：口径变更（分母只算已开口、预测按发言时点、一条消息只结算一条）
 
 // 「被识破」的强信号：这些词本身就说明群友觉得她像 AI / 像程序，不用看语境。
 // 2026-11-03：裸的「生成的」会被「anima生成的比较有特色」这种群友闲聊触发（实测误报过一次）。
@@ -102,6 +102,16 @@ export function emptyState() {
 export function normalizeState(raw) {
   const base = emptyState();
   if (!raw || typeof raw !== 'object') return base;
+  // 2026-11-19（GPT 审查的因果核三问题）：v1 的 bySource/byStyle/byTime/calibration
+  // 混了「没开口」的行动，口径不可比。升 v2 时把计数类字段封存到 archivedStats，
+  // 新口径从零开始；但节流/游标字段（lastPromptDay/lastIgnoredAt/...）必须保留，
+  // 否则上线当天她会多收一条提示、_first no_reply 立刻触发忽略反馈。
+  const fromVersion = Number(raw.version || 1);
+  // 2026-11-19（review P1）：用 CAUSAL_VERSION 比较，不写死 2——以后升 v3 时这条门才不会失效。
+  // 注意：只有「口径变更」的版本才该清零计数；v3 若只是加字段，迁移函数里要单独判断。
+  const isLegacy = fromVersion < 2;   // 目前唯一的「口径变更」是 v1→v2
+  const legacyStats = isLegacy && raw.stats && typeof raw.stats === 'object' ? raw.stats : null;
+  const prevStats = raw.stats && typeof raw.stats === 'object' ? raw.stats : {};
   const pending = Array.isArray(raw.pending) ? raw.pending.filter((x) => x && x.key && Number(x.at)) : [];
   const log = Array.isArray(raw.log) ? raw.log.filter((x) => x && x.key && Number(x.at)) : [];
   // 2026-11-04：场合失误（把只该私下说的话发进群、被管理员点出来）。
@@ -119,30 +129,27 @@ export function normalizeState(raw) {
     sceneMisses,
     guessMisses,
     stats: {
-      bySource: raw.stats && typeof raw.stats.bySource === 'object' ? raw.stats.bySource : {},
-      byStyle: raw.stats && typeof raw.stats.byStyle === 'object' ? raw.stats.byStyle : {},
-      lastPromptDay: String(raw.stats?.lastPromptDay || ''),
-      lastIgnoredAt: Number(raw.stats?.lastIgnoredAt || 0),
-      lastStylePromptAt: Number(raw.stats?.lastStylePromptAt || 0),
-      // 2026-11-03：夜里 / 高峰时段说话的结果。只统计，不评分——给她自己回味用。
-      byTime: raw.stats && typeof raw.stats.byTime === 'object' ? raw.stats.byTime : {},
-      lastTimePromptAt: Number(raw.stats?.lastTimePromptAt || 0),
-      lastScenePromptAt: Number(raw.stats?.lastScenePromptAt || 0),
-      lastRequestPromptAt: Number(raw.stats?.lastRequestPromptAt || 0),
-      teasePromptAt: raw.stats && typeof raw.stats.teasePromptAt === 'object' ? raw.stats.teasePromptAt : {},
-      // 2026-11-02：预测校准账。她猜「会/不会有人接」，对账后记在 hit/n。
+      // 2026-11-19（review P1-2）：不再手写节流字段白名单——
+      // 先用 ...prevStats 原样保留所有未知/新增字段，再按需覆盖。
+      // 这样以后加 lastXxxAt 之类的节流字段不会因为忘记补清单而被丢掉。
+      ...prevStats,
+      // v2 口径：bySource/byStyle/byTime/calibration 只算「已开口且可结算」的行动。
+      // v1 的这四个字段混了 silent/came，口径不可比，统一清零（旧值在 archivedStats）。
+      bySource: legacyStats ? {} : (prevStats.bySource && typeof prevStats.bySource === 'object' ? prevStats.bySource : {}),
+      byStyle: legacyStats ? {} : (prevStats.byStyle && typeof prevStats.byStyle === 'object' ? prevStats.byStyle : {}),
+      byTime: legacyStats ? {} : (prevStats.byTime && typeof prevStats.byTime === 'object' ? prevStats.byTime : {}),
+      // 预测校准账：旧值用错了计时起点（bug2），留着会污染新口径 → 清零，只保留节流时间
       calibration: {
-        saidYes: {
-          n: Number(raw.stats?.calibration?.saidYes?.n || 0),
-          hit: Number(raw.stats?.calibration?.saidYes?.hit || 0),
-        },
-        saidNo: {
-          n: Number(raw.stats?.calibration?.saidNo?.n || 0),
-          hit: Number(raw.stats?.calibration?.saidNo?.hit || 0),
-        },
-        lastPromptAt: Number(raw.stats?.calibration?.lastPromptAt || 0),
+        saidYes: { n: legacyStats ? 0 : Number(prevStats?.calibration?.saidYes?.n || 0), hit: legacyStats ? 0 : Number(prevStats?.calibration?.saidYes?.hit || 0) },
+        saidNo: { n: legacyStats ? 0 : Number(prevStats?.calibration?.saidNo?.n || 0), hit: legacyStats ? 0 : Number(prevStats?.calibration?.saidNo?.hit || 0) },
+        lastPromptAt: Number(prevStats?.calibration?.lastPromptAt || 0),
       },
     },
+    // 旧口径的计数封存（不写进 log，仅供审计/回放）
+    // 已迁移过的（version 2）要原样保留 archivedStats，否则第二次 normalize 会丢
+    ...(legacyStats
+      ? { archivedStats: { fromVersion, toVersion: CAUSAL_VERSION, archivedAt: Date.now(), reason: '分母口径变更（不再把没开口算进回应率）', stats: legacyStats } }
+      : (raw.archivedStats && typeof raw.archivedStats === 'object' ? { archivedStats: raw.archivedStats } : {})),
   };
 }
 
@@ -235,7 +242,9 @@ export function noteCalledOut(state, { key, at = Date.now(), text = '' } = {}) {
   let settled = false;
   for (const p of st.pending) {
     if (p.key !== key || settled) { keep.push(p); continue; }
-    if (at - Number(p.at) > CAUSAL_DEFAULTS.windowMs) { keep.push(p); continue; }
+    // 2026-11-19（review P1）：bug2 的锚点只改了 settleIncoming/expirePending，这里漏了——
+    // 「14 分钟才开口、t+50 被识破」的 pending 会不结算，改走 meta，随后 expire 又记 no_reply（同一件事两条日志）。
+    if (at - Number(p.spokeAt || p.at) > CAUSAL_DEFAULTS.windowMs) { keep.push(p); continue; }
     events.push(settleOne(st, p, { at, outcome: 'called_out' }));
     settled = true;
   }
@@ -317,17 +326,23 @@ export function noteSpoke(state, { key, at = Date.now(), text = '', echo = false
 
 function settleOne(state, p, { at, outcome }) {
   const latencyMs = Math.max(0, at - Number(p.at));
+  // 2026-11-19（bug2）：两条时间轴分开——
+  //   latencyMs     = 行动开始 → 结果（含「她多久才开口」）
+  //   replyLatencyMs = 她真的开口 → 结果（「说完多久有人接」）
+  // 预测对账必须用后者：她 14 分钟才开口、2 分钟后有人接，是猜对了，不是猜错。
+  const replyLatencyMs = p.spokeAt ? Math.max(0, at - Number(p.spokeAt)) : null;
   const rate = expectedRate(state.stats, p.source);
   const r = outcome === 'replied' ? 1 : 0;   // called_out 也是负面：被识破不算接住
   const surprise = Math.round(Math.abs(r - rate) * 100) / 100;
   const entry = {
     id: p.id, key: p.key, source: p.source, detail: String(p.detail || ''), at: p.at, spoke: Boolean(p.spoke),
-    spokeAt: Number(p.spokeAt || 0), outcome, latencyMs, surprise, shownAt: 0,
+    spokeAt: Number(p.spokeAt || 0), outcome, latencyMs, replyLatencyMs, surprise, shownAt: 0,
   };
   // 2026-11-02：她猜的准不准。窗口用 15 分钟，不是 45——
   // 45 分钟那条是「这次主动行动有没有结果」，这里是「我说完这句话，15 分钟内有没有人接」。
-  if (p.predict === 0 || p.predict === 1) {
-    const gotReply = outcome === 'replied' && latencyMs <= CAUSAL_DEFAULTS.predictWindowMs;
+  // 2026-11-19（bug2）：用 replyLatencyMs，不用 latencyMs。
+  if (outcome !== 'ambiguous' && replyLatencyMs !== null && (p.predict === 0 || p.predict === 1)) {
+    const gotReply = outcome === 'replied' && replyLatencyMs <= CAUSAL_DEFAULTS.predictWindowMs;
     if (!state.stats.calibration) {
       state.stats.calibration = { saidYes: { n: 0, hit: 0 }, saidNo: { n: 0, hit: 0 }, lastPromptAt: 0 };
     }
@@ -338,6 +353,9 @@ function settleOne(state, p, { at, outcome }) {
     entry.predictedHit = (p.predict === 1) === gotReply;
   }
   state.log.push(entry);
+  // 2026-11-19（bug3）：没开口（silent/came）或无法归因（ambiguous）不计入回应率分母。
+  // 日志保留，供审计与 outcomeBrief 用。
+  if (!p.spoke || outcome === 'ambiguous') return entry;
   bump(state.stats, p.source, outcome);
   bumpStyle(state.stats, p.style, outcome);
   // 2026-11-03：夜里/高峰开口的后果也回流——她能看到「这个点说话有多少人接」。
@@ -388,19 +406,53 @@ export function looksLikeReplyTo(pending, { text = '', quoteTargetIsSelf = false
 
 export function settleIncoming(state, { key, at = Date.now(), text = '', quoteTargetIsSelf = false, direct = false } = {}) {
   const st = normalizeState(state);
-  const events = [];
-  const keep = [];
-  // 私聊里来的消息本来就是冲她来的；群里要过一道相关性——别人自顾自聊不算有人接她。
+  // 2026-11-19（bug1）：一条入站消息**最多结算一条行动**。
+  // 旧逻辑遍历同会话所有 pending，每条都 looksLikeReplyTo 命中就结算——
+  // 「直接称呼她、没引用」会让两个等待中的行动同时记 replied，回应率虚高。
+  //
+  // 新逻辑：
+  //   1. 找出「像在接她」的 pending（老判据不变）
+  //   2. 优先结算「已开口」里 spokeAt 最新的那条
+  //   3. 同批其余「已开口」的 pending 标 ambiguous 出队（不记功、不进分母、不触发情绪）
+  //   4. 「没开口」的留 pending，等 came/silent 自然结算
   const isPrivate = String(key || '').startsWith('private:');
+  const keep = [];
+  const matched = [];
   for (const p of st.pending) {
     if (p.key !== key) { keep.push(p); continue; }
-    if (at - Number(p.at) > CAUSAL_DEFAULTS.windowMs) { keep.push(p); continue; }
+    if (at - Number(p.spokeAt || p.at) > CAUSAL_DEFAULTS.windowMs) { keep.push(p); continue; }
     if (!isPrivate && !looksLikeReplyTo(p, { text, quoteTargetIsSelf, direct, at })) { keep.push(p); continue; }
-    events.push(settleOne(st, p, { at, outcome: p.spoke ? 'replied' : 'came' }));
+    matched.push(p);
+  }
+  if (!matched.length) {
+    st.pending = keep.slice(-CAUSAL_DEFAULTS.maxPending);
+    return { state: st, events: [] };
+  }
+  const spoken = matched.filter((p) => p.spoke);
+  let target;
+  let ambiguousExtras = [];
+  if (spoken.length) {
+    // 已开口的：取 spokeAt 最新那条；其余同批标 ambiguous
+    target = spoken.reduce((a, b) => (Number(b.spokeAt || 0) > Number(a.spokeAt || 0) ? b : a));
+    ambiguousExtras = spoken.filter((p) => p !== target);
+  } else {
+    // 都没开口：取最新一条记 came
+    target = matched.reduce((a, b) => (Number(b.at || 0) > Number(a.at || 0) ? b : a));
+  }
+  const events = [];
+  for (const p of matched) {
+    if (p === target) {
+      events.push(settleOne(st, p, { at, outcome: p.spoke ? 'replied' : 'came' }));
+    } else if (ambiguousExtras.includes(p)) {
+      // 同批无法归因 → ambiguous：留日志，不进统计，不触发情绪惩罚
+      events.push(settleOne(st, p, { at, outcome: 'ambiguous' }));
+    } else {
+      keep.push(p);   // 没开口的其他 pending 留下来等 came/silent
+    }
   }
   st.pending = keep.slice(-CAUSAL_DEFAULTS.maxPending);
   st.log = st.log.slice(-CAUSAL_DEFAULTS.maxLog);
-  return { state: st, events };
+  return { state: st, events, ambiguous: ambiguousExtras.length > 0 };
 }
 
 /**
@@ -414,9 +466,12 @@ export function expirePending(state, { at = Date.now() } = {}) {
   const events = [];
   const keep = [];
   for (const p of st.pending) {
-    if (at - Number(p.at) <= CAUSAL_DEFAULTS.windowMs) { keep.push(p); continue; }
+    // 2026-11-19（bug2）：窗口从「她真的开口」算，不是从「行动开始」算。
+    // 旧逻辑下她 14 分钟才开口、30 分钟后有人接，会被提前结案成 no_reply。
+    const anchor = Number(p.spokeAt || p.at);
+    if (at - anchor <= CAUSAL_DEFAULTS.windowMs) { keep.push(p); continue; }
     // 结算时点用窗口末尾，延迟才不会算成 45 分钟整
-    const endAt = Number(p.at) + CAUSAL_DEFAULTS.windowMs;
+    const endAt = anchor + CAUSAL_DEFAULTS.windowMs;
     events.push(settleOne(st, p, { at: endAt, outcome: p.spoke ? 'no_reply' : 'silent' }));
   }
   st.pending = keep.slice(-CAUSAL_DEFAULTS.maxPending);
@@ -743,6 +798,7 @@ export function outcomeBrief(state, { hours = 24, limit = 8, at = Date.now() } =
     if (e.outcome === 'replied') return '有人接';
     if (e.outcome === 'no_reply') return '没人接';
     if (e.outcome === 'came') return '你没开口，场子自己热了';
+    if (e.outcome === 'ambiguous') return '有人说话，但分不清在接哪句';
     if (e.outcome === 'silent') return '你只是看了看，没说话';
     if (e.outcome === 'called_out') return '有人觉得你说话不像人';
     return String(e.outcome || '');

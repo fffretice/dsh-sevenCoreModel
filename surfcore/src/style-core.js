@@ -26,6 +26,21 @@ export const STYLE_DEFAULTS = Object.freeze({
   // 2026-11-04：管理员觉得一天一次太稀。改成非睡眠时段（8:00 起）每 3 小时最多提醒一次。
   minIntervalMs: 3 * 60 * 60 * 1000,
   dayStartHour: 8,
+  // 2026-11-18：惊叹反应（语气词）——调研结论是「低频、成簇、带社交条件」，
+  // 所以这里只做「密度上限 + 短期不复用」，词让模型自己选（不写死生成词表）。
+  exclaim: {
+    window: 20,          // 看她自己最近多少条
+    maxRatio: 0.15,      // 最多 15% 的句子带惊叹（每 20 条最多 3 条）
+    // 成簇策略写在 exclaimHint 里（连续 3 条才压），不单独配置
+  },
+});
+
+// 检测用词表（不是生成词表——只用来数「她有没有用」，生成交给模型自己选）
+// 强度档：1 弱 / 2 中 / 3 强
+export const EXCLAIM_WORDS = Object.freeze({
+  1: ['嗯？', '啊？', '啊这', '不是吧', '真的假的', '我去'],
+  2: ['离谱', '绝了', '我服了', '好家伙', '笑死', '我超', '服了'],   // 2026-11-18 按三个群 11,582 条真实语料调：救命/我的天/不是吧/真的假的 几乎 0 次，已删；我超/服了 是 群友B 和 群友C群的真实高频
+  3: ['草', '卧槽', '我操', '我靠'],
 });
 
 const q = (s) => String(s ?? '').replace(/\s+/g, '');
@@ -48,6 +63,19 @@ export function normalizeStyle(raw) {
       selfFirst: Number(v.selfFirst) || 0,
       lastPromptDay: String(v.lastPromptDay || ''),
       lastPromptAt: Number(v.lastPromptAt) || 0,
+      // 2026-11-18：句尾半括号计数（「了（」「吧（」这种）——真人只有 2-5%，她 90%+
+      selfSemi: Number(v.selfSemi) || 0,
+      otherSemi: Number(v.otherSemi) || 0,
+      otherN: Number(v.otherN) || 0,
+      recentSemiFlags: Array.isArray(v.recentSemiFlags) ? v.recentSemiFlags.map(Boolean).slice(-STYLE_DEFAULTS.exclaim.window) : [],
+      selfExclaims: Array.isArray(v.selfExclaims) ? v.selfExclaims.filter((x) => x && x.word).slice(-STYLE_DEFAULTS.exclaim.window) : [],
+      // 2026-11-19：语气词提示的降频时间戳——normalizeStyle 是手建白名单，不加这行就会被丢掉
+      lastExclaimHintAt: Number(v.lastExclaimHintAt) || 0,
+      recentExclaimFlags: Array.isArray(v.recentExclaimFlags)
+        ? v.recentExclaimFlags.map((x) => (typeof x === 'string' ? x : (x === true ? '(旧)' : null))).slice(-STYLE_DEFAULTS.exclaim.window)
+        : [],
+      // 2026-11-18（方案 C）：每种反应「发了有没有人接」的账本 { word: { sent, got } }
+      exclaimOutcome: v.exclaimOutcome && typeof v.exclaimOutcome === 'object' && !Array.isArray(v.exclaimOutcome) ? v.exclaimOutcome : {},
     };
   }
   return base;
@@ -60,12 +88,46 @@ function dayKey(ts = Date.now()) {
 }
 
 /** 记一条样本。self=true 是她说的话，false 是群友。 */
+function detectExclaim(text) {
+  const t = String(text || '');
+  // 2026-11-18（review-exclaim-bugs P1）：子串匹配会误判「草地/草莓/草稿」「我去做饭」。
+  // 规则：词的前后不能紧挨汉字（标点/空白/行首行尾可以）。含标点的词（啊？/嗯？）原样匹配。
+  const isCJK = (ch) => /[\u4e00-\u9fff]/.test(ch || '');
+  for (const [level, words] of Object.entries(EXCLAIM_WORDS)) {
+    for (const w of words) {
+      // 2026-11-18（review-exclaim-regression P1-4）：边界只对单字词（「草」）做——
+      // 多字词（笑死/离谱/救命/好家伙）允许后面接字（「笑死我了」也是反应）。
+      if (w.length === 1) {
+        let i = t.indexOf(w);
+        while (i >= 0) {
+          const before = i > 0 ? t[i - 1] : '';
+          const after = i + 1 < t.length ? t[i + 1] : '';
+          if (!isCJK(before) && !isCJK(after)) return { level: Number(level), word: w };
+          i = t.indexOf(w, i + 1);
+        }
+      } else if (t.includes(w)) {
+        return { level: Number(level), word: w };
+      }
+    }
+  }
+  return null;
+}
+
 export function recordSample(state, { key, self = false, text = '', at = Date.now() } = {}) {
   const st = normalizeStyle(state);
   if (!key) return st;
   const body = q(text);
+  if (!body) return st;
+  const bucket = st.byKey[key] || (st.byKey[key] = { selfLens: [], otherLens: [], selfQ: 0, selfList: 0, selfN: 0, selfFirst: 0, lastPromptDay: '', recentExclaimFlags: [] });
+  // 2026-11-18（review-exclaim-regression P1-1）：惊叹 flags 不受「<2 字跳过」影响（单字「草」也是强反应），
+  // 但其余旧统计（selfLens/selfQ/selfList/selfFirst）必须维持原来的 <2 门槛，别悄悄改口径。
+  const ex = detectExclaim(body);
+  if (self) {
+    bucket.recentExclaimFlags = Array.isArray(bucket.recentExclaimFlags) ? bucket.recentExclaimFlags : [];
+    bucket.recentExclaimFlags.push(ex ? ex.word : null);
+    bucket.recentExclaimFlags = bucket.recentExclaimFlags.slice(-STYLE_DEFAULTS.exclaim.window);
+  }
   if (!body || body.length < 2) return st;
-  const bucket = st.byKey[key] || (st.byKey[key] = { selfLens: [], otherLens: [], selfQ: 0, selfList: 0, selfN: 0, selfFirst: 0, lastPromptDay: '' });
   if (self) {
     bucket.selfLens.push(body.length);
     bucket.selfLens = bucket.selfLens.slice(-STYLE_DEFAULTS.selfWindow);
@@ -74,9 +136,22 @@ export function recordSample(state, { key, self = false, text = '', at = Date.no
     if (/^\s*(我|咱)/.test(body)) bucket.selfFirst = Number(bucket.selfFirst || 0) + 1;
     if (/[？?]|吗[。！？!?]?$|呢[。！？!?]?$/.test(body)) bucket.selfQ += 1;
     if (/[：:]/.test(body) || /(^|\s)[1-9][.、]/.test(body) || (body.match(/、/g) || []).length >= 3) bucket.selfList += 1;
+    // 句尾半括号（「了（」「吧（」「吗（」——末尾一个半括号，可带空白）
+    const _isSemi = /[（(]\s*$/.test(body);
+    if (_isSemi) bucket.selfSemi = Number(bucket.selfSemi || 0) + 1;
+    bucket.recentSemiFlags = Array.isArray(bucket.recentSemiFlags) ? bucket.recentSemiFlags : [];
+    bucket.recentSemiFlags.push(_isSemi);
+    bucket.recentSemiFlags = bucket.recentSemiFlags.slice(-STYLE_DEFAULTS.exclaim.window);
+    if (ex) {
+      bucket.selfExclaims = Array.isArray(bucket.selfExclaims) ? bucket.selfExclaims : [];
+      bucket.selfExclaims.push({ word: ex.word, level: ex.level, at });
+      bucket.selfExclaims = bucket.selfExclaims.slice(-STYLE_DEFAULTS.exclaim.window);
+    }
   } else {
     bucket.otherLens.push(body.length);
     bucket.otherLens = bucket.otherLens.slice(-STYLE_DEFAULTS.otherWindow);
+    bucket.otherN = Number(bucket.otherN || 0) + 1;
+    if (/[（(]\s*$/.test(body)) bucket.otherSemi = Number(bucket.otherSemi || 0) + 1;
   }
   return st;
 }
@@ -112,16 +187,139 @@ export function styleLine(state, { key, at = Date.now(), opts = {} } = {}) {
   const isSelfy = bucket.selfN >= 10 && (Number(bucket.selfFirst || 0) / bucket.selfN) >= 0.5;
   const isListy = listRatio >= Number(opts.listRatio ?? STYLE_DEFAULTS.listRatio);
   const isQuiet = bucket.selfN >= 6 && qRatio < 0.1;
+  // 2026-11-18：句尾半括号——真人 2-5%，她 90%+。软提示：只报比例，不说该怎么做。
+  // 2026-11-18：按「最近 20 条」算，不用历史累计（累计口径含旧数据，会一直显示 0%）
+  // 2026-11-19（verify P1）：加最小样本门槛——只有 2 条就说「100%」会误导，
+  // 她再说 3 条不带括号比例就掉到 40%、提示自己消失。样本 < 10 条不给百分比。
+  const semiFlags = Array.isArray(bucket.recentSemiFlags) ? bucket.recentSemiFlags : [];
+  const semiSampleN = semiFlags.length;
+  // 门槛 5：她现在窗口里只有 2-5 条，10 条太严会让明天的效果完全消失
+  const selfSemiRatio = semiSampleN >= 5 ? semiFlags.filter(Boolean).length / semiSampleN : 0;
+  const otherSemiRatio = bucket.otherN ? Number(bucket.otherSemi || 0) / bucket.otherN : 0;
+  const isSemi = bucket.selfN >= 10 && semiSampleN >= 5 && selfSemiRatio >= 0.5;
   let line = '';
-  if (isLong || isSelfy || isListy || isQuiet) {
+  if (isLong || isSelfy || isListy || isQuiet || isSemi) {
+    // 2026-11-19（review-talk-normal）：原来写「你最近 2100 条」，但 selfN 是累计；
+    // 而且用的是 avg 不是中位。改成「累计」+ 真中位（数组排序取中）。
+    const med = (arr) => {
+      const a = (Array.isArray(arr) ? arr.map(Number).filter(Number.isFinite) : []).sort((x, y) => x - y);
+      return a.length ? a[Math.floor(a.length / 2)] : 0;
+    };
     line = `\n【你最近说话的样子】\n`
-      + `- 你最近 ${bucket.selfN} 条，中位 ${Math.round(selfAvg)} 字；群里中位 ${Math.round(otherAvg)} 字\n`
+      + `- 累计 ${bucket.selfN} 条，中位 ${Math.round(med(bucket.selfLens))} 字；群里中位 ${Math.round(med(bucket.otherLens))} 字\n`
       + `- 问句 ${bucket.selfQ} 条、列点 ${bucket.selfList} 条\n`;
+    if (isSemi) {
+      // 2026-11-19（review-talk-normal）：百分比口径有两个问题——
+      //   ① 她自己那侧只有 2~7 条样本，说「100%」会误导；
+      //   ② 11-01 已经演过一次：她被打括号后整段不带，管理员当天问「你今天说话都不怎么加括号了，为什么呢」，
+      //      还追了一句「句尾加括号的方式你留着……别把括号一起戒了」。
+      // 所以改成「报连续条数」+ 把管理员的原话带回去，避免她矫枉过正。
+      const run = (() => {
+        let n = 0;
+        for (let i = semiFlags.length - 1; i >= 0; i--) { if (semiFlags[i]) n++; else break; }
+        return n;
+      })();
+      line += `- 最近 ${semiSampleN} 条里，句尾带「（」的 ${semiFlags.filter(Boolean).length} 条`
+        + (run >= 3 ? `（最后 ${run} 条连着带）` : '')
+        + `；群里 ${Math.round(otherSemiRatio * 100)}%\n`;
+      line += `  · 「（」是你作为人的习惯，别一起戒——少说空话就行\n`;
+    }
   }
   if (!line || dailyLimit < 1) return { state: st, line: '' };
   bucket.lastPromptDay = dayKey(at);
   bucket.lastPromptAt = at;
   return { state: st, line };
+}
+
+/**
+ * 惊叹反应提示（2026-11-18，方案 A：反预期门 + 强度档位）
+ *
+ * level 由桥接按「事件反预期程度」算（0-3）：
+ *   0 = 不该惊讶（求助/难过/正经讨论/只是问候）→ 不提示
+ *   1 = 略意外（没见过的东西、没听懂）→ 允许弱反应
+ *   2 = 明显意外（离奇事件、离谱发言）→ 允许中等
+ *   3 = 强烈意外 → 允许强
+ *
+ * 只给模糊提示（档位 + 密度 + 最近用过的），**不给词表**——词让模型自己选。
+ */
+/**
+ * 方案 C 的最简版：记「某个反应词发出去后有没有人接」。
+ * 不做自动采样（Thompson sampling 太容易学成讨好），只把「连续冷场」的词
+ * 从提示的「最近用过」里剔掉——相当于软避开，不强制。
+ *
+ * @param {object} state
+ * @param {object} opts { key, word, replied }
+ */
+/**
+ * 记下「这次给了语气词提示」的时间——exclaimHint 是纯函数，写回由调用方做。
+ * 2026-11-19：没有这一步的话 24h 降频不生效（每次都会提示）。
+ */
+export function markExclaimHint(state, { key, at = Date.now() } = {}) {
+  const st = normalizeStyle(state);
+  const bucket = key && st.byKey[key];
+  if (!bucket) return st;
+  bucket.lastExclaimHintAt = at;
+  return st;
+}
+
+export function recordExclaimOutcome(state, { key, word, replied = false } = {}) {
+  const st = normalizeStyle(state);
+  if (!key || !word) return st;
+  const bucket = st.byKey[key];
+  if (!bucket) return st;
+  bucket.exclaimOutcome = bucket.exclaimOutcome && typeof bucket.exclaimOutcome === 'object' ? bucket.exclaimOutcome : {};
+  const rec = bucket.exclaimOutcome[word] || (bucket.exclaimOutcome[word] = { sent: 0, got: 0 });
+  rec.sent = Number(rec.sent || 0) + 1;
+  if (replied) rec.got = Number(rec.got || 0) + 1;
+  // 只保留最近 20 个词，防无限涨
+  const words = Object.keys(bucket.exclaimOutcome);
+  if (words.length > 20) for (const w of words.slice(0, words.length - 20)) delete bucket.exclaimOutcome[w];
+  return st;
+}
+
+export function exclaimHint(state, { key, level = 0, scene = 'chat', mood = null, at = Date.now() } = {}) {
+  const optsMood = mood;
+  if (!key || !level || level <= 0) return '';
+  if (scene === 'serious' || scene === 'help' || scene === 'sad') return '';
+  const st = normalizeStyle(state);
+  const bucket = st.byKey[key];
+  if (!bucket) return '';
+  // 2026-11-19（review-talk-normal P1）：降频——同一会话 24 小时内最多提示一次。
+  // 原来只要「有人说话」的唤醒就给，等于每次都在催她用语气词，会形成新的八股。
+  const lastHintAt = Number(bucket.lastExclaimHintAt || 0);
+  if (lastHintAt && at - lastHintAt < 24 * 3600000) return '';
+  const recent = Array.isArray(bucket.selfExclaims) ? bucket.selfExclaims : [];
+  const flags = Array.isArray(bucket.recentExclaimFlags) ? bucket.recentExclaimFlags : [];
+  const win = STYLE_DEFAULTS.exclaim.window;
+  const used = flags.filter(Boolean).length;
+  // 2026-11-18（review-exclaim-bugs P0 修复）：按「实际消息数」算密度（flags 是最近 N 条消息的布尔），
+  // 不是按「带惊叹的条数」——否则用满 3 次就永久锁死。
+  const maxN = Math.max(1, Math.floor(Math.max(flags.length, win) * STYLE_DEFAULTS.exclaim.maxRatio));
+  if (used >= maxN) return '';   // 密度已满
+  // 2026-11-18（方案 B：爆发态 + 密度伺服）——
+  // 真人不是每 N 句一个，是「长段为 0、短时成簇」。所以：
+  //   · 连续 2 条带反应算正常（allowCluster）
+  //   · 连续第 3 条才压（这是 AGC 的「上限」）
+  //   · 但整窗口密度满了（maxN）就直接不给（上面已判）
+  const last3 = flags.slice(-3);
+  const consecutive3 = last3.length >= 3 && last3.every((w) => w && w !== '(旧)');
+  if (consecutive3) return '';   // 连 3 条 → 压
+  // 方案 C：连续冷场（sent>=3 且 got=0）的词不再出现在「最近用过」提醒里——
+  // 相当于软避开，不强制她换，但不再鼓励。
+  const cold = new Set(Object.entries(bucket.exclaimOutcome || {}).filter(([, v]) => Number(v.sent) >= 3 && Number(v.got) === 0).map(([w]) => w));
+  const winWords = flags.filter(Boolean).filter((w) => w !== '(旧)');
+  const recentWords = [...new Set([...recent.map((x) => x.word), ...winWords])].filter((w) => !cold.has(w));
+  const tail = recent.slice(-6);
+  // 2026-11-18（review-exclaim-regression P1-3）：摆事实，不下指令——
+  // 跟 stylePromptLineFor 的「不写该怎么做」原则保持一致。
+  // 2026-11-18（review-exclaim-hardcode P1-4）：tail 从 flags（按消息窗口）取
+  const tailFlags = flags.slice(-6).filter(Boolean);
+  // 2026-11-19（review-talk-normal P0）：「2/3 档」是内部术语，她历史上有把内部词
+  // （管理员/被拦/白名单）说进群的记录，改成自然说法。
+  const parts = [`这条有点出乎意料`];
+  if (tailFlags.length >= 3) parts.push('你最近反应有点密');
+  if (recentWords.length) parts.push(`最近用过：${recentWords.slice(-4).join('、')}`);
+  return parts.join('。') + '。\n';
 }
 
 export function summarize(state) {
@@ -139,4 +337,4 @@ export function summarize(state) {
   return out;
 }
 
-export const __test = { emptyStyle, normalizeStyle, recordSample, styleLine, summarize };
+export const __test = { emptyStyle, normalizeStyle, recordSample, styleLine, summarize, detectExclaim, exclaimHint, recordExclaimOutcome };

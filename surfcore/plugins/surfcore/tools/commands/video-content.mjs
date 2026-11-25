@@ -8,7 +8,21 @@ import crypto from 'node:crypto'
 const BVID = process.argv[2]
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 // [2026-10-14] 字幕必须带登录 cookie 且走 WBI 签名，否则拿到的 subtitle_url 缺 auth_key → CDN 403
-const cred = JSON.parse(fs.readFileSync(accountBili('credentials.json'), 'utf8'))
+// 2026-11-24：未登录/凭据缺失时不再甩 ENOENT 堆栈，给可行动提示（管理员扫码登录后即可）。
+//   SurfCore 这套脚本要的是「角色自己的 B 站账号」凭据；只想匿名看内容可以用插件自带的
+//   bili_watch（command=debrief 不需要 SurfCore 凭据、长视频也不下载整片）。
+let cred
+try {
+  cred = JSON.parse(fs.readFileSync(accountBili('credentials.json'), 'utf8'))
+} catch (e) {
+  if (e?.code === 'ENOENT') {
+    console.error('✗ 没有 B 站登录凭据（~/.dsh/surfcore/bili/credentials.json）——未登录，这个命令要登录态才能跑。')
+    console.error('  让管理员扫码登录后重试；匿名看内容可用 bili_watch command=debrief/view/comments/danmaku。')
+  } else {
+    console.error(`✗ 读 B 站凭据失败：${String(e?.message ?? e).slice(0, 200)}`)
+  }
+  process.exit(2)
+}
 const cookie = `SESSDATA=${cred.sessdata}; bili_jct=${cred.bili_jct}; buvid3=${cred.buvid3}`
 const MIXIN_TAB = [46,47,18,2,53,8,23,32,15,50,10,31,58,3,45,35,27,43,5,49,33,9,42,19,29,28,14,39,12,38,41,13,37,48,7,16,24,55,40,61,26,17,0,1,60,51,30,4,22,25,54,21,56,59,6,63,57,62,11,36,20,34,44,52]
 const keyOf = (u) => u.slice(u.lastIndexOf('/') + 1, u.lastIndexOf('.'))

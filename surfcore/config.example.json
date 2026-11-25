@@ -425,5 +425,91 @@
       "uin": null,
       "name": ""
     }
+  },
+  "realityIntel": {
+    "_note": "现实情报（可选）：天气/空气质量/日出日落/ISS/地震/历史上的今天/NASA天文图。全部免费无需 key（NASA 用 DEMO_KEY）。每 4 小时最多注入一次；拿不到就静默。整体开关 enabled=false 可全关；把 location 改成你所在的城市（默认是示例城市）。",
+    "enabled": true,
+    "location": {
+      "lat": 39.9042,
+      "lon": 116.4074,
+      "name": "Beijing"
+    },
+    "nasaKey": "DEMO_KEY"
+  },
+  "experience": {
+    "enabled": false,
+    "mode": "shadow",
+    "injectMaxChars": 300,
+    "retentionDays": 60,
+    "activityBaseline": 5,
+    "observe": {
+      "enabled": true,
+      "dailyMax": 30,
+      "scanWindowMs": 600000,
+      "perScanMax": 3,
+      "maxSummaryChars": 120,
+      "perEnvMax": 200,
+      "previewEveryMs": 1800000,
+      "maskNamesForPrivate": true
+    },
+    "beforeContextMax": 6,
+    "afterContextMax": 8,
+    "judgeWindowMs": 2700000,
+    "profileWindowDays": 30,
+    "profileRefreshEvery": 20,
+    "previewMaxRows": 3000,
+    "minRecordsForBlock": 1,
+    "sources": {
+      "enabled": true,
+      "max": 2000,
+      "retentionDays": 60,
+      "summaryMaxChars": 120,
+      "linkWindowHours": 48,
+      "minScore": 0.34
+    },
+    "links": {
+      "max": 5000,
+      "retentionDays": 14
+    },
+    "tier1": {
+      "enabled": false
+    },
+    "killSwitch": {},
+    "_note": "经验核心（第七核，2026-11-25）：环境无关的三类经验（episodic 事件 / skill 程序技能 / culture 环境文化）。enabled=false（默认）时零采集/零注入/prompt 逐字节不变；mode=shadow 只写 state/experience/preview.jsonl；envs=环境白名单（空=全部）；allowCrossEnv=false 默认跨环境检索关闭（只认同 env.key）；observe=「她看到的」观察样本（每日上限、≤120字摘要、私密环境不写人名）；skills/culture 只作参考不直接执行；tier1 深度归纳 P1 才开；killSwitch 支持 {global:true} 或 {\"<env.key>\":true}",
+    "envs": [],
+    "perEnvMax": 1,
+    "perEnvWindowHours": 6,
+    "perEnvRecordsMax": 500,
+    "skills": {
+      "enabled": true,
+      "max": 200,
+      "retentionDays": 60
+    },
+    "culture": {
+      "enabled": true,
+      "max": 200,
+      "retentionDays": 60,
+      "minPeople": 3,
+      "minCount": 5,
+      "minDays": 2,
+      "refreshDays": 7,
+      "decayConfidence": 0.7,
+      "maxInject": 2,
+      "weight": 0.3,
+      "addressWords": [
+        "老板",
+        "老板娘",
+        "哥",
+        "姐",
+        "老师",
+        "师傅",
+        "大佬",
+        "兄弟",
+        "朋友",
+        "帅哥",
+        "美女"
+      ]
+    },
+    "allowCrossEnv": false
   }
 }

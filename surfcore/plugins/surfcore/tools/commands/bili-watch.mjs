@@ -1,4 +1,4 @@
-// 让 agent 真"看"视频：取直链 → 下载 → ffmpeg 抽帧拼成一张九宫格 → 输出图片路径（再交给 read_image 看）
+// 让 agent 真"看"视频：取直链 → 下载 → ffmpeg 抽帧拼成一张九宫格 → 输出图片路径（QQ 会话交给 qq_describe_image 看；其它会话用自己的读图工具）
 //
 // 用法: node bili-watch.mjs <BV号> [列x行，默认 3x3] [outDir]
 //   例: node bili-watch.mjs BV1iLYm6VET3            → 3x3 九宫格
@@ -22,7 +22,21 @@ const [cols, rows] = grid.split('x').map(Number)
 if (!cols || !rows) { console.error('格子格式应是 3x3 这样'); process.exit(2) }
 const N = cols * rows
 
-const cred = JSON.parse(fs.readFileSync(accountBili('credentials.json'), 'utf8'))
+// 2026-11-24：未登录/凭据缺失时不再甩 ENOENT 堆栈，给可行动提示（管理员扫码登录后即可）。
+//   SurfCore 这套脚本要的是「角色自己的 B 站账号」凭据；只想匿名看内容可以用插件自带的
+//   bili_watch（command=debrief 不需要 SurfCore 凭据、长视频也不下载整片）。
+let cred
+try {
+  cred = JSON.parse(fs.readFileSync(accountBili('credentials.json'), 'utf8'))
+} catch (e) {
+  if (e?.code === 'ENOENT') {
+    console.error('✗ 没有 B 站登录凭据（~/.dsh/surfcore/bili/credentials.json）——未登录，这个命令要登录态才能跑。')
+    console.error('  让管理员扫码登录后重试；匿名看内容可用 bili_watch command=debrief/view/comments/danmaku。')
+  } else {
+    console.error(`✗ 读 B 站凭据失败：${String(e?.message ?? e).slice(0, 200)}`)
+  }
+  process.exit(2)
+}
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 const H = { 'user-agent': UA, referer: 'https://www.bilibili.com/', cookie: `SESSDATA=${cred.sessdata}; bili_jct=${cred.bili_jct}; buvid3=${cred.buvid3}` }
 

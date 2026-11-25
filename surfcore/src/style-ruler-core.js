@@ -165,6 +165,12 @@ export function shapeBehaviorSnapshot(causal = {}, moodHistory = [], { now = Dat
   const since = now - windowMs;
   const log = Array.isArray(causal.log) ? causal.log.filter((x) => Number(x.at) >= since) : [];
   const n = log.length;
+  // 2026-11-19（review P1-4）：跟因果核 v2 口径对齐——
+  // 回应率的分母只算「已开口且可归因」的行动（spoke && outcome !== 'ambiguous'），
+  // 否则 silent/came/ambiguous 会像旧版一样稀释比率。
+  // P0 修复（review-regression）：老测试 fixture / 老 log 可能没有 spoke 字段，
+  // 用 `!== false` 而不是 `=== true` 才不会把老数据全排除。
+  const settledN = log.filter((e) => e.spoke !== false && e.outcome !== 'ambiguous').length;
   const outcome = { replied: 0, no_reply: 0, silent: 0, came: 0, called_out: 0 };
   const latencies = [];
   const surprises = [];
@@ -211,7 +217,9 @@ export function shapeBehaviorSnapshot(causal = {}, moodHistory = [], { now = Dat
     windowMs,
     windows: { causalSamples: n, moodSamples: totalMood },
     outcome,
-    spokeRate: pct((outcome.replied || 0) + (outcome.called_out || 0), n),
+    // 已开口里「有人接」的比例（called_out 不算接住，单独在别处统计）
+    spokeRate: pct(outcome.replied || 0, settledN),
+    settledN,
     calledOutRate: pct(outcome.called_out || 0, n),
     latencyMs: { p50: Math.round(q(latSorted, 0.5)), p90: Math.round(q(latSorted, 0.9)) },
     surpriseMean: surprises.length ? Math.round((surprises.reduce((a, b) => a + b, 0) / surprises.length) * 100) / 100 : null,
@@ -228,7 +236,7 @@ export function shapeBehaviorSnapshot(causal = {}, moodHistory = [], { now = Dat
     },
     // 结果质量代理（决策文档要求，但只能从现有数据近似）：
     qualityProxy: {
-      noReplyRate: pct(outcome.no_reply || 0, n),
+      noReplyRate: pct(outcome.no_reply || 0, settledN),
       nightNoReply: (() => {
         let night = 0; let nightReplied = 0;
         for (const item of log) {

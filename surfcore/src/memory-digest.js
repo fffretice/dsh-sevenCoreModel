@@ -15,7 +15,7 @@
  * 本模块是纯函数（不读盘、不写盘）：桥接 05:30 的定时器读 inbox 后调用它；
  * 单测 / 验证脚本可以直接喂真实 inbox 行。
  */
-import { detectEmotionScore, isRecapStatLine } from './memory-card.js';
+import { detectEmotionScore, isPureMediaPlaceholderText, isRecapStatLine } from './memory-card.js';
 
 export const DIGEST_VERSION = 2;
 
@@ -55,6 +55,11 @@ function pickQuote(row, { minChars = 4 } = {}) {
   const text = String(row?.text ?? '').replace(/^@[^\s]+\s*/u, '').trim();
   if (!text || text.length < minChars) return '';
   if (isRecapStatLine(text)) return '';
+  // 2026-11-22（PM3 fix3 P2-2）：纯占位正文（`[图片]`/`[图片][图片]`/`[视频]`）不是「他说的话」。
+  // `[图片][图片]` 有 8 个字，能躲过下面「去标点后 <6 字」的过滤，被选成回顾引用后会以 pinned
+  // 方式进卡（importance 70、永不淘汰），在「最近回顾」里长期留一条没有信息量的笔记。
+  // 只挡纯占位：`[图片]看这个` 这类有正文的照旧。
+  if (isPureMediaPlaceholderText(text)) return '';
   // 纯语气词/应答（「确实」「挺好的」「好」）没有信息量，不作为事件引用
   if (text.replace(/[\s，。！？!?～~（）()「」]/g, '').length < 6) return '';
   return clip(text, 30);

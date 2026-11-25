@@ -1,7 +1,7 @@
-# dsh-sixCoreAIModel
+# yourDaughter · SevenCoreModel
 
-> A persona agent that lives in a QQ group — built on six coupled cores.
-> Personality, rules, memory, emotion, causality and narrative, plus the mechanisms that
+> A persona agent that lives in a QQ group — built on seven coupled cores.
+> Personality, rules, memory, emotion, causality, language and experience, plus the mechanisms that
 > turn a chat model into someone who is *continuously there* instead of answering on demand.
 
 [中文文档](README.zh.md) · [Install](INSTALL.md) · [Character authoring](docs/CHARACTER.md) · [Automation & sub-agents](docs/AUTOMATION.md) · [Windows guide](docs/INSTALL-Windows.md) · [macOS guide](docs/INSTALL-macOS.md)
@@ -10,9 +10,58 @@ This is not another "LLM wired to a chat app" framework. It gives the model an i
 a memory that forgets, a circadian rhythm, and two hands (QQ + Bilibili) — and it makes
 all of those things **interact**, so behaviour changes with state instead of being executed.
 
-Current release: **1.4.0**.
+Current release: **2.0.0**.
 
-## What's new in 1.4
+## What's new in 2.0 — SevenCoreModel
+
+This release renames the framework to **SevenCoreModel** and adds the seventh core: **experience**
+(personality / rules / memory / emotion / causality / language / experience). Notes below for 1.1–1.4
+keep the wording and tag names of their time — they say "six cores" because that was the name then.
+
+**She no longer only remembers what happened. She starts to understand whether it worked.**
+The first six cores make behaviour change with state. They still cannot answer the three questions that
+matter after an action: *did it work, how do people do things here, will it work again?* "Someone
+replied" is not "someone received it"; silence is sometimes just a quiet room.
+
+The seventh core is a standalone module wired into the bridge at exactly three points (collect on action,
+settle on inbound messages, inject at wake). Every claim below is checkable in the code and tests:
+
+- **Context-depth verdicts.** Each action carries the 6 messages before / 8 after it; the judge returns
+  one of 7 outcomes (engaged, answered, corrected, mocked, dismissed, called out, ambient) with at most
+  2 evidence lines. Negative outranks positive; "?" and "lol" stay neutral; an empty 45-minute window only
+  counts as ignored if the room was actually active (activity baseline 5).
+- **Observational learning.** At most 30 structured observation summaries per day, each ≤120 characters —
+  no full text, no media, no other people's words; private environments sample only the owner.
+- **Environment culture.** A pattern needs ≥3 different people, ≥5 occurrences across ≥2 days before it
+  becomes "the way things are done here" (language / topic / attitude / ritual / address); only
+  environment-level aggregates are stored, refreshed weekly, confidence decays when it falls below threshold.
+- **Procedural skills.** Action chains can be recorded as reusable references (goal, ≤10 preconditions,
+  ≤20 steps, success rate, evidence refs); never executed — future physical actions stay gated by the
+  identity layer.
+- **Embodiment-ready.** The data contract has no chat-specific fields: environment is
+  `place / people / objects / bodyState`, actions are `speak / act / move / interact / acquire / pay`,
+  outcome is goal reached + feedback + cost.
+- **Off by default, shadow when enabled, removable.** When disabled it reads nothing, writes nothing,
+  injects nothing and the wake prompt is byte-for-byte identical (A/B over 10 prompts). Shadow writes
+  previews only; env allowlist, per-env and global kill switches included. Injection ≤300 characters, at
+  most once per environment per 6 hours, never echoes original words, dropped if it contains imperatives.
+
+**Honest scope:** P0 verdicts are deterministic heuristics — no model calls, no token cost, auditable and
+reproducible; unclear cases are marked for the future deeper layer (`tier1`, off by default). It writes no
+facts, changes no personality and touches no rules.
+
+**Also in 2.0:** a perception layer (images described on arrival, voice transcribed locally, elapsed
+time and a one-shot "didn't send" notice — inputs, not tools); memories that carry images; causal core v2
+(three scoring bugs fixed, stats migrated to v2); the language layer's exclamation-reaction system and a
+root-cause fix for one-time injections being consumed; reality intel (7 free sources, ≤1 injection/4h);
+five self-inspection tools (see an image, see a video, browse her album, go quiet, inspect her rules); and
+an auditable Bilibili/credential toolchain plus daily silent-failure checks.
+
+Upgrade: **1.4.0 → 2.0.0**. Default behaviour is unchanged (the experience core is off by default; a
+missing `experience` section means off). The repository is renamed to `dsh-sevenCoreModel`; old links
+redirect and install-path examples are updated.
+
+## What was new in 1.4
 
 - **She checks the sentence before she sends it.** Every group message now goes through a local
   `fishtalk` checker first (read-only, pure statistics, zero-dependency Node CLI, not bundled): stock
@@ -135,12 +184,12 @@ Once installed, and once you have written a character card, she will:
 ## Repository layout
 
 ```
-dsh-sixCoreAIModel/
+dsh-sevenCoreModel/
 ├── INSTALL.md              ← start here
 ├── AGENTS.md               ← hand this to your DSH agent to install it for you
 ├── README.md / README.zh.md
 ├── surfcore/               ← the engine
-│   ├── src/                six cores + bridge (~2 MB of source)
+│   ├── src/                seven cores + bridge (~2 MB of source)
 │   ├── roles/              character cards live here (templates: _TEMPLATE.md / _TEMPLATE.规则.md)
 │   ├── plugins/            DSH plugin (settings UI, presets, Bilibili tools)
 │   ├── dsh/agent-presets/  qq-chat / qq-chat-v2 — installed into DSH by setup-dsh.mjs

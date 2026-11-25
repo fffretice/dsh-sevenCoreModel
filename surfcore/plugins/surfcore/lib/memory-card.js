@@ -404,7 +404,9 @@ export function applyMemoryCardAction(action, payload = {}, { config = memoryCar
       changed = true;
     } else if (action === 'set-first-meet') {
       // 归档已在方法开头做过：多选合并时原记录可以从衰减卡安全移除。
-      const result = designateFirstMeeting(card, payload.ids, { now });
+      // 2026-11-22（PM3 fix4b P0，rev5）：必须把真实 config 传进去——不传的话函数内部
+      // 会按默认 maxRecords=600 大幅误裁，5000 条满卡点一次「多选初次相遇」就只剩 1840 条。
+      const result = designateFirstMeeting(card, payload.ids, { now, config });
       if (!result.ok) return result;
       outcome = { merged: result.merged, removed: result.removed, eventId: result.event?.id };
       changed = true;
@@ -418,6 +420,9 @@ export function applyMemoryCardAction(action, payload = {}, { config = memoryCar
         title: String(payload.title ?? ''),
         pinned: payload.pinned !== false,
         now,
+        // 2026-11-22（PM3 fix4b P0，rev5）：同上，透传真实 config（maxRecords=5000），
+        // 别让一次「合并记忆」把满卡按默认 600 那条线大幅误裁。
+        config,
       });
       if (!result.ok) return result;
       outcome = { merged: result.merged, removed: result.removed, eventId: result.event?.id };

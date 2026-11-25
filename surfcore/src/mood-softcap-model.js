@@ -1,7 +1,7 @@
 /**
  * 五量软上限模型（task-45，纯离线；不接 bridge、不改 mood.js）
  *
- * 来源：dsh-longing 的三条机制（调研见 xiaomian-pm/knowledge/dsh-longing-review.md）
+ * 来源：dsh-longing 的三条机制（调研要点见下）
  *   ① 软上限 + 向基线漂移：越界不硬夹，按 e^(-rate·dt) 回落；平时向 target 漂移。
  *   ② 同类事件 1/(1+n) 递减：1 小时内同类事件第 n 次效果 ×1/(1+n)。
  *   ③ 越界「硬撑」：事件可以把值顶出软上限（hardPush），只在回落时慢慢还；

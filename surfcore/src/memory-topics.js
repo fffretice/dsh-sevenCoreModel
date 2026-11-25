@@ -12,7 +12,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 // 2026-11-08（task-12）：主题索引也要分视图——群聊注入只列「群里能说」的样本，
 // 私聊样本只在私聊视图的 _index.md 里。来源判断复用 memory-card 的 originKindOf。
-import { canEnterGroupView, originKindOf } from './memory-card.js';
+import { canEnterGroupView, isPureMediaPlaceholderText, originKindOf, resolveMemoryCardPaths } from './memory-card.js';
+// 2026-11-22：主题事实行要能标出「这条记忆带图」——指针落回相册路径的逻辑在 memory-media。
+import { DEFAULT_ALBUM_DIR, formatMediaMarker, projectMediaList } from './memory-media.js';
 
 // 核心主题：管理员定的那几个（B 方案）。keywords 越靠前权重越高。
 export const CORE_TOPICS = [
@@ -22,12 +24,28 @@ export const CORE_TOPICS = [
   { name: '群里的规矩', keywords: ['群里别', '不在群里', '别在群里', '私聊', '转述', '规矩', '规则'] },
   { name: '玩闹', keywords: ['啵', '逗', '玩笑', '耍赖', '欺负', '损'] },
   { name: '表情包', keywords: ['表情'] },
-  { name: 'B站和兴趣', keywords: ['B站', 'bili', '视频', ''] },
+  { name: 'B站和兴趣', keywords: ['B站', 'bili', '视频'] },
   { name: '画画', keywords: ['画画', '画一', '画了', '生图', '出图', '画张'] },
   { name: '这台机器', keywords: ['DSH', '助手', '桥接', 'token', '额度'] },
 ];
 
+// 2026-11-22（PM3 fix3 P1-3 兜底）：带 media 但没命中任何核心主题的记录（纯图/图文混排）归到这里。
+// 不加兜底的话，发图人昵称不含核心关键词时纯媒体记忆进不了任何主题，
+// 事后 searchTopics 永远搜不到——P0-1 等于白做。
+export const FALLBACK_TOPIC = '看过的图';
+
+// 参与主题文件重建/索引的主题集合 = 核心主题 + 兜底主题。
+// 兜底主题没有关键词（只由 classifyRecord 的兜底分支产出），所以不混进 CORE_TOPICS 的关键词循环；
+// 放进这里是为了让 rebuildTopics 给它建文件、索引/累积/群视角都沿用既有逻辑。
+const REBUILD_TOPICS = [...CORE_TOPICS, { name: FALLBACK_TOPIC, keywords: [] }];
+
 const MAX_FACTS_PER_TOPIC = 40;
+
+// 2026-11-22（PM3 fix P1-2）：「一条事实正文多宽」是写盘 + 建媒体索引 + 追加写入三处共用的口径，
+// 以前是三个字面量 80 + 一个 120 的第二个写入器，>80 字的事实行就永远对不上媒体索引（静默丢图）。
+// 收成单源常量：以后要调宽度只改这里，三处自动一致。检索侧 mediaKeyText 的 120 是历史长行兜底，
+// 新写入的事实行都 ≤ FACT_TEXT_MAX，那里不会触发（旧长行匹配问题见 P2-1，不在本次范围）。
+export const FACT_TEXT_MAX = 80;
 
 // 「状态型」主题：只有最新一条算数，旧的要标成已被取代（CLAUDE cookbook 里那条「事实会过期」）。
 const STATE_TOPICS = new Set(['头像']);
@@ -53,19 +71,45 @@ function dayOf(record) {
   return String(record?.createdAt || '').slice(0, 10) || '';
 }
 
-/** 把一条记录归类到主题；命中多个取第一个（核心主题按顺序优先）。 */
+/** 把一条记录归类到主题；命中多个取第一个（核心主题按顺序优先），都没命中再按「带图」兜底。 */
 export function classifyRecord(record) {
   const body = `${record?.title || ''} ${record?.text || ''}`;
   for (const t of CORE_TOPICS) {
     if (t.keywords.some((k) => body.includes(k))) return t.name;
   }
+  // 2026-11-22（PM3 fix3 P1-3 兜底）：只对带 media 的记录兜底（纯图/图文混排）；
+  // 普通文字记录没命中核心主题时仍返回 ''，行为逐字不变。
+  if (Array.isArray(record?.media) && record.media.length) return FALLBACK_TOPIC;
   return '';
 }
 
-/** 一条记录 → 一行事实（去掉换行，压到 80 字）。 */
+// 2026-11-22（PM3 fix2 P1-3）：纯图/纯视频记忆的正文只是占位符（`[图片]`/`[视频]`），
+// 真正有信息的是「谁发的」。主题行（rebuildTopics）和媒体索引（buildRecallMediaIndex）必须
+// 用同一个口径，否则主题行永远匹配不到 📎：
+//   · 占位正文 + 带 media + 有 speaker → `群友A：[图片]`——她搜群友名字能捞到「他发过图」这类记忆；
+//   · 没有 speaker / 不是占位正文 / 占位但没 media → 原样返回（非占位记录的行文逐字不变，这是硬约束）。
+// 必须要求 media：卡里还有历史遗留的纯文本 `[视频]` 记录（无 media，且「视频」命中 B站主题关键词），
+// 给它们加前缀会和主题页里已累积的旧行 `[视频]` 撞成两行——那不是本次要修的「纯媒体记忆」。
+// 占位判定收口到 memory-card 的 isPureMediaPlaceholderText（提示词/主题/回顾三处同源），
+// 占位集合只有图片/视频：纯表情/转发/拍一拍不会带 media 进记忆（bridge 纯媒体分支不收表情）。
+
+/** 一条记录的事实正文（归一化空白 + 压到 FACT_TEXT_MAX；带 media 的占位正文加 speaker 前缀）。 */
+function factTextOf(record) {
+  const text = String(record?.text || '').replace(/\s+/g, ' ').trim().slice(0, FACT_TEXT_MAX);
+  // 2026-11-22（PM3 fix3 P2-2）：正则从「单个占位」扩成「纯占位序列」——
+  // 一条消息 2 张图时正文是 `[图片][图片]`，以前匹配不上就不加 speaker，
+  // 主题行变成没有发送人的 `[图片][图片]`，按群友名字搜不到，不同人同日还会并成一行。
+  if (!isPureMediaPlaceholderText(text)) return text;
+  if (!Array.isArray(record?.media) || !record.media.length) return text;
+  const speaker = String(record?.speaker || '').replace(/\s+/g, ' ').trim();
+  if (!speaker) return text;
+  return `${speaker}：${text}`.slice(0, FACT_TEXT_MAX);
+}
+
+/** 一条记录 → 一行事实（去掉换行，压到 FACT_TEXT_MAX 字）。 */
 function factLine(record) {
   const day = dayOf(record);
-  const text = String(record?.text || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+  const text = factTextOf(record);
   if (!day || !text) return '';
   return `- ${day} ${text}`;
 }
@@ -156,7 +200,11 @@ function readPreservedSections(body) {
   return { manual, summary };
 }
 
-/** 合并现有文件事实 + 卡内新事实（按 日期+归一化文本 去重；现有措辞优先）。 */
+/** 合并现有文件事实 + 卡内新事实（按 日期+归一化文本 去重；现有措辞优先）。
+ *  2026-11-22（PM3 fix3 P2-2）：不同发送人同日同图的记录不会被合并——纯图事实正文由
+ *  factTextOf 带上 `发送人：` 前缀，正文不同 → 去重键天然不同（主题行各自一行、各能按名字搜到）。
+ *  这里故意不另加 speaker 字段做键：主题文件只存 `- 日期 正文`，历史行解析出来没有 speaker，
+ *  用 speaker 做键会让旧行每次重建都被当成新行、重复累积。 */
 function mergeFacts(existingFacts, incomingFacts, cap = MAX_FACTS_PER_TOPIC) {
   const byKey = new Map();
   for (const f of existingFacts) {
@@ -204,9 +252,9 @@ export function rebuildTopics(card, memoryDir, now = Date.now()) {
   fs.mkdirSync(paths.dir, { recursive: true });
   fs.mkdirSync(paths.runs, { recursive: true });
 
-  // ① 卡内新事实（按核心主题分桶）
+  // ① 卡内新事实（按核心主题 + 兜底主题分桶）
   const NOISE = /(里聊到|你自己说了|没干啥|规则退成印象|体检跑完|记忆整理|助手指令|\[助手\])/;
-  const buckets = new Map(CORE_TOPICS.map((t) => [t.name, []]));
+  const buckets = new Map(REBUILD_TOPICS.map((t) => [t.name, []]));
   for (const record of card?.records || []) {
     if (String(record?.source || '') === 'digest') continue;
     const body = `${record?.title || ''} ${record?.text || ''}`;
@@ -214,7 +262,9 @@ export function rebuildTopics(card, memoryDir, now = Date.now()) {
     const name = classifyRecord(record);
     if (!name) continue;
     const day = dayOf(record);
-    const text = String(record?.text || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    // 2026-11-22（PM3 fix2 P1-3）：主题行正文走 factTextOf（占位正文会带 speaker 前缀），
+    // 和下面媒体索引同一个口径——否则纯图行只有 `[图片]`，搜群友名字搜不到、📎 也挂不上。
+    const text = factTextOf(record);
     if (!day || !text) continue;
     buckets.get(name).push({
       date: day,
@@ -233,7 +283,13 @@ export function rebuildTopics(card, memoryDir, now = Date.now()) {
   const groupFactsByTopic = new Map();
 
   // ② 逐主题：读旧文件 → 合并累积 → 结论 → 写盘（保留摘要/手写段）
-  for (const t of CORE_TOPICS) {
+  // 兜底主题「看过的图」也走同一条链路：自动建文件、进索引、群视角按 originKind 过滤。
+  // 但兜底主题按需出现：没有媒体事实、也还没有旧文件时不建空文件（生产 0 条 media 时产物零变化）；
+  // 一旦出现带 media 的事实就自动建 `看过的图.md`，之后按累积逻辑保留。
+  const topicDefs = REBUILD_TOPICS.filter((t) => t.name !== FALLBACK_TOPIC
+    || (buckets.get(FALLBACK_TOPIC) || []).length > 0
+    || fs.existsSync(path.join(paths.dir, `${safeName(t.name)}.md`)));
+  for (const t of topicDefs) {
     const name = t.name;
     const file = path.join(paths.dir, `${safeName(name)}.md`);
     let old = '';
@@ -423,19 +479,111 @@ export function listTopics(memoryDir) {
   }
 }
 
-/** 读一个主题的正文。 */
-export function readTopic(memoryDir, name) {
+// ── 2026-11-22：检索带图 ────────────────────────────────────────────────────
+// 主题事实是「一行文字」，重建时 record.media 没写进 md（主题文件格式不动，旧文件照常能读）。
+// 所以检索时按同一个口径回到热卡里对：日期 + 归一化正文（和 rebuildTopics 一样压 80 字），
+// 对上了就把 media 指针一起返回，并拼出相册里的真实路径（见 memory-media.js）。
+// 对不上/没带图的记录，输出和以前完全一样（不多任何字段/标记）。
+const RECALL_MEDIA_INDEX_CACHE = new Map(); // cardPath -> { mtimeMs, size, map }
+
+/** 事实行的归一化正文：去掉 supersede 标记和所有空白，和写盘/读盘两边口径一致。 */
+function mediaKeyText(text) {
+  return String(text || '')
+    .replace(/（已被取代[^）]*）/g, '')
+    .replace(/\s+/g, '')
+    .trim()
+    .slice(0, 120);
+}
+
+/**
+ * 建「日期|归一化正文 → media 指针」索引（只读热卡）。
+ * 按 mtime+size 缓存：热卡是 MB 级，不能每次搜索都全量 JSON.parse。
+ * 读不到/解析失败返回 null（检索退化成不带图，不能因此搜不了记忆）。
+ */
+function buildRecallMediaIndex(memoryDir) {
+  const cardPath = resolveMemoryCardPaths(memoryDir).json;
+  let stat = null;
+  try { stat = fs.statSync(cardPath); } catch { return null; }
+  // 2026-11-22：mtimeMs 在同一秒内多次写时不变，size 也可能一样——缓存会命中旧的空 map，
+  // 导致「明明加了 media 却查不到」。加 ino + 更细的 ctime 一起判断。
+  const cached = RECALL_MEDIA_INDEX_CACHE.get(cardPath);
+  if (cached
+    && cached.mtimeMs === stat.mtimeMs
+    && cached.size === stat.size
+    && cached.ino === stat.ino
+    && cached.ctimeMs === stat.ctimeMs) return cached.map;
+  const map = new Map();
+  try {
+    const raw = JSON.parse(fs.readFileSync(cardPath, 'utf8'));
+    for (const record of Array.isArray(raw?.records) ? raw.records : []) {
+      const media = Array.isArray(record?.media) ? record.media : [];
+      if (!media.length) continue;
+      // 日期和写进主题文件的口径一致：dayOf(record) = createdAt 前 10 位。
+      const day = String(record?.createdAt || '').slice(0, 10);
+      // 2026-11-22（PM3 fix2 P1-3）：正文和 rebuildTopics 同源（factTextOf），
+      // 主题行写 `群友A：[图片]`、索引键也必须是 `群友A：[图片]`，否则纯图行永远匹配不到 media。
+      const text = factTextOf(record);
+      if (!day || !text) continue;
+      const key = `${day}|${mediaKeyText(text)}`;
+      const list = map.get(key);
+      if (list) list.push(...media);
+      else map.set(key, [...media]);
+    }
+  } catch {
+    return null;
+  }
+  RECALL_MEDIA_INDEX_CACHE.set(cardPath, { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, ctimeMs: stat.ctimeMs, map });
+  return map;
+}
+
+/** 懒加载检索索引：没有命中就不必读热卡。 */
+function recallMediaIndex(memoryDir, albumDir) {
+  const map = buildRecallMediaIndex(memoryDir);
+  if (!map || !map.size) return null;
+  return { map, albumDir: albumDir || DEFAULT_ALBUM_DIR };
+}
+
+/** 一行事实（去掉 `- ` 前缀后的文本）→ media 指针；没带图返回空数组。 */
+function mediaForFactText(text, index) {
+  if (!index) return [];
+  const m = String(text || '').match(/^(\d{4}-\d{2}-\d{2}) (?:\[[a-z]+\] )?(.+)$/);
+  if (!m) return [];
+  const raw = index.map.get(`${m[1]}|${mediaKeyText(m[2])}`);
+  if (!raw || !raw.length) return [];
+  return projectMediaList(raw, { albumDir: index.albumDir });
+}
+
+/** 读一个主题的正文。withMedia=true 时在带图的事实行尾加 ` 📎` 标记（只加在内存里，不改文件）。 */
+export function readTopic(memoryDir, name, { withMedia = true, albumDir = DEFAULT_ALBUM_DIR } = {}) {
   const paths = resolveTopicPaths(memoryDir);
   const file = path.join(paths.dir, `${safeName(name)}.md`);
+  let text = '';
   try {
-    return fs.readFileSync(file, 'utf8');
+    text = fs.readFileSync(file, 'utf8');
   } catch {
     return '';
   }
+  if (!withMedia) return text;
+  const index = recallMediaIndex(memoryDir, albumDir);
+  if (!index) return text;
+  let touched = false;
+  const lines = text.split('\n').map((line) => {
+    if (!line.startsWith('- ')) return line;
+    const media = mediaForFactText(line.slice(2), index);
+    if (!media.length) return line;
+    touched = true;
+    // 主题正文一行一条事实，只给相册 id（检索结果那边才带真实路径，免得正文被路径撑爆）。
+    return `${line}${formatMediaMarker(media, { withPath: false })}`;
+  });
+  return touched ? lines.join('\n') : text;
 }
 
-/** 在主题文件里搜关键词，返回 [{ topic, line }]。 */
-export function searchTopics(memoryDir, query, limit = 12) {
+/**
+ * 在主题文件里搜关键词，返回 [{ topic, line, media? }]。
+ * media 只在命中记录带图时出现（[{kind, albumId, messageId, desc, path}]），
+ * 不带图的命中结构和以前完全一样。
+ */
+export function searchTopics(memoryDir, query, limit = 12, { withMedia = true, albumDir = DEFAULT_ALBUM_DIR } = {}) {
   const q = String(query || '').trim();
   if (!q) return [];
   const paths = resolveTopicPaths(memoryDir);
@@ -446,13 +594,23 @@ export function searchTopics(memoryDir, query, limit = 12) {
   } catch {
     return [];
   }
+  let mediaIndex; // undefined=还没算; null=算过但没有可用索引
+  const getMediaIndex = () => {
+    if (mediaIndex === undefined) mediaIndex = withMedia ? recallMediaIndex(memoryDir, albumDir) : null;
+    return mediaIndex;
+  };
   for (const f of files) {
     let body = '';
     try { body = fs.readFileSync(path.join(paths.dir, f), 'utf8'); } catch { continue; }
     for (const line of body.split('\n')) {
       if (!line.startsWith('- ')) continue;
       if (!line.includes(q)) continue;
-      out.push({ topic: f.replace(/\.md$/, ''), line: line.slice(2, 140) });
+      const hit = { topic: f.replace(/\.md$/, ''), line: line.slice(2, 140) };
+      if (withMedia) {
+        const media = mediaForFactText(hit.line, getMediaIndex());
+        if (media.length) hit.media = media;
+      }
+      out.push(hit);
       if (out.length >= limit) return out;
     }
   }
@@ -471,7 +629,9 @@ export function appendTopicFact(memoryDir, topicName, fact, { at = new Date(), s
     body = `# ${topicName}\n\n> 自动整理。带日期，越靠前越新。\n\n`;
   }
   const day = at.toISOString().slice(0, 10);
-  const line = `- ${day} ${String(fact).replace(/\s+/g, ' ').slice(0, 120)}`;
+  // 2026-11-22（PM3 fix P1-2）：以前这里写 120，和 rebuildTopics 的 80 是两个宽度——
+  // 长事实写进来之后，媒体索引（按 80 建键）永远匹配不到这一行。统一用 FACT_TEXT_MAX。
+  const line = `- ${day} ${String(fact).replace(/\s+/g, ' ').slice(0, FACT_TEXT_MAX)}`;
   const lines = body.split('\n');
   // supersede：把旧行标成「已被取代」
   for (let i = 0; i < lines.length; i += 1) {

@@ -180,6 +180,11 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     fishChatWindows, evaluateConversationFishGuard, fishGuardSendBlock, recordFishWindow,
     tokenGuardWakeBlock, tokenGuardSendBlock, bridgeDailyUsage, learnerBudgetBlock,
     buildWakePromptV2, buildWakeSnapshotV2, wakeFoldedNoticeV2, sendWakePromptV2, socialV2,
+    // 2026-11-25（经验核心生产态验收）：直接调「她开口」的入口，模拟真实链路的输入侧。
+    causalSpoke,
+    // 2026-11-25：暴露经验核心维护入口（只在测试夹具里；生产桥接不暴露）。
+    // 走 context 里注入的 experienceHooks（本进程 realm），和 autoBindings 是同一个模块实例。
+    experienceUpdateSceneProfiles: () => experienceHooks.updateSceneProfiles(),
     currentRoleHint, currentRoleHintV2, adminPromptLine, ownerMessageTag,
     memoryCardPromptBlock, recordMemoryInboxEvent, recordSelfMemoryEvent,
     refreshMode, modeAllowed, trackTurnEvent, replayPendingWakeReasonsV2,
@@ -214,7 +219,44 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
   };
   bot.onPrivateMessage(async (event) => {`);
   const timers = new Set();
+  // 2026-11-25：自动补齐 bridge.js 的**本地** import 绑定。
+  // 手动清单长期落后于 bridge（今天 bridge 有 80+ 个 import，这里只手工列了 40 个），
+  // 少一个绑定整个 harness 就在加载阶段抛 ReferenceError，VM 用例全挂（今天实测就是
+  // createPendingRules / path.dirname(process.execPath) 两处）。
+  // 做法：按 bridge.js 原文解析 `import {a, b as c} from './x.js'`，动态 import 本地模块后
+  // 把「bridge 里用的名字」注入 context。放在 context 最前面，后面手写的桩/globals 仍然覆盖它。
+  const autoBindings = await (async () => {
+    const out = {};
+    try {
+      const original = fs.readFileSync(path.join(root, 'src/bridge.js'), 'utf8');
+      const re = /^import\s+(?:\{([\s\S]*?)\}|([A-Za-z_$][\w$]*))\s+from\s+'(\.[^']+)';/gm;
+      const base = pathToFileURL(path.join(root, 'src/bridge.js')).href;
+      for (const m of original.matchAll(re)) {
+        try {
+          const mod = await import(new URL(m[3], base).href);
+          const parts = m[1] ? m[1].split(',').map((s) => s.trim()).filter(Boolean) : [m[2]];
+          for (const part of parts) {
+            const [orig, alias] = part.split(/\s+as\s+/).map((s) => s.trim());
+            out[alias || orig] = mod[orig];
+          }
+        } catch {}
+      }
+    } catch {}
+    return out;
+  })();
+  // 2026-11-25（经验核心生产态验收）：测试进程 realm 的维护入口。
+  // autoBindings 已经把同一路径的模块 import 进本 realm，这里拿到的就是同一个单例。
+  const experienceHooks = {
+    async updateSceneProfiles() {
+      try {
+        const m = await import(new URL('./experience-core.js', pathToFileURL(path.join(root, 'src/bridge.js')).href).href);
+        return await m.updateSceneProfiles();
+      } catch { return null; }
+    },
+  };
   const context = vm.createContext({
+    ...autoBindings,
+    experienceHooks,
     fs, os, path, http, crypto, fileURLToPath, URL, Buffer, AbortSignal, console: { log() {}, error() {} },
     fetch: fakeFetch,
     // 锁文件探测用（bridge.js 顶层的 consolePortInUse）；
@@ -223,7 +265,9 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     // process 桩要带 env：voice-core / bridge 会读 process.env.FFMPEG_PATH、FFPROBE_PATH 等。
     // 之前只给 pid/platform/kill/exit，导致 `process.env.FFMPEG_PATH` 直接抛 TypeError。
     // DSH_HOME 指向临时目录：记忆卡的 inbox / 注入块只能写在 fixture 里，绝不能碰真实用户数据。
-    process: { pid: process.pid, platform: process.platform, kill: process.kill, env: { DSH_HOME: path.join(temp, 'dsh') }, exit: (code) => { throw new Error('unexpected exit ' + code); } },
+    // 2026-11-25：补 execPath——bridge.js 顶层 resolveFishtalkBin 会 path.dirname(process.execPath)，
+    // 缺这个字段会让整个 harness 在加载阶段就抛 ERR_INVALID_ARG_TYPE（既有测试全挂）。
+    process: { pid: process.pid, platform: process.platform, execPath: process.execPath, kill: process.kill, env: { DSH_HOME: path.join(temp, 'dsh') }, exit: (code) => { throw new Error('unexpected exit ' + code); } },
     setTimeout: (fn, ms) => { const timer = setTimeout(fn, ms); timers.add(timer); return timer; },
     clearTimeout, setInterval: () => ({ unref() {} }), clearInterval: () => {},
     NodeApiClient: class { constructor() { return api; } },

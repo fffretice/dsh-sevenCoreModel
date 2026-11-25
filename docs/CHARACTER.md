@@ -72,7 +72,7 @@ Delete this section if your character is not that kind of person. Its job is to 
 ### 三·七、What kind of person you want to be — long-term direction
 
 This section is extracted **on its own** and injected separately (the bridge matches the heading "三·七"),
-and the narrative core compares against it every night. Write two or three things she cares about.
+and the narrative layer compares against it every night. Write two or three things she cares about.
 Not "be obedient".
 
 > This section is the line between "she has her own goals" and "she exists to please you".
@@ -119,6 +119,8 @@ At the bottom there are **three auto-managed sections** (`<!-- AUTO:owner -->` e
 
 ## 4. Which core reads what
 
+The framework has seven cores: personality, rules, memory, emotion, causality, language and experience.
+
 | Core | Reads | Writes |
 | --- | --- | --- |
 | Personality | the whole `roles/<name>.md` | nothing |
@@ -126,7 +128,11 @@ At the bottom there are **three auto-managed sections** (`<!-- AUTO:owner -->` e
 | Memory | the memory card (`characters/`) | everything that happens |
 | Emotion | not the card — it reads the *trait bias* (e.g. "lazy" → energy baseline −0.08) | `state/mood.json` |
 | Causality | not the card | `state/causal.json` |
-| Narrative | memory + causal log | `state/narrative.jsonl` |
+| Language | the character card's speech habits + her own recent samples | `state/style.json` |
+| Experience | context windows, her own recorded actions, environment aggregates (`state/experience/`) | `state/experience/` (records, preview, scenes, sources, links) |
+
+> **Narrative is not a core.** It grows out of memory + causality (`state/narrative.jsonl`) and is kept as
+> a subsystem; before 2.0 it was listed here as the sixth core.
 
 So: **to change how she behaves with state**, tune the program (`src/mood.js` couplings);
 **to change who she sounds like**, edit the character card.

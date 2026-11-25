@@ -91,7 +91,10 @@ async function checkQQ() {
     let text = '';
     try { text = fs.readFileSync(p, 'utf8'); } catch { continue; }
     for (const line of text.split('\n')) {
-      if (/风控|账号异常|被限制|冻结|频率限制/.test(line)) { riskHits++; if (samples.length < 3) samples.push(line.slice(0, 120)); }
+      // 2026-11-25：只在「日志自己的事件描述」里找风控字样，先剥掉引号里的用户原文——
+      // 否则群友说一句「最后还是风控」就会被误判成 P0（11-25 凌晨就是这么误报的）。
+      const bare = line.replace(/"[^"]*"/g, '""');
+      if (/风控|账号异常|被限制|冻结|频率限制/.test(bare)) { riskHits++; if (samples.length < 3) samples.push(line.slice(0, 120)); }
       if (/发送失败|send.*failed|rejected|retcode":100/.test(line)) sendFail++;
       if (/成功 \d+\/\d+ 条|工具发送表情/.test(line)) sendOk++;
     }
@@ -182,7 +185,7 @@ async function checkPromptBlocks() {
   const prompt = r.json?.prompt || '';
   if (!prompt) { add(1, '注入块', '拿不到 wake-prompt', JSON.stringify(r.json || r.error || '').slice(0, 120), '接口异常', '手动调一次看看'); return; }
   const required = [
-    '【你现在叫角色', '【你现在的状态】', '【可用表情包】', '【表情包策略', '【人格卡',
+    '【关于你自己】', '【你现在的状态】', '【表情包策略', '【人格卡',
     '【你自己认的规矩】', '【记忆卡', '【今天的额度】',
   ];
   const missing = required.filter((m) => !prompt.includes(m));
