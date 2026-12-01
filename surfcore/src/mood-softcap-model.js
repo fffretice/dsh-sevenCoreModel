@@ -1,7 +1,7 @@
 /**
  * 五量软上限模型（task-45，纯离线；不接 bridge、不改 mood.js）
  *
- * 来源：dsh-longing 的三条机制（调研要点见下）
+ * 来源：dsh-longing 的三条机制（调研见 character-pm/knowledge/dsh-longing-review.md）
  *   ① 软上限 + 向基线漂移：越界不硬夹，按 e^(-rate·dt) 回落；平时向 target 漂移。
  *   ② 同类事件 1/(1+n) 递减：1 小时内同类事件第 n 次效果 ×1/(1+n)。
  *   ③ 越界「硬撑」：事件可以把值顶出软上限（hardPush），只在回落时慢慢还；
@@ -289,7 +289,7 @@ const SIGNAL_V1_RE = /(帮我|给我|替我|请你|麻烦你|你去|你来|你�
 const SIGNAL_EXTRA_RE = /发到|看看你|截图|回答|附上|收拾|研究|去.{0,4}(搜|听)/;
 const CHAT_RE = /(^|，)(哈哈|笑死|草|离谱|逆天|真的假的)/;
 // 主语不是她 / 叙述别人：去掉，避免「我给我的 DSH 拓展了全功能」这种被当成使唤
-const NOISE_RE = /^(我|我们|他|她|他们|你们)|助手小姐|助手鱼|豆包|PM鱼|ds superagent/;
+const NOISE_RE = /^(我|我们|他|她|他们|你们)|助手小姐|助手|豆包|PM鱼|ds superagent/;
 // 教学/规矩/未来约束：交给 moodTaught，不走 ask
 const TEACH_RE = /^(以后|下次|记得|不要|别|不准)|(以后|下次).{0,12}(要|别|不要|记得|不准)/;
 

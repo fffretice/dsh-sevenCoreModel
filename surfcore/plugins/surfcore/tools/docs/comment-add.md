@@ -53,12 +53,12 @@
 
 **示例：**
 
-给视频`av243322853`发送内容为`测试test[泠鸢yousa_awsl]`的评论（带有表情转义符），平台标识为1（web端）
+给视频`av1000000024`发送内容为`测试test[泠鸢yousa_awsl]`的评论（带有表情转义符），平台标识为1（web端）
 
 ```shell
 curl 'https://api.bilibili.com/x/v2/reply/add' \
 --data-urlencode 'type=1' \
---data-urlencode 'oid=243322853' \
+--data-urlencode 'oid=1000000024' \
 --data-urlencode 'message=测试test[泠鸢yousa_awsl]' \
 --data-urlencode 'plat=1' \
 --data-urlencode 'csrf=xxx' \
@@ -78,8 +78,8 @@ curl 'https://api.bilibili.com/x/v2/reply/add' \
         "success_toast": "发送成功",
         "need_captcha": false,
         "url": "",
-        "rpid": 3043212039,
-        "rpid_str": "3043212039",
+        "rpid": 1000000023,
+        "rpid_str": "1000000023",
         "dialog": 0,
         "dialog_str": "0",
         "root": 0,
@@ -102,10 +102,10 @@ curl 'https://api.bilibili.com/x/v2/reply/add' \
             }
         },
         "reply": {
-            "rpid": 3043212039,
-            "oid": 243322853,
+            "rpid": 1000000023,
+            "oid": 1000000024,
             "type": 1,
-            "mid": 293793435,
+            "mid": 1000000012,
             "root": 0,
             "parent": 0,
             "dialog": 0,
@@ -115,13 +115,13 @@ curl 'https://api.bilibili.com/x/v2/reply/add' \
             "fansgrade": 0,
             "attr": 0,
             "ctime": 1592233764,
-            "rpid_str": "3043212039",
+            "rpid_str": "1000000023",
             "root_str": "0",
             "parent_str": "0",
             "like": 0,
             "action": 0,
             "member": {
-                "mid": "293793435",
+                "mid": "1000000012",
                 "uname": "社会易姐QwQ",
                 "sex": "男",
                 "sign": "高中技术宅一枚，爱好MC&电子&8-bit音乐&数码&编程，资深猿厨",
@@ -257,13 +257,13 @@ curl 'https://api.bilibili.com/x/v2/reply/add' \
 
 **示例：**
 
-点赞视频`av243322853`下评论`rpid=3039053308`
+点赞视频`av1000000024`下评论`rpid=1000000013`
 
 ```shell
 curl 'https://api.bilibili.com/x/v2/reply/action' \
 --data-urlencode 'type=1' \
---data-urlencode 'oid=243322853' \
---data-urlencode 'rpid=3039053308' \
+--data-urlencode 'oid=1000000024' \
+--data-urlencode 'rpid=1000000013' \
 --data-urlencode 'action=1' \
 --data-urlencode 'csrf=xxx' \
 -b 'SESSDATA=xxx'
@@ -315,13 +315,13 @@ curl 'https://api.bilibili.com/x/v2/reply/action' \
 
 **示例：**
 
-点踩视频`av243322853`下评论`rpid=3039053308`
+点踩视频`av1000000024`下评论`rpid=1000000013`
 
 ```shell
 curl 'https://api.bilibili.com/x/v2/reply/hate' \
 --data-urlencode 'type=1' \
---data-urlencode 'oid=243322853' \
---data-urlencode 'rpid=3039053308' \
+--data-urlencode 'oid=1000000024' \
+--data-urlencode 'rpid=1000000013' \
 --data-urlencode 'action=1' \
 --data-urlencode 'csrf=xxx' \
 -b 'SESSDATA=xxx'
@@ -372,13 +372,13 @@ curl 'https://api.bilibili.com/x/v2/reply/hate' \
 
 **示例：**
 
-删除`av243322853`下评论`rpid=3039053308`
+删除`av1000000024`下评论`rpid=1000000013`
 
 ```shell
 curl 'https://api.bilibili.com/x/v2/reply/del' \
 --data-urlencode 'type=1' \
---data-urlencode 'oid=243322853' \
---data-urlencode 'rpid=3039053308' \
+--data-urlencode 'oid=1000000024' \
+--data-urlencode 'rpid=1000000013' \
 --data-urlencode 'csrf=xxx' \
 -b 'SESSDATA=xxx'
 ```
@@ -429,12 +429,12 @@ curl 'https://api.bilibili.com/x/v2/reply/del' \
 
 **示例：**
 
-置顶视频`av243322853`下评论`rpid=2940645593`
+置顶视频`av1000000024`下评论`rpid=2940645593`
 
 ```shell
 curl 'https://api.bilibili.com/x/v2/reply/top' \
 --data-urlencode 'type=1' \
---data-urlencode 'oid=243322853' \
+--data-urlencode 'oid=1000000024' \
 --data-urlencode 'rpid=2940645593' \
 --data-urlencode 'action=1' \
 --data-urlencode 'csrf=xxx' \

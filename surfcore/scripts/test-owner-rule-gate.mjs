@@ -12,8 +12,8 @@ const CFG = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8'));
 
 let ok = 0; const cases = [];
 const check = (name, pass, got = '') => { cases.push({ name, pass, got }); if (pass) ok += 1; };
-const SELF = ['角色昵称', '角色', '角色'];
-const JOKE = '@角色昵称 10块90系塞一起我就可以给你本地部署几百B的ds4.1';
+const SELF = ['角色', '角色', '旧名'];
+const JOKE = '@角色 10块90系塞一起我就可以给你本地部署几百B的ds4.1';
 const t = (text, opts = {}) => classifyOwnerRule(text, { selfNicknames: SELF, ...opts });
 
 // 1) 事故复现
@@ -32,7 +32,7 @@ check('G7 @别人不进核心', t('@oua 10块90系塞一起我就可以给你本
 check('G8 URL 不进规则', t('以后看 https://x.com/foo/status/1 记得看完', { inPrivate: false, direct: true }).action === 'skip');
 check('G9 问句不进规则', t('你觉得这个应该怎么弄？', { inPrivate: false, direct: true }).action === 'skip');
 check('G10 超长群句不进规则', t('以后' + '你'.repeat(100), { inPrivate: false, direct: true }).action === 'skip');
-check('G11 纯 @ 寒暄不进核心（候选池）', t('@角色昵称 你好啊', { inPrivate: false, direct: true }).action === 'pending');
+check('G11 纯 @ 寒暄不进核心（候选池）', t('@角色 你好啊', { inPrivate: false, direct: true }).action === 'pending');
 check('G12 交易梗不进核心（候选池）', t('有要出的直接M我，不砍价一律50元', { inPrivate: false, direct: true }).action === 'pending');
 check('G13 群叙述式「我…给你」不进核心', t('我就可以给你本地部署几百B的ds4.1', { inPrivate: false, direct: true }).action === 'pending');
 check('G14 「仔细一想/感觉」开头无强规则标记 → 候选', t('仔细一想感觉我可以给你弄点东西', { inPrivate: false, direct: true }).action === 'pending');
@@ -41,7 +41,7 @@ check('G15 私聊同一句（含前提）→ 核心', t('仔细一想感觉我�
 check('G16 strip @ 昵称', stripOwnerMentions(JOKE) === '10块90系塞一起我就可以给你本地部署几百B的ds4.1');
 check('G17 规则标记识别', hasRuleMarker('以后别这样') === true && hasRuleMarker('今天天气不错') === false);
 check('G18 价格/玩梗识别', looksLikeJokeOrTrade(JOKE).any === true && looksLikeJokeOrTrade('以后记得带称呼').any === false);
-check('G19 @别人判定', mentionsOnlyOthers('@oua 你好', SELF) === true && mentionsOnlyOthers('@角色昵称 你好', SELF) === false);
+check('G19 @别人判定', mentionsOnlyOthers('@oua 你好', SELF) === true && mentionsOnlyOthers('@角色 你好', SELF) === false);
 check('G20 关闭开关可回退', classifyOwnerRule('随便说说', { inPrivate: false, direct: true, cfg: { enabled: false } }).action === 'core');
 
 // 5) task-30 A：私聊两级路由（core/teaching-ish/junk）
@@ -83,7 +83,9 @@ check('S7 bridge A-C-D 接线（route/shadow/enabled=false 回退）', /routePri
 // 9) bridge 接线静态断言（2026-11-09 已接线，未部署）
 check('S1 bridge 引入 classifyOwnerRule', /import \{[^}]*classifyOwnerRule[^}]*\} from '\.\/owner-rule-gate\.js'/.test(SRC));
 check('S2 仅群聊生效（私聊保持现状）', /if \(isOwner && !inPrivate\) \{/.test(SRC) && /direct: directTalk/.test(SRC));
-check('S3 语义闸日志 + pending 转候选池', /\[规则\] 语义闸（\$\{gate\.reason\}）/.test(SRC) && /pendingRules\.add\(String\(cleanText\)\.slice\(0, 80\)/.test(SRC));
+check('S3 语义闸日志 + pending 转候选池', /\[规则\] 语义闸（\$\{gate\.reason\}）/.test(SRC) && /addPendingCandidate\(cleanText, \{ source: 'group'/.test(SRC));
+// 2026-12-01（P2）：候选池入池要带 env/说话人/msgId（统一入口 addPendingCandidate）
+check('S3b 候选池入池带 env/speaker/msgId', /addPendingCandidate\(pendingText, \{[^}]*envKey: poolEnvKey, speakerId: poolSpeakerId/.test(SRC) && /function addPendingCandidate\(text/.test(SRC) && /function noteTeaching\(\{ text, isOwner, context = '', key = '', direct = false, speakerId = ''/.test(SRC));
 check('S4 规则写入带审计字段', /gate: 'semantic-v1'/.test(SRC) && /gateReason: String\(audit\.reason/.test(SRC) && /fromKey: String\(audit\.key/.test(SRC));
 check('S5 config rulesGate.enabled 默认 true', CFG.socialV2?.rulesGate?.enabled === true);
 

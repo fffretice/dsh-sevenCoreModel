@@ -21,7 +21,7 @@ import * as realCrypto from 'node:crypto';
 const root = fileURLToPath(new URL('..', import.meta.url));
 const FIXED_NOW = 1765000000000;
 let seedState = 42;
-const seededRandom = () => { seedState = (seedState * 1664525 + 1013904223) >>> 0; return seedState / 4294967296; }; // release-audit: allow（PRNG 常量，不是 QQ 号）
+const seededRandom = () => { seedState = (seedState * 1664525 + 1013904223) >>> 0; return seedState / 4294967296; };
 const resetSeed = () => { seedState = 42; };
 Math.random = seededRandom;
 
@@ -174,18 +174,18 @@ try {
     assert.ok([-1, 0, 1].includes(fb.valence), `非法 valence：${fb.valence}`);
     assert.ok(typeof fb.direct === 'boolean');
     assert.ok(typeof fb.confidence === 'number');
-    assert.ok(['heuristic', 'pending_deep', 'deep'].includes(fb.judge), `非法 judge：${fb.judge}`);
+    assert.ok(['heuristic', 'pending_deep', 'deep', 'adapter'].includes(fb.judge), `非法 judge：${fb.judge}`);
     assert.ok(Array.isArray(fb.evidence) && fb.evidence.length <= 2, 'evidence ≤2 且可空');
     assert.equal(r.experienceType, 'episodic', '生产记录要带 v0.7 experienceType');
     assert.ok(r.env && r.env.key, '生产记录要带 env.key');
     assert.ok(r.action && r.action.type && Array.isArray(r.action.steps), '生产记录要带 action{type,steps}');
     assert.ok(r.outcome && 'goalReached' in r.outcome && 'feedback' in r.outcome, 'outcome{goalReached,feedback}');
   }
-  const negative = finalized.filter((r) => Number(r.outcome?.feedback?.valence) < 0);
-  assert.ok(negative.length >= 1, '生产数据里出现被嫌/被纠正/被敷衍，必须判成负向（不是「有人说话=接住」）');
-  // v0.2 第二轮：歧义信号不能被判成极性（同一窗口里既有负向又有「？/哈哈」→ 负向优先，但类型必须合法）
-  assert.equal(finalized.some((r) => r.outcome?.feedback?.type === 'ambiguous' && Number(r.outcome?.feedback?.valence) !== 0), false, 'ambiguous 必须 valence=0');
-  assert.ok(finalized.some((r) => ['corrected', 'mocked', 'called_out'].includes(r.outcome?.feedback?.type)), '负向判定要落到 corrected/mocked/called_out');
+  // v0.9：启发式不再产极性；没有深度判定（本自验无 API key）时全部 pending_deep，只保留 direct 事实
+  const pending = finalized.filter((r) => r.outcome?.feedback?.judge === 'pending_deep');
+  assert.ok(pending.length >= 1, '无模型时判定必须标 pending_deep');
+  assert.equal(finalized.some((r) => r.outcome?.feedback?.judge === 'heuristic' && (Number(r.outcome?.feedback?.valence) !== 0 || r.outcome?.feedback?.type !== 'ambiguous')), false, '不能落启发式极性');
+  assert.ok(finalized.every((r) => ['ambiguous', 'engaged', 'answered', 'corrected', 'mocked', 'called_out', 'dismissed', 'ambient'].includes(r.outcome?.feedback?.type)), 'type 必须在 schema 枚举内');
   assert.ok(opens.length >= 0, 'open 记录是允许的（窗口未满）');
   const profiles = JSON.parse(fs.readFileSync(path.join(expDir, 'profiles.json'), 'utf8'));
   assert.ok(Object.keys(profiles.profiles || {}).length >= 1, 'profiles.json 至少有一个环境画像');
@@ -205,13 +205,13 @@ try {
   const row = preview[preview.length - 1];
   assert.ok(row.block.includes('【以前类似情境】'));
   assert.ok(row.block.length <= 300);
-  assert.ok(row.judgments.length >= 1 && row.judgments.some((j) => (j.evidence || []).length >= 1 && j.evidence[0].text), '预览要能看出判定 + 依据原话');
+  assert.ok(row.judgments.length >= 1 && row.judgments.every((j) => j.outcome?.judge === 'pending_deep' || j.outcome?.judge === 'adapter'), '无模型时预览判定为 pending_deep（深判后才回填依据）');
   // v0.5：唤醒时采集的「她看到的」观察样本
   const records2 = fs.readFileSync(path.join(expDir, 'records.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
   const observed = records2.filter((r) => r.kind === 'observed');
   assert.ok(observed.length >= 1, '唤醒时应从真实窗口抽到「她看到的」观察样本');
   assert.ok(observed.length <= 30, '观察样本每日上限 30');
-  assert.ok(observed.every((o) => o.status === 'pending_judge' && o.judge === 'pending_deep' && String(o.observation?.what || '').length <= 120 && o.env?.key), '观察样本：pending_judge + env.key + ≤120 字摘要');
+  assert.ok(observed.every((o) => ['observed_pending', 'pending_judge'].includes(o.status) && o.observedPending === true && o.judge === 'pending_deep' && String(o.observation?.what || '').length <= 120 && o.env?.key), '观察样本：observed_pending 标记 + env.key + ≤120 字摘要');
   assert.ok(Array.isArray(row.observed) && row.observed.length >= 1, 'shadow 预览要展示「抽到了什么」观察样本');
   assert.equal(JSON.stringify(row.block).includes('模拟上下文'), false, '观察样本原话不能进注入块');
   assert.ok(Array.isArray(row.culture), 'v0.6：shadow 预览要有 culture 一栏');
@@ -219,7 +219,7 @@ try {
   const logText = fs.existsSync(path.join(simHarness.temp, 'state', 'bridge.log')) ? fs.readFileSync(path.join(simHarness.temp, 'state', 'bridge.log'), 'utf8') : '';
   const expLines = logText.split('\n').filter((l) => l.includes('[经验]'));
   assert.equal(expLines.some((l) => /失败|异常|Error/.test(l)), false, `[经验] 日志里出现异常：${expLines.filter((l) => /失败|异常/.test(l)).join(' | ')}`);
-  pass(`生产数据：20 条消息跑通 3 处接线，${finalized.length} 条判定落盘（负向 ${negative.length} 条）、profiles 画像正确、preview 含判定/依据、[经验] 日志无异常`);
+  pass(`生产数据：20 条消息跑通 3 处接线，${finalized.length} 条判定落盘（pending_deep ${pending.length} 条）、profiles 画像正确、preview 含判定/依据、[经验] 日志无异常`);
 
   // ── 真实数据下关闭 vs shadow：prompt 逐字节一致 ─────────────────────────
   const finalExpFiles = {
@@ -253,7 +253,9 @@ try {
     assert.ok(livePrompt.includes('【以前类似情境】'), 'live prompt 缺经验块标题');
     const added = livePrompt.length - offKeyPrompt.length;
     assert.ok(added > 0 && added < 320, `live 新增体积应在 300 字级别（实际 ${added}）`);
-    assert.equal(/手机号|家庭住址|不是这样|你又在说啥/.test(livePrompt), false, 'live prompt 不能回显群友敏感原话');
+    const blockStart0 = livePrompt.indexOf('【以前类似情境】');
+    const blockText0 = livePrompt.slice(blockStart0);
+    assert.equal(/手机号|家庭住址|不是这样|你又在说啥/.test(blockText0), false, '经验块不能回显群友敏感原话（基线 prompt 的记忆卡内容不在本检查范围）');
     const blockStart = livePrompt.indexOf('【以前类似情境】');
     const block = livePrompt.slice(blockStart, blockStart + 400).split('\n\n')[0];
     assert.ok(block.length <= 300, `注入块 ≤300 字（实际 ${block.length}）`);

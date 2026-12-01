@@ -13,7 +13,9 @@ const check = (name, pass, got = '') => { cases.push({ name, pass, got }); if (p
 check('S1 helper 存在', /function multiSpeakerHintLine\(key, recentMessages = \[\]\)/.test(SRC));
 check('S2 只对 group: 生效', /if \(!String\(key\)\.startsWith\('group:'\)\) return '';/.test(SRC));
 check('S3 阈值是 ≥2 个说话人', /if \(speakers\.size < 2\) return '';/.test(SRC));
-check('S4 已拼进 wake prompt base', /\+\s*quoteHint \+ multiSpeakerLine \+ (ownerUnansweredLine \+ )?(lateTurnLine \+ recentLinksLine \+ )?taskAnnounce/.test(SRC));
+// 2026-12-01（P1-promptcache）：base 从「一条长字符串拼接」改成「块数组 + 分层拼装」。
+// 语义不变：multiSpeakerLine 仍然作为独立块进 wake prompt；这里改成断言新结构。
+check('S4 已拼进 wake prompt base', /\{ id: 'multiSpeaker', text: multiSpeakerLine \}/.test(SRC) && /const wakePromptBlocks = \[/.test(SRC));
 check('S5 文案含引用/称呼要求', /默认带上 replyToMessageId 或称呼/.test(SRC) && /好几个人在说话/.test(SRC));
 check('S6 末尾含 M4 信息指引（29 字）', /最近几条是谁说的、几点的，看上面的引用列表，别只看最后一条/.test(SRC));
 

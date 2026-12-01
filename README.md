@@ -10,9 +10,78 @@ This is not another "LLM wired to a chat app" framework. It gives the model an i
 a memory that forgets, a circadian rhythm, and two hands (QQ + Bilibili) — and it makes
 all of those things **interact**, so behaviour changes with state instead of being executed.
 
-Current release: **2.0.0**.
+Current release: **2.1.0**.
 
-## What's new in 2.0 — SevenCoreModel
+## What's new in 2.1 — She learns while it talks
+
+**The seventh core leaves shadow mode, and the language core learns to look before it speaks.**
+In 2.0 the experience core could judge what just happened, but everything it learned stayed in
+preview files. 2.1 closes the loop: what she is taught in a conversation can become an `active`
+lesson, a per-group culture line or a recalled concept — each with an independent-evidence
+threshold, an environment boundary and a kill switch. The language core gains the two moments it
+was missing: **a look at her memory before she opens her mouth, and a fact check before she sends.**
+
+**In experience terms:** before, she remembered what happened; now she glances at her memory before
+she speaks, and checks back after she has said something.
+
+- **Lessons go live on independent evidence.** `experience.lessons.minIndependentEvidence: 3` plus a
+  posterior mean ≥0.7 turn a candidate into `active`; only active lessons are retrievable, per
+  environment, and contradicting evidence moves them to `challenged` / `invalidated` instead of
+  deleting them.
+- **Teaching is routed, not dumped.** One flash call classifies an owner teaching line into
+  `hard_rule / culture / hypothesis / none`; below 0.7 confidence it escalates to
+  `deepseek-reasoner`. `hard_rule` waits for human approval (≤3/day), `culture` is generalized,
+  `hypothesis` needs causal evidence before it counts.
+- **Environment culture is read, not counted.** `src/env-culture.js` (1,156 lines) induces a group's
+  style from its last 7 days (≤160 samples) with a deep-thinking call, requires ≥2 verbatim evidence
+  lines (or an owner confirmation) before `active`, and injects one ≤80-char line into that group
+  only — ≤1/group/day, in the 03:00–07:00 low peak, with its own 60k/day token cap.
+- **Pattern signals are event-driven.** The deep judge emits `strong`/`weak` pattern signals in the
+  call it already makes (no extra request). Strong: learn immediately (≤20/day); weak: accumulate
+  (10 → batch). `active` needs two support windows ≥30 minutes apart; topical patterns never inject;
+  semantic duplicates merge instead of piling up.
+- **Concepts become recall.** Observations become concepts (≤12 per batch, 120k tokens/day); a wake
+  that carries images can inject one ≤100-char `你以前见过` line on an exact media match, while
+  `disputed` concepts never inject. `scripts/experience-concepts-split.mjs` splits entity vs variant
+  deterministically — zero model calls.
+- **She reflects on herself.** Diary/room lines that explicitly say "next time / from now on /
+  lesson" become `self_reflection` culture candidates — never `active` without evidence; phone
+  numbers, links and @-names are scrubbed first.
+- **Before she opens her mouth:** a cheap flash call turns recent messages + purpose + room/time
+  into 2–4 concrete queries → environment-isolated recall (hot card → full card → topic pages) →
+  rerank → one L3 block of ≤5 dated old facts, ≤160 chars. Separate prefetch/presend budgets
+  (250k / 180k tokens/day in production; the shipped example uses 120k / 60k) and an 8s hard abort
+  (6s in the example), fail-open, negative cache, kill switch — and a disabled core produces a
+  byte-identical prompt. In a fresh quality replay 11 of 20 blocks came out empty (~55%), by design:
+  silence beats noise.
+- **Before she sends:** the draft is checked against *global* memory for a repeated question, one
+  already asked, or a contradiction → soft `revise` only (never a hard block, never leaks a
+  private-chat sentence); greetings get a dedicated cross-window check; multi-send is checked
+  message by message.
+- **Three quiet fixes:** her own messages are no longer labelled as the owner's (the memory card
+  renders `你自己`, old records are migrated); QQ sessions stop receiving memory-digest reminders;
+  a finite "sleep until X" now blocks all eight autonomous wake reasons while owner and passive
+  events still come through — the wake-storm fix.
+- **Daily candidate triage at 04:05.** The pending-rules pool is triaged into rule-inbox / culture /
+  lessons / delete / leave-for-owner, and `scripts/rule-inbox-review.mjs` is the human CLI (backup +
+  audit log, ≤3 decisions/day). First production run: 16 candidates → 14 deletions, 2 kept, ¥0.01.
+- **Perception and hands.** Media observations now link `albumId ↔ messageId ↔ md5` with ±3 messages
+  of context; a Qwen3-VL-2B structured re-caption CLI ships with the 500M caption path kept as
+  rollback; Bilibili full-watch results notify the next wake (≤1/wake, filtered titles); the
+  environment timeline gains a host-computed state header (5 fields) and ≤5 event lines (under an
+  8-line cap).
+- **Honest scope:** "keyword reflection → deep judgement" is a direction, not a finished migration.
+  An internal audit found ~90 keyword/character-overlap judgements (~10 of them P0) still in the
+  pipeline; the prompt-cache experiment showed reordering alone buys ≈0 — the real lever is putting
+  stable blocks first. 2.1 ships the measurements together with the features.
+
+Upgrade: **2.0.0 → 2.1.0** — two defaults change: the language core's prefetch/presend turn **on**
+(soft revise, fail-open, 60s kill switch), and `pendingTriage.autoEnabled` becomes **true**, so from
+04:05 a daily pass triages the candidate pool (it deletes junk candidates and spends a small amount
+of tokens; set it to false for 2.0 behaviour). The experience core stays off by default and no data
+migration is needed. Full notes: [docs/RELEASE-NOTES.md](docs/RELEASE-NOTES.md).
+
+### Highlights in 2.0
 
 This release renames the framework to **SevenCoreModel** and adds the seventh core: **experience**
 (personality / rules / memory / emotion / causality / language / experience). Notes below for 1.1–1.4

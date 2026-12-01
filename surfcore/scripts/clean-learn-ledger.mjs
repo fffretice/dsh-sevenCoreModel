@@ -5,9 +5,9 @@
  * 带 --dry 只看不写。
  */
 import fs from 'node:fs';
-import { __test } from '~/SurfCore/src/learn-ledger.js';
+import { __test } from '/Users/{{USER}}/SurfCore/src/learn-ledger.js';
 const { extractTeaching } = __test;
-const P = '~/SurfCore/state/learn-ledger.json';
+const P = '/Users/{{USER}}/SurfCore/state/learn-ledger.json';
 const dry = process.argv.includes('--dry');
 
 const raw = JSON.parse(fs.readFileSync(P, 'utf8'));

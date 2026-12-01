@@ -180,6 +180,50 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     fishChatWindows, evaluateConversationFishGuard, fishGuardSendBlock, recordFishWindow,
     tokenGuardWakeBlock, tokenGuardSendBlock, bridgeDailyUsage, learnerBudgetBlock,
     buildWakePromptV2, buildWakeSnapshotV2, wakeFoldedNoticeV2, sendWakePromptV2, socialV2,
+    // 2026-12-01（语言核心 hold 回滚回归）：注入假 prefetch/presend checker（生产不暴露）
+    setLanguagePrefetchForTest: (x) => { languagePrefetch = x; },
+    // 2026-11-30（P1-selfreview-persist）：换代自查标记落盘回归用
+    saveSocialV2State: typeof saveSocialV2State === 'function' ? saveSocialV2State : null,
+    rotateSessionContext: typeof rotateSessionContext === 'function' ? rotateSessionContext : null,
+    takeSelfReviewLine: typeof takeSelfReviewLine === 'function' ? takeSelfReviewLine : null,
+    // 2026-12-01（P1-promptcache）：四层排序 A/B 与「内容集合一致」断言用（只读工具，不改变行为）
+    wakePromptCacheTest: {
+      layers: typeof WAKE_PROMPT_BLOCK_LAYERS === 'object' && WAKE_PROMPT_BLOCK_LAYERS ? WAKE_PROMPT_BLOCK_LAYERS : null,
+      order: typeof WAKE_PROMPT_LAYER_ORDER === 'object' && WAKE_PROMPT_LAYER_ORDER ? WAKE_PROMPT_LAYER_ORDER : null,
+      layerOf: typeof wakePromptLayerOf === 'function' ? wakePromptLayerOf : null,
+      composeLegacy: typeof composeWakePromptLegacyOrder === 'function' ? composeWakePromptLegacyOrder : null,
+      composeByLayer: typeof composeWakePromptByLayer === 'function' ? composeWakePromptByLayer : null,
+      layerSegments: typeof wakePromptLayerSegments === 'function' ? wakePromptLayerSegments : null,
+      takeBlocks: typeof takeWakePromptBlocksCapture === 'function' ? takeWakePromptBlocksCapture : null,
+      normalizeOrder: typeof normalizeWakePromptCacheOrder === 'function' ? normalizeWakePromptCacheOrder : null,
+    },
+    // 2026-11-29（P1-selfowner）：归属回归用（写入点/展示/迁移/fishGuard 的只读入口）
+    recordVoiceSentV2: typeof recordVoiceSentV2 === 'function' ? recordVoiceSentV2 : null,
+    buildContextBlock: typeof buildContextBlock === 'function' ? buildContextBlock : null,
+    buildBatchPrompt: typeof buildBatchPrompt === 'function' ? buildBatchPrompt : null,
+    migrateSelfOwnerMessages: typeof migrateSelfOwnerMessages === 'function' ? migrateSelfOwnerMessages : null,
+    compactModelMessage,
+    fishGuardOwnerUnread: typeof fishGuardOwnerUnread === 'function' ? fishGuardOwnerUnread : null,
+    // 2026-11-29（P1-wakeguard）：睡眠保护/日记上限回归用
+    scheduleWakeV2: typeof scheduleWakeV2 === 'function' ? scheduleWakeV2 : null,
+    autonomousWakeBlockedBySleep: typeof autonomousWakeBlockedBySleep === 'function' ? autonomousWakeBlockedBySleep : null,
+    sleepUntilDeadline: typeof sleepUntilDeadline === 'function' ? sleepUntilDeadline : null,
+    maybeDailyDiary: typeof maybeDailyDiary === 'function' ? maybeDailyDiary : null,
+    // 仅测试用：读写 diary 的内部记账（验证「每段最多 2 次」；生产没有这层入口）
+    wakeGuardTest: {
+      getDiaryAttemptAt: (k) => { try { return Number(globalThis.__diaryAttemptAt?.get?.(k) || 0); } catch { return 0; } },
+      setDiaryAttemptAt: (k, v) => { try { if (!globalThis.__diaryAttemptAt) globalThis.__diaryAttemptAt = new Map(); globalThis.__diaryAttemptAt.set(k, Number(v) || 0); } catch {} },
+      getDiaryWakeCount: (k) => { try { return Number(globalThis.__diaryWakeCount?.get?.(k) || 0); } catch { return 0; } },
+    },
+    // 2026-11-25（环境时间线）：直接调 adapter/入口，断言「只给事实」和通用结构
+    // （{env:{key,platform,place,people}, events:[{at,actor,kind,summary}]}）。
+    // 用 typeof 兜底：test-experience-ab 会把 harness 和旧版 bridge 一起拷进临时目录做 A/B，
+    // 旧 bridge 没有这两个函数时，不能让 harness 在加载阶段就 ReferenceError（会挂掉整条 A/B）。
+    environmentTimelineLine: typeof environmentTimelineLine === 'function' ? environmentTimelineLine : null,
+    qqEnvironmentTimeline: typeof qqEnvironmentTimeline === 'function' ? qqEnvironmentTimeline : null,
+    // P1-phase1 @吞正文取证（只读；测试/审计用，不改变生产行为）
+    stripTeachingMentions: typeof stripTeachingMentions === 'function' ? stripTeachingMentions : null,
+    environmentSummaryText: typeof environmentSummaryText === 'function' ? environmentSummaryText : null,
     // 2026-11-25（经验核心生产态验收）：直接调「她开口」的入口，模拟真实链路的输入侧。
     causalSpoke,
     // 2026-11-25：暴露经验核心维护入口（只在测试夹具里；生产桥接不暴露）。
@@ -229,7 +273,11 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     const out = {};
     try {
       const original = fs.readFileSync(path.join(root, 'src/bridge.js'), 'utf8');
-      const re = /^import\s+(?:\{([\s\S]*?)\}|([A-Za-z_$][\w$]*))\s+from\s+'(\.[^']+)';/gm;
+      // 2026-11-29（bgcaption）：`[\s\S]*?` 会从上一个「非相对 import」一路吞到本行
+      // （例：`import { execFile } from 'node:child_process';` 后面的注释 + 下一个 import），
+      // 把真正的名字（如 createVisionAutoCaption）裹进大括号捕获里 → 该绑定静默缺失。
+      // 改成 `[^;]*?`：不跨 `;`（每条 import 的结尾），多行 import 仍能匹配。
+      const re = /^import\s+(?:\{([^;]*?)\}|([A-Za-z_$][\w$]*))\s+from\s+'(\.[^']+)';/gm;
       const base = pathToFileURL(path.join(root, 'src/bridge.js')).href;
       for (const m of original.matchAll(re)) {
         try {

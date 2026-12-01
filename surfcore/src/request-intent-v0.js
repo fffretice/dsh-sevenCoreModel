@@ -52,9 +52,9 @@ export function detectRequest(text, ctx = {}) {
   const isOwner = ctx.isOwner === true;
   const isDirect = ctx.isDirect !== false;
   const addressed = ctx.atHer === true || /你/.test(t);
-  const narrative = /^(我|我们|他|她|他们|助手小姐|助手鱼|豆包|PM鱼|ds superagent|superagent)/;
+  const narrative = /^(我|我们|他|她|他们|助手小姐|助手|豆包|PM鱼|ds superagent|superagent)/;
   const imperative = /^(帮我|给我|替我|你来|你去|你帮|你给|弄|整|查|画|发|写|拍|做|找|看|来|试|测|收拾|去搜|去听|截图|快回答|把)|你(要|先|去|来|帮|给|再|试)|能(帮|给|替)|能不能|可不可以|可以(帮|把)|请(你|帮)|麻烦你|再找找|找找|看看这个|试试看|研究研究|再试试/;
-  const narrativeHelp = /(助手小姐|助手鱼|豆包|PM鱼|ds superagent|后台|我).{0,10}帮(助|忙|你)/;
+  const narrativeHelp = /(助手小姐|助手|豆包|PM鱼|ds superagent|后台|我).{0,10}帮(助|忙|你)/;
   const strongImperative = /^(帮我|给我|替我|你来|你去|你帮|你给|弄|整|查|画|发|写|拍|做|找|看|来|试|测|收拾|去搜|去听|截图|快回答|把)|你(去|来|帮|给|先|再|试|要)|能(帮|给|替)|能不能|可不可以|可以(帮|把)|请(你|帮)|麻烦你|再找找|找找|看看这个|试试看|研究研究|再试试/;
   const futureNarrative = /^(以后|下次|将来|等你有|要是|如果你)/.test(t) && !/^(以后|下次).*(帮我|帮我做|记得)/.test(t);
   const laterImperative = (addressed || isOwner) && /等会.{0,12}(发|做|看|来)/.test(t);

@@ -28,7 +28,7 @@ assert.equal(clipForVoice('啊'.repeat(50), 20).length <= 21, true);
 assert.equal(stripStageDirections('（笑）在呀 (挥挥手) 主人'), '在呀 主人');
 
 // ── 回复清理 ────────────────────────────────────────────────────────────────
-assert.equal(cleanReply('角色：在呢'), '在呢');
+assert.equal(cleanReply('招牌词：在呢'), '在呢');
 assert.equal(cleanReply('“在呢”'), '在呢');
 assert.equal(cleanReply('**在呢**'), '在呢');
 assert.equal(cleanReply('```\n在呢\n```'), '在呢');

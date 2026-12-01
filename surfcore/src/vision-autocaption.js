@@ -142,6 +142,9 @@ export function normalizeCaption(text, maxChars = AUTO_CAPTION_DEFAULTS.maxChars
  * @param {(line: string) => void} [deps.log]
  * @param {() => number} [deps.now]
  * @param {Function|null} [deps.fetchImpl]  测试可注入；默认用运行时 fetch
+ * @param {(info: {albumId: string, caption: string}) => void} [deps.onCaptioned]
+ *        caption 落盘后的通知钩子（2026-11-29 P1-medialink：桥接用它登记媒体感知观察）。
+ *        异步、失败静默；不注入时行为与以前逐字节一致。
  */
 export function createVisionAutoCaption(deps = {}) {
   const {
@@ -153,16 +156,41 @@ export function createVisionAutoCaption(deps = {}) {
     log = () => {},
     now = () => Date.now(),
     fetchImpl = (typeof fetch === 'function' ? fetch : null),
+    onCaptioned = null,
   } = deps || {};
 
-  const queue = [];              // 等处理的 [{ albumId, file, from, attempt }]
-  const queuedIds = new Set();   // 排队中的 albumId
-  const inflightIds = new Set(); // 正在看的 albumId
+  const queue = [];              // 普通队列（唤醒带图 / 到达即收）：[{ albumId, file, from, attempt }]
+  const queuedIds = new Set();   // 普通队列里的 albumId
+  const inflightIds = new Set(); // 正在看的 albumId（两条队列共用，防同一张被看两遍）
   let pumping = false;
+  // 2026-11-29（P1-perception-cover）：低优先「后台补 caption」队列（媒体到达但没唤醒时不至于永远没 caption）。
+  // 唤醒带图 > 后台：后台只在普通队列空、唤醒同步补看空闲、视觉请求没在途时才开始下一张；
+  // 后台在途时普通队列来了活，就等它让位（最多一张的超时），不会让她的唤醒侧卡住。
+  const backgroundQueue = [];        // [{ albumId, file, from, attempt, lowPriority:true }]
+  const backgroundQueuedIds = new Set();
+  let backgroundPumping = false;
+  let backgroundTimer = null;
+  let normalDeferTimer = null;
+  const HARD_MAX_BACKGROUND_QUEUE = 200; // 后台排队硬上限（和普通队列同量级；超出丢弃，靠下次到达/回填补）
 
   const safeLog = (line) => {
     try { log(String(line)); } catch {}
   };
+
+  function scheduleTimer(fn, delay) {
+    const t = setTimeout(fn, Math.max(30, Number(delay) || 0));
+    t.unref?.();
+    return t;
+  }
+  // 普通队列被后台占着时延迟重试；单飞，不叠定时器。
+  function scheduleNormalPump(delay = 200) {
+    if (normalDeferTimer) return;
+    normalDeferTimer = scheduleTimer(() => { normalDeferTimer = null; pumpQueue(); }, delay);
+  }
+  function scheduleBackgroundPump(delay = 300) {
+    if (backgroundTimer) return;
+    backgroundTimer = scheduleTimer(() => { backgroundTimer = null; pumpBackgroundQueue(); }, delay);
+  }
 
   function resolveEndpoint() {
     try {
@@ -265,6 +293,17 @@ export function createVisionAutoCaption(deps = {}) {
     });
   }
 
+  // 2026-11-29（P1-medialink）：caption 落盘后通知钩子（桥接登记媒体感知观察）。
+  // 异步、失败静默；钩子不存在时零开销。放在这里而不是各个调用点，是为了让
+  // 「后台异步看图」和「唤醒同步补看」两条写回路径都覆盖到，避免以后新增调用点漏通知。
+  function notifyCaptioned(albumId, caption) {
+    try {
+      if (typeof onCaptioned !== 'function') return;
+      const info = { albumId: String(albumId || ''), caption: String(caption || '') };
+      Promise.resolve().then(() => onCaptioned(info)).catch(() => {});
+    } catch {}
+  }
+
   /**
    * 把 caption 写回相册条目（非 dry 才调用）。
    * 已有 caption 不覆盖：异步路径和唤醒兜底可能同时命中同一张，先写的人算数。
@@ -277,11 +316,17 @@ export function createVisionAutoCaption(deps = {}) {
       if (!Array.isArray(list)) return false;
       const entry = list.find((x) => x && String(x.id) === String(albumId));
       if (!entry) return false;
-      if (entry.caption) return true;
+      if (entry.caption) {
+        // 已有 caption（并发/重放）：还是通知一次——观察登记按 sourceRef 幂等，
+        // 这次通知正好补上「caption 已写好但进程重启/上次没登记」的观察。
+        notifyCaptioned(albumId, entry.caption);
+        return true;
+      }
       entry.caption = caption;
       entry.captionModel = currentCaptionModel(); // 2026-11-24：服务自报的模型名（缓存），失败退回 model-500m
       entry.captionAt = now();
       writeAlbum(list);
+      notifyCaptioned(albumId, caption);
       return true;
     } catch (e) {
       safeLog(`[视觉] 写回 caption 失败（已忽略）albumId=${String(albumId)}：${safeMessage(e)}`);
@@ -382,22 +427,24 @@ export function createVisionAutoCaption(deps = {}) {
       if (caption) {
         try { await modelTask; } catch { /* 探测内部已兜底，不会抛到这里 */ }
         const wrote = writeCaption(job.albumId, caption);
-        safeLog(`[视觉] 自动看图 albumId=${job.albumId} ms=${r.ms ?? '?'} chars=${caption.length}`
+        safeLog(`[视觉] 自动看图${job.lowPriority ? '（后台）' : ''} albumId=${job.albumId} ms=${r.ms ?? '?'} chars=${caption.length}`
           + `${wrote ? '' : '（相册条目已不在，未写回）'}`);
         return;
       }
       lastError = r.error || '空描述';
       if (attempt === 0) {
-        safeLog(`[视觉] 自动看图失败 albumId=${job.albumId} 第 1 次：${lastError}（最多重试 1 次）`);
+        safeLog(`[视觉] 自动看图${job.lowPriority ? '（后台）' : ''}失败 albumId=${job.albumId} 第 1 次：${lastError}（最多重试 1 次）`);
         await new Promise((resolve) => { const t = setTimeout(resolve, RETRY_DELAY_MS); t.unref?.(); });
       } else {
-        safeLog(`[视觉] 自动看图失败 albumId=${job.albumId}：${lastError}（已重试 1 次，放弃；不缓存失败）`);
+        safeLog(`[视觉] 自动看图${job.lowPriority ? '（后台）' : ''}失败 albumId=${job.albumId}：${lastError}（已重试 1 次，放弃；不缓存失败）`);
       }
     }
   }
 
   function pumpQueue() {
     if (pumping) return;
+    // 后台 caption 正在占单线程视觉服务：普通（唤醒）队列等它让位，最多等一张的超时。
+    if (backgroundPumping) { scheduleNormalPump(250); return; }
     const job = queue.shift();
     if (!job) return;
     queuedIds.delete(job.albumId);
@@ -413,9 +460,43 @@ export function createVisionAutoCaption(deps = {}) {
       });
   }
 
+  // 2026-11-29（P1-perception-cover）：低优先后台队列的泵。单并发 + 让位唤醒。
+  function pumpBackgroundQueue() {
+    if (backgroundPumping) return;
+    if (!backgroundQueue.length) return;
+    const c = resolveCfg();
+    if (!c.enabled) { backgroundQueue.length = 0; backgroundQueuedIds.clear(); return; }
+    // 唤醒带图优先：普通队列/唤醒同步补看/在途请求任一存在，就先等（不抢单线程服务）。
+    if (pumping || queue.length || visionSyncBusy || visionAsyncBusy > 0) {
+      scheduleBackgroundPump(350);
+      return;
+    }
+    const job = backgroundQueue.shift();
+    if (!job) return;
+    backgroundQueuedIds.delete(job.albumId);
+    // 已经有人写好 caption（唤醒路径/同步补看）就不花模型调用；条目没了也跳过。
+    try {
+      const list = readAlbum();
+      const entry = Array.isArray(list) ? list.find((x) => x && String(x.id || '') === String(job.albumId)) : null;
+      if (!entry || entry.caption) { scheduleBackgroundPump(60); return; }
+    } catch {}
+    backgroundPumping = true;
+    Promise.resolve()
+      .then(() => captionJob(job))
+      .catch((e) => safeLog(`[视觉] 后台看图外层异常 albumId=${job.albumId}：${safeMessage(e)}`))
+      .finally(() => {
+        backgroundPumping = false;
+        // 后台期间如果来了唤醒图，先让普通队列跑；两张后台之间留一口气。
+        if (queue.length) scheduleNormalPump(50);
+        scheduleBackgroundPump(400);
+      });
+  }
+
   /**
    * 到达即看入口：albumKeep 存图成功后会 fire-and-forget 调这里。
    * 并发 1、排队上限 queueMax（默认 200）、每张 timeoutMs（默认 8s）。
+   * priority='low'（2026-11-29，P1-perception-cover）走低优先后台队列：
+   * 只在唤醒路径空闲时跑，用来补「没醒/没被唤醒带图」的媒体 caption。
    * 返回 false 只表示「没入队」（关了/已在队里/队列满），调用方不需要处理。
    */
   function enqueueCaption(input = {}) {
@@ -425,7 +506,19 @@ export function createVisionAutoCaption(deps = {}) {
       const albumId = String(input?.albumId || '');
       const file = safeAlbumFile(input?.file);
       if (!albumId || !file) return false;
-      if (queuedIds.has(albumId) || inflightIds.has(albumId)) return false;   // 同一张不重复看
+      const lowPriority = input?.priority === 'low';
+      // 同一张不重复看：普通队列 / 在途 / 后台队列都算。
+      if (queuedIds.has(albumId) || inflightIds.has(albumId) || backgroundQueuedIds.has(albumId)) return true;
+      if (lowPriority) {
+        if (backgroundQueue.length >= HARD_MAX_BACKGROUND_QUEUE) {
+          safeLog(`[视觉] 后台看图排队已满（上限 ${HARD_MAX_BACKGROUND_QUEUE}），跳过 albumId=${albumId}`);
+          return false;
+        }
+        backgroundQueue.push({ albumId, file, from: String(input?.from || ''), attempt: 0, lowPriority: true });
+        backgroundQueuedIds.add(albumId);
+        scheduleBackgroundPump(200);
+        return true;
+      }
       if (queue.length >= c.queueMax) {
         safeLog(`[视觉] 自动看图排队已满（上限 ${c.queueMax}），跳过 albumId=${albumId}`);
         return false;
@@ -563,6 +656,8 @@ export function createVisionAutoCaption(deps = {}) {
         queuedIds: [...queuedIds],
         syncBusy: visionSyncBusy,
         asyncBusy: visionAsyncBusy,
+        backgroundQueued: backgroundQueue.length,
+        backgroundPumping,
         captionModel: currentCaptionModel(),
       };
     },

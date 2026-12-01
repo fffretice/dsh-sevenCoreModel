@@ -270,7 +270,7 @@ Origin；浏览器发起的跨站写一定带 Origin，所以这条不会放过�
 
 ### 4.5 回复后处理
 
-1. `cleanReply()`：去 ``` 代码围栏、去整段 `**…**`、去「角色|我|她：」前缀、去包裹引号，最后硬截
+1. `cleanReply()`：去 ``` 代码围栏、去整段 `**…**`、去「招牌词|我|她：」前缀、去包裹引号，最后硬截
    600 字（`lib/pet-chat.js:81-88`）。
 2. 语音：`clipForVoice(stripStageDirections(reply), chat.voiceMaxChars)`——先去括号旁白，再按句号/
    问号/感叹号截到上限（`:61-96`、`:755`）。

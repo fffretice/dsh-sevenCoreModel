@@ -22,7 +22,7 @@ function seededRng(seed = 42) {
 test('style：句子切分与消息正文（去 @ 前缀）', () => {
   assert.deepEqual(splitSentences('唔…今天有点累。先这样吧！'), ['唔', '今天有点累', '先这样吧']);
   assert.deepEqual(splitSentences(''), []);
-  assert.equal(bodyOf('@角色昵称 你好呀'), '你好呀');
+  assert.equal(bodyOf('@角色 你好呀'), '你好呀');
   assert.equal(bodyOf('   '), '');
 });
 

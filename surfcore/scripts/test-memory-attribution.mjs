@@ -8,7 +8,7 @@ import {
 
 const LOL = {
   id: 'mem_03b709403704f8', source: 'qq-group', originKind: 'group',
-  speaker: '电Man发电机，专电萝莉控', groupId: '1000000003',
+  speaker: '群友C', groupId: '1000000003',
   conversationKey: 'group:1000000003', text: '好了，LOL启动', createdAt: '2026-11-10T10:26:50.793Z',
 };
 const rec = (over = {}) => ({ id: 'mem_x', source: 'qq-group', originKind: 'group', speaker: '群友A', groupId: '1000000002', text: '今天群里聊了联动', ...over });
@@ -16,10 +16,10 @@ const rec = (over = {}) => ({ id: 'mem_x', source: 'qq-group', originKind: 'grou
 test('LOL 案例：群来源记录必须带【群号·说话人】', () => {
   assert.equal(isGroupSourced(LOL), true);
   assert.equal(groupNumberOf(LOL), '1000000003');
-  assert.equal(speakerOf(LOL), '电Man发电机，专电萝莉控');
-  assert.equal(attributionBadge(LOL), '【群1000000003·电Man发电机，专电萝莉控】');
+  assert.equal(speakerOf(LOL), '群友C');
+  assert.equal(attributionBadge(LOL), '【群1000000003·群友C】');
   const line = formatRecordLineWithAttribution(LOL, { view: 'private' });
-  assert.ok(line.startsWith('【群1000000003·电Man发电机，专电萝莉控】'));
+  assert.ok(line.startsWith('【群1000000003·群友C】'));
   assert.ok(line.includes('好了，LOL启动'));
 });
 
@@ -48,8 +48,8 @@ test('审计：私聊 prompt 里裸行会被抓；加徽标后 PASS；缺 speake
   const bad = auditPromptAttribution(bare, [LOL], { view: 'private' });
   assert.equal(bad.total, 1);
   assert.equal(bad.unattributed, 1);
-  assert.equal(bad.violations[0].expectedBadge, '【群1000000003·电Man发电机，专电萝莉控】');
-  const fixed = `## 最近记得的\n- 2026-11-10 [清楚] 【群1000000003·电Man发电机，专电萝莉控】 好了，LOL启动`;
+  assert.equal(bad.violations[0].expectedBadge, '【群1000000003·群友C】');
+  const fixed = `## 最近记得的\n- 2026-11-10 [清楚] 【群1000000003·群友C】 好了，LOL启动`;
   const good = auditPromptAttribution(fixed, [LOL], { view: 'private' });
   assert.equal(good.attributed, 1);
   assert.equal(good.unattributed, 0);

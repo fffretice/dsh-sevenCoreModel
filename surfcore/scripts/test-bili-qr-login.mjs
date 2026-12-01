@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { validateQrAccount } from '../plugins/surfcore/lib/bili-qr-login.mjs';
 
-const fish = { mid: '1483638708', name: '卡哇伊的招牌词' };
+const fish = { mid: '1000000011', name: '卡哇伊的招牌词' };
 const owner = { mid: '37634003', name: '玛露Marrow' };
 const other = { mid: '99999999', name: '路人' };
 const base = { selfMid: fish.mid, ownerMid: owner.mid };

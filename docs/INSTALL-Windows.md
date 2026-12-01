@@ -73,7 +73,7 @@ Open `config.json` in Notepad or VS Code and set:
 ```
 
 **Path rules**: do not put this under `C:\Program Files`, and do not put it on the Desktop if your
-Windows account name is non-ASCII (`C:\Users\张三\Desktop`). `D:\dsh-sevenCoreModel` is a good choice.
+Windows account name is non-ASCII (`C:\Users\you\Desktop`). `D:\dsh-sevenCoreModel` is a good choice.
 
 ---
 

@@ -1,13 +1,11 @@
 #!/bin/bash
 # 重启 DSH 并把她接回去。
 # 为什么要有这个脚本：DSH 每次重启端口都会变，桥接拿着旧端口会静默失联；
-# 而重启本身会杀掉发起它的会话，所以必须 detach 出去跑：
-#   nohup ./scripts/restart-dsh.sh 20 >/dev/null 2>&1 &
-set -u
-BASE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-LOG="$BASE/state/restart-dsh.log"
-mkdir -p "$BASE/state"
-TOK=$(cat "$BASE/state/console-token" 2>/dev/null || true)
+# 而重启本身会杀掉发起它的会话，所以必须 detach 出去跑。
+export PATH=/opt/homebrew/opt/node@22/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+BASE=/Users/{{USER}}/SurfCore
+LOG=$BASE/state/restart-dsh.log
+TOK=$(cat "$BASE/state/console-token" 2>/dev/null)
 say() { echo "$(date '+%m-%d %H:%M:%S') $*" >> "$LOG"; }
 
 sleep "${1:-20}"
@@ -39,6 +37,6 @@ disown
 sleep 10
 
 ST=$(curl -s -m 5 -H "x-console-token: $TOK" http://127.0.0.1:3100/api/status 2>/dev/null \
-  | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d.get("mode"),d.get("dshReady"),d.get("role"))' 2>/dev/null || true)
+  | /opt/homebrew/bin/python3.12 -c 'import sys,json;d=json.load(sys.stdin);print(d.get("mode"),d.get("dshReady"),d.get("dshBaseUrl"),d.get("role"))' 2>/dev/null)
 say "桥接状态：[$ST]"
 say "完成"

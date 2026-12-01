@@ -10,8 +10,7 @@
 // D 用来证明这套 A/B 装置确实能看见「prompt 被经验块改动了」，不是两根同样的字符串在对拍。
 //
 // 运行：node scripts/test-experience-ab.mjs
-// 依赖：scripts/fixtures/experience-ab/bridge-before.js 或 src/bridge.js.bak-pre-experience-*
-//       （实现期基线快照；发布包不含，缺失时本脚本 skip 并提示）。
+// 依赖：src/bridge.js.bak-pre-experience-*（实现这个功能时自动留的基线快照）。
 // 安全：所有 harness 都跑在临时目录（config/state/DSH_HOME 全在 mkdtemp 里），不碰真实数据、不启动服务。
 
 import assert from 'node:assert/strict';
@@ -29,7 +28,7 @@ const FIXED_NOW = 1765000000000; // 2025-12-06T08:26:40Z，避开跨天/跨小�
 // 不固定住就没法逐字节对比。mood 等模块跑在 harness 主 realm，所以主 realm 的 Math.random
 // 也要接到同一个伪随机序列上。
 let seedState = 42;
-const seededRandom = () => { seedState = (seedState * 1664525 + 1013904223) >>> 0; return seedState / 4294967296; }; // release-audit: allow（PRNG 常量，不是 QQ 号）
+const seededRandom = () => { seedState = (seedState * 1664525 + 1013904223) >>> 0; return seedState / 4294967296; };
 const resetSeed = () => { seedState = 42; };
 Math.random = seededRandom; // 仅本测试进程；不写盘、不影响桥接
 
@@ -54,6 +53,10 @@ const BASE_CONFIG = {
   ownerQQ: 123,
   allow: { private: ['123'], groups: ['456'] },
   socialV2: { tokenGuard: { enabled: false } },
+  // 2026-11-25：环境时间线是常驻注入块（默认开），旧 bridge 快照里没有它。
+  // 这个 A/B 证明的是「经验核心关闭时 prompt 逐字节不变」，所以要把别的常驻注入一起关掉；
+  // 关的是环境时间线，不是经验核心。
+  perception: { environmentTimeline: { enabled: false } },
 };
 
 // 预置一份「经验数据」，给 shadow/live 用（live 正对照必须拼得出块；shadow 必须不注入）。
@@ -148,6 +151,12 @@ function compare(name, a, b) {
 // ── 找改动前快照，拼一个只含 src/ + scripts/ 的临时基线仓库 ────────────────
 function findBaseline() {
   // review-hardcode P2-4：优先用仓库内 fixture（换机器 / 清掉本地 .bak 也能复现 A/B）
+  //
+  // ⚠️ 2026-11-25：这个基线快照已**同步两处事故后的永久文案修改**（不是经验核心的改动）：
+  //   ① 冷群段：删掉「去干自己的事（翻翻热门…）/ 丢一张图当路过」这类软建议，只留事实；
+  //   ② proactiveCheck：删掉「这是一次你可以主动冒泡的机会 / 大胆开口」。
+  //   这两处是 群友B 群事故后永久生效的文案（与时间线开关无关），基线必须包含它们，
+  //   否则 A/B 会因为无关改动而失败。以后若再有意修改这些文案，同步改 fixture 并记在这里。
   const fixture = path.join(root, 'scripts', 'fixtures', 'experience-ab', 'bridge-before.js');
   if (fs.existsSync(fixture)) return fixture;
   const cands = fs.readdirSync(path.join(root, 'src'))
@@ -177,14 +186,7 @@ async function makeBaselineRepo(baselineFile) {
 }
 
 const baselineFile = findBaseline();
-if (!baselineFile) {
-  // 发布包不带 A/B 基线快照（scripts/fixtures/experience-ab/bridge-before.js 是 1.6 MB 的旧桥接
-  // 全量快照，且含实现期的本地数据；见 docs/RELEASE-NOTES 的隐私说明）。本地也没有 .bak 时
-  // 直接 skip：A/B 只是「关闭时 prompt 逐字节不变」的证明，不参与运行。
-  console.log('SKIP 经验核心 A/B：找不到改动前基线（发布包不分发 scripts/fixtures/experience-ab/bridge-before.js，本地也没有 src/bridge.js.bak-pre-experience-*）。');
-  console.log('     这条测试是可复现性证明，不影响功能；要跑需自行从实现期快照恢复基线。');
-  process.exit(0);
-}
+assert.ok(baselineFile, '找不到改动前基线 src/bridge.js.bak-pre-experience-*（A/B 需要它）；请确认实现时留了快照');
 
 const baselineRoot = await makeBaselineRepo(baselineFile);
 // review-reg P2-2：A/B 两份 root 的 state 必须一致——recent-events.firstTurn 切 inject 时，
@@ -238,8 +240,9 @@ try {
   assert.ok(previewRow.block.length <= 300, `预览块 ≤300 字（实际 ${previewRow.block.length}）`);
   assert.ok(Array.isArray(previewRow.judgments) && previewRow.judgments.length >= 1, 'v0.2：预览要能看出每条判定');
   assert.ok(previewRow.judgments[0].outcome.type, '预览判定要带 type');
-  assert.ok(previewRow.judgments.some((j) => Array.isArray(j.evidence) && j.evidence.length >= 1 && j.evidence[0].text), 'v0.2：预览判定要带依据原话');
-  pass(`shadow 预览写下「如果开 live 会注入什么」+ 判定/依据：${previewRow.block.length} 字，${previewRow.env.key}，判定=${previewRow.judgments[0].outcome.type}`);
+  // v0.9：启发式不再产极性；无模型时一律 pending_deep（深判后才回填类型/依据）
+  assert.ok(previewRow.judgments.every((j) => j.outcome?.judge === 'pending_deep' || j.outcome?.judge === 'adapter'), '无模型时判定应为 pending_deep（不落启发式极性）');
+  pass(`shadow 预览写下「如果开 live 会注入什么」+ 判定：${previewRow.block.length} 字，${previewRow.env.key}，判定=${previewRow.judgments[0].outcome.type}/${previewRow.judgments[0].outcome.judge}`);
 
   // D：改动后 + live（正对照）：prompt 必须变化，且差异只来自经验块
   const D = await render(root, {

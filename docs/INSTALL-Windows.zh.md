@@ -65,7 +65,7 @@ copy config.example.json config.json
 "snowluma": { "accessToken": "第 3 步的 token" }
 ```
 
-> **路径要求**：别放在 `C:\Program Files`、别放桌面（中文用户名会变成 `C:\Users\张三\Desktop`），
+> **路径要求**：别放在 `C:\Program Files`、别放桌面（中文用户名会变成 `C:\Users\you\Desktop`），
 > 放在 `D:\yourDaughter` 这种纯英文短路径最稳。
 
 ---

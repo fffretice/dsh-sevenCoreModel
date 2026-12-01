@@ -140,7 +140,7 @@
     "mustReplyKeywords": [
       "deepseek",
       "群友A鱼",
-      "主兴趣",
+      "招牌词",
       "招牌词",
       "d指导",
       "在吗"
@@ -172,6 +172,10 @@
     "longGapMaxMs": 10000
   },
   "socialV2": {
+    "promptCacheOrder": {
+      "enabled": true,
+      "timeBucketMs": 300000
+    },
     "enabled": true,
     "autoReplyCheckMs": 30000,
     "agentPreset": "qq-chat-v2",
@@ -231,7 +235,7 @@
         "D师傅",
         "d师傅",
         "深度求索",
-        "主兴趣",
+        "招牌词",
         "招牌词",
         "DeepSeek V3",
         "DeepSeek R1",
@@ -368,24 +372,6 @@
       "maxBytes": 8388608,
       "maxPixels": 64000000,
       "maxCount": 5
-    },
-    "interests": {
-      "_note": "她的兴趣词表：mascot（招牌词，命中记 1.0）/ topics（一般兴趣，命中记 0.55）。留空＝不按兴趣加权。",
-      "mascot": [],
-      "topics": []
-    },
-    "identityGuard": {
-      "_note": "借了别人的音色/形象时，把那些名字填进来：她不会自称是那个角色。",
-      "forbiddenNames": []
-    },
-    "rulesGate": {
-      "_note": "群里 owner 消息进规则核心前的语义闸：selfNicknames 填她自己的昵称（她自称/被@的名字），@ 别人时不会被当成教学句。",
-      "selfNicknames": []
-    },
-    "fishtalk": {
-      "_note": "说话前检查（可选）：群聊发言前调本地 fishtalk 查鱼八股/AI 腔/重复语料。需先全局安装 npm i -g github:Nozzi2455/fishtalk；找不到命令时自动跳过。",
-      "enabled": true,
-      "command": ""
     }
   },
   "webSearch": {
@@ -427,12 +413,12 @@
     }
   },
   "realityIntel": {
-    "_note": "现实情报（可选）：天气/空气质量/日出日落/ISS/地震/历史上的今天/NASA天文图。全部免费无需 key（NASA 用 DEMO_KEY）。每 4 小时最多注入一次；拿不到就静默。整体开关 enabled=false 可全关；把 location 改成你所在的城市（默认是示例城市）。",
+    "_note": "现实情报（可选）：天气/空气质量/日出日落/ISS/地震/历史上的今天/NASA天文图。全部免费无需 key（NASA 用 DEMO_KEY）。每 4 小时最多注入一次；拿不到就静默。整体开关 enabled=false 可全关。",
     "enabled": true,
     "location": {
       "lat": 39.9042,
       "lon": 116.4074,
-      "name": "Beijing"
+      "name": "<PLACEHOLDER>"
     },
     "nasaKey": "DEMO_KEY"
   },
@@ -475,7 +461,7 @@
       "enabled": false
     },
     "killSwitch": {},
-    "_note": "经验核心（第七核，2026-11-25）：环境无关的三类经验（episodic 事件 / skill 程序技能 / culture 环境文化）。enabled=false（默认）时零采集/零注入/prompt 逐字节不变；mode=shadow 只写 state/experience/preview.jsonl；envs=环境白名单（空=全部）；allowCrossEnv=false 默认跨环境检索关闭（只认同 env.key）；observe=「她看到的」观察样本（每日上限、≤120字摘要、私密环境不写人名）；skills/culture 只作参考不直接执行；tier1 深度归纳 P1 才开；killSwitch 支持 {global:true} 或 {\"<env.key>\":true}",
+    "_note": "经验核心（第七核，2026-11-25，design v0.2–v0.7）：环境无关的三类经验（episodic 事件 / skill 程序技能 / culture 环境文化）。enabled=false（默认）时零采集/零注入/prompt 逐字节不变；mode=shadow 只写 state/experience/preview.jsonl；envs=环境白名单（空=全部）；allowCrossEnv=false 默认跨环境检索关闭（只认同 env.key）；observe=「她看到的」观察样本（每日上限、≤120字摘要、私密环境不写人名）；skills/culture 只作参考不直接执行；tier1 深度归纳 P1 才开；killSwitch 支持 {global:true} 或 {\"<env.key>\":true}",
     "envs": [],
     "perEnvMax": 1,
     "perEnvWindowHours": 6,
@@ -483,10 +469,17 @@
     "skills": {
       "enabled": true,
       "max": 200,
-      "retentionDays": 60
+      "retentionDays": 60,
+      "governance": {
+        "enabled": true,
+        "betaPrior": 1,
+        "archiveAfterDays": 14,
+        "minAttemptsToPromote": 3
+      }
     },
     "culture": {
       "enabled": true,
+      "heuristicEnabled": false,
       "max": 200,
       "retentionDays": 60,
       "minPeople": 3,
@@ -510,6 +503,298 @@
         "美女"
       ]
     },
-    "allowCrossEnv": false
+    "envCulture": {
+      "enabled": false,
+      "days": 7,
+      "maxSamples": 160,
+      "maxPerDay": 40,
+      "minSamples": 12,
+      "envKeyPrefixes": [
+        "group:"
+      ],
+      "model": "deepseek-flash",
+      "thinking": true,
+      "reasoningEffort": "high",
+      "maxOutputTokens": 6000,
+      "timeoutMs": 120000,
+      "dailyTokenCap": 60000,
+      "perEnvPerDay": 1,
+      "minEvidenceActive": 2,
+      "minConfidenceActive": 0.55,
+      "lowPeak": {
+        "enabled": true,
+        "startHour": 3,
+        "endHour": 7
+      },
+      "inject": {
+        "enabled": true,
+        "maxChars": 80,
+        "prefix": "这个群的气氛：",
+        "killSwitch": {}
+      },
+      "pricing": {
+        "inputPerM": 2,
+        "outputPerM": 8
+      },
+      "_note": "群风格归纳（env-scoped culture）：每个群最近 7 天聊天窗口 → DeepSeek 深度思考归纳（禁止词频），落 state/experience/env-culture.jsonl；证据≥2条或 owner 确认才 active；只有 active 才注入该群一行（≤80字），A群不进B群/私聊不进群；每群每天≤1次、低峰自动跑、token 单列 cap 60000；killSwitch 或把 active 标 draft 即停。"
+    },
+    "allowCrossEnv": false,
+    "deepJudge": {
+      "enabled": true,
+      "model": "deepseek-flash",
+      "thinking": true,
+      "reasoningEffort": "high",
+      "intervalMs": 600000,
+      "batchMax": 20,
+      "dailyTokenCap": 350000,
+      "timeoutMs": 120000,
+      "maxAttempts": 3,
+      "maxOutputTokens": 8192,
+      "autoRun": true,
+      "pricing": {
+        "inputPerM": 2,
+        "outputPerM": 8
+      },
+      "_note": "深度判定：DeepSeek 深度思考判语义（无启发式极性）；异步批量、每日 cap 350000≈132 条/日（P1 多维后 2658 tokens/条）（真实流入≈108/日，净清存量≈47/日）；调用前按历史均值预留、不超冲；失败 3 次后低频重试（重启 attempts 不重置）；config 热读：改 enabled=false 下一次 tick 立即停；api 凭据由 bridge 从 webSearch 透传。",
+      "estimateTokensPerCall": 1600,
+      "retryAfterMs": 21600000
+    },
+    "lessons": {
+      "enabled": true,
+      "minIndependentEvidence": 3,
+      "activeMeanMin": 0.7,
+      "challengedNegativeWeight": 2,
+      "invalidatedMinTotal": 10,
+      "invalidatedMeanMax": 0.35,
+      "maxEvidencePerLesson": 200,
+      "baseWeights": {
+        "deep_judge": 1,
+        "adapter_verified": 1,
+        "user_statement": 0.8,
+        "social_reaction": 0,
+        "model_inference": 0.2
+      },
+      "dimensionWeights": {
+        "factual": 1,
+        "identity": 1,
+        "compliance": 0.6,
+        "default": 0.5
+      },
+      "_note": "P1-phase2 数据层 shadow：证据台账 + Beta 后验 + candidate→active→challenged→invalidated 生命周期；社交附和永不进 α/β；不注入 prompt。",
+      "weeklyIndependentMax": 3,
+      "ownerId": "",
+      "terminalRetentionDays": 180,
+      "terminalMax": 500,
+      "archiveRetentionDays": 30,
+      "injection": {
+        "enabled": true,
+        "mode": "live",
+        "maxPerEnvPerTurn": 1,
+        "maxChars": 120,
+        "replayK": 5,
+        "dailyReplayTokenCap": 60000,
+        "maxLessonsPerRun": 20,
+        "replayMinBenefit": 0.2,
+        "replayMaxRegressions": 0,
+        "_note": "P1-phase3 shadow：仅激活/预览，不注入；回放成本单列 lesson-replay.json。"
+      },
+      "clusters": {
+        "enabled": true,
+        "batchMax": 30,
+        "candidateMax": 10,
+        "dailyTokenCap": 60000,
+        "replayK": 5,
+        "weeklyIndependentMax": 3,
+        "maxMembers": 200,
+        "_note": "A 语义簇：模型判断同/cluster；shadow；聚类成本单列 cluster-ledger.json。",
+        "dailyReplayTokenCap": 60000,
+        "replayMinBenefit": 0.2,
+        "replayMaxRegressions": 0,
+        "maxPairs": 200,
+        "maxEvidenceWeight": 10
+      }
+    },
+    "route": {
+      "enabled": true
+    },
+    "ownerCulture": {
+      "enabled": true,
+      "ownerMaxEntries": 500,
+      "indexMaxChars": 800,
+      "maxImpressionChars": 40,
+      "maxDetailChars": 200,
+      "maxPriority": 3
+    },
+    "patterns": {
+      "_note": "环境模式信号（事件驱动）：深判顺带检测 patternSignal；强信号立即归纳、弱信号攒 pending；关闭时 prompt 逐字节不变。",
+      "enabled": true,
+      "strongImmediate": true,
+      "lookup": true,
+      "strongDailyCap": 20,
+      "pendingBatchMax": 10,
+      "promoteAfter": 2,
+      "dedupeHours": 24,
+      "mergeJudge": true,
+      "mergeWindowHours": 24,
+      "mergeSimilarityMin": 0.12,
+      "activeMinWindowGapMinutes": 30,
+      "activePerEnvWindowHours": 2,
+      "dailyTokenCap": 100000,
+      "maxOutputTokens": 1600,
+      "timeoutMs": 60000,
+      "injectMaxChars": 80,
+      "injectEnabled": true,
+      "injectMaxAgeDays": 7,
+      "maxEntriesPerEnv": 200,
+      "retentionDays": 90
+    },
+    "perception": {
+      "enabled": true,
+      "mediaLinks": {
+        "enabled": true
+      },
+      "observations": {
+        "enabled": true,
+        "max": 2000,
+        "retentionDays": 60
+      },
+      "concepts": {
+        "enabled": true,
+        "batchMax": 12,
+        "dailyTokenCap": 120000,
+        "max": 2000,
+        "trigger": {
+          "minNewObservations": 20,
+          "minIntervalHours": 6
+        },
+        "preview": {
+          "enabled": false
+        },
+        "recall": {
+          "live": true,
+          "maxChars": 100,
+          "promptMaxChars": 120,
+          "minConfidence": 0.6,
+          "logMaxRows": 5000
+        },
+        "auto": {
+          "enabled": true,
+          "intervalMs": 600000,
+          "maxBatches": 5,
+          "retries": 2,
+          "retryDelayMs": 1500,
+          "staleLockMs": 900000,
+          "compactMinConcepts": 500
+        }
+      }
+    }
+  },
+  "presendCheck": {
+    "enabled": false,
+    "mode": "shadow",
+    "model": "deepseek-v4-pro",
+    "thinking": false,
+    "reasoningEffort": "high",
+    "timeoutMs": 12000,
+    "lookupTimeoutMs": 1200,
+    "minRound2Ms": 1200,
+    "maxRounds": 1,
+    "maxOutputTokens": 1400,
+    "maxQueries": 3,
+    "dailyTokenCap": 250000,
+    "estimateTokensPerCall": 1600,
+    "respectGlobalBudget": true,
+    "pricing": {
+      "inputPerM": 2,
+      "outputPerM": 8
+    },
+    "log": {
+      "file": "presend-check.jsonl",
+      "maxDraftChars": 500,
+      "maxEvidenceChars": 600,
+      "maxRowsPerFile": 20000,
+      "retentionDays": 7
+    },
+    "retrieval": {
+      "maxResultsPerSource": 2,
+      "maxCharsPerItem": 110,
+      "totalMaxChars": 600
+    },
+    "configRefreshMs": 60000,
+    "sampleRate": 0.5,
+    "_note": "发言前核对 v2：三态 allow/revise/ask + 内部门控 + 异源裁判（默认 pro，回退 flash 标 self_judge_fallback）+ confidence 阈值；shadow 只记录不拦不改；默认关闭。",
+    "judgeModels": [
+      "deepseek-v4-pro",
+      "deepseek-reasoner"
+    ],
+    "fallbackModel": "deepseek-flash",
+    "modelRetryTtlMs": 3600000,
+    "minConfidence": 0.6,
+    "gateEnabled": true
+  },
+  "language": {
+    "prefetch": {
+      "enabled": true,
+      "maxFacts": 5,
+      "maxChars": 160,
+      "onProactive": true,
+      "onReply": true,
+      "group": true,
+      "presendCheck": true,
+      "model": "deepseek-flash",
+      "rerankModel": "deepseek-v4-pro",
+      "dailyTokenCap": 0,
+      "presend": {
+        "timeoutMs": 1800,
+        "cooldownMs": 90000,
+        "maxCandidates": 10,
+        "maxEvidence": 3,
+        "minCandidateScore": 2
+      },
+      "log": {
+        "file": "language-prefetch-log.jsonl",
+        "maxRows": 20000,
+        "retentionDays": 14
+      },
+      "_note": "2026-12-01 语言核心：开口前自动记忆预取 + 发送前事实核对。enabled=false / killSwitch=true 关闭（60s 热生效，关闭时 prompt 逐字节不变）。prefetch/presend 分开记账（prefetchTokenCap/presendTokenCap）；presendMode=auto 沿用 presendCheck.mode（shadow 只记录、live 才对高置信事实提问退回）；deterministicFallback 默认 false。",
+      "presendMode": "auto",
+      "presendMinConfidence": 0.8,
+      "presendHardTimeoutMs": 2000,
+      "deterministicFallback": false,
+      "replyMinFactAgeDays": 3,
+      "prefetchTokenCap": 120000,
+      "presendTokenCap": 60000,
+      "prefetchTotalTimeoutMs": 6000,
+      "presendModel": "deepseek-flash",
+      "killSwitch": false,
+      "preferredFacts": 3,
+      "minFactChars": 8,
+      "globalMinFactAgeDays": 1,
+      "excludeSelf": true,
+      "excludeSources": [
+        "system"
+      ],
+      "systemTags": [
+        "system",
+        "系统",
+        "system-note"
+      ],
+      "qualityGate": true,
+      "presendGlobalScope": true,
+      "presendCrossWindowSimilarity": 0.8
+    }
+  },
+  "pendingTriage": {
+    "autoEnabled": true,
+    "killSwitch": false,
+    "hour": 4,
+    "minute": 5,
+    "maxItems": 40,
+    "days": 7,
+    "retryLimit": 1,
+    "retryDelayMs": 180000,
+    "concurrency": 4,
+    "batchSize": 8,
+    "_note": "2026-12-01 P2：候选池每日后台分诊（04:05 后跑一轮，每轮最多 40 条）。autoEnabled=false 或 killSwitch=true 关闭；失败静默重试 retryLimit 次。只写 state（rule-inbox/culture/lessons + pending-triage.json），不重启、不发消息。"
   }
 }

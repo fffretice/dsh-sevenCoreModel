@@ -57,6 +57,13 @@ export function compactModelMessage(message) {
   for (const key of DEFAULT_FALSE_FIELDS) {
     if (result[key] === false) delete result[key];
   }
+  // 2026-11-29（P1-selfowner）：模型视图里「她自己发的消息」永远不带 isOwner/ownerLabel。
+  // 旧 state 曾把 self 写成 isOwner:true，快照/工具输出会让她把自己的话当成管理员说的；
+  // 即使存储层还没迁移（或调用方传了旧对象），模型看到的也是干净的 self。
+  if (message.isSelf === true) {
+    delete result.isOwner;
+    delete result.ownerLabel;
+  }
   if (Array.isArray(result.media)) {
     const canResolveByMessage = Number.isSafeInteger(message.seq) && message.seq > 0;
     result.media = compactMedia(result.media, canResolveByMessage);

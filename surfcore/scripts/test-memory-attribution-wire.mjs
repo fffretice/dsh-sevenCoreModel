@@ -10,7 +10,7 @@ import { annotateRecallItem, appendSourceHint, SOURCE_HINT } from '../src/memory
 const NOW = Date.parse('2026-11-10T21:00:00+08:00');
 const LOL = {
   source: 'qq-group', text: '好了，LOL启动', conversationKey: 'group:1000000003',
-  speaker: '电Man发电机，专电萝莉控', groupId: '1000000003',
+  speaker: '群友C', groupId: '1000000003',
   createdAt: new Date(NOW - 3600_000).toISOString(),
 };
 function cardWith(records) {
@@ -26,7 +26,7 @@ test('shadow（默认）：prompt 不变，记录 would-add 徽标 + 软提醒',
   assert.ok(out.includes('好了，LOL启动'));
   assert.ok(!out.includes('【群1000000003'));
   assert.ok(!out.includes(SOURCE_HINT));
-  assert.ok(events.some((e) => e.action === 'add_badge' && e.badge.includes('电Man')));
+  assert.ok(events.some((e) => e.action === 'add_badge' && e.badge.includes('群友C')));
   assert.ok(events.some((e) => e.action === 'add_source_hint'));
   assert.equal(normalizeMemoryCardConfig({}).attributionMode, 'shadow');
 });
@@ -38,7 +38,7 @@ test('enforce：群来源加【群号·说话人】+ 软提醒；缺 speaker 跳
     { source: 'qq-owner', text: '以后别熬夜', conversationKey: 'private:1', createdAt: new Date(NOW - 1800_000).toISOString() },
   ]);
   const out = render(card, { attributionMode: 'enforce' });
-  assert.ok(out.includes('【群1000000003·电Man发电机，专电萝莉控】 好了，LOL启动'));
+  assert.ok(out.includes('【群1000000003·群友C】 好了，LOL启动'));
   assert.ok(out.includes(SOURCE_HINT));
   assert.ok(!out.includes('无主句测试'), '缺 speaker 群记录不注入');
   assert.ok(out.includes('以后别熬夜'), 'owner 记录不加徽标');
@@ -73,6 +73,6 @@ test('saveMemoryCardOutputs：默认 shadow 不写徽标/提示；enforce 才写
   assert.ok(!shadowPrompt.includes('引用前先看说话人'));
   saveMemoryCardOutputs(paths, card, { attributionMode: 'enforce' }, NOW, {});
   const enforcePrompt = fs.readFileSync(paths.promptQq, 'utf8');
-  assert.ok(enforcePrompt.includes('【群1000000003·电Man发电机，专电萝莉控】'));
+  assert.ok(enforcePrompt.includes('【群1000000003·群友C】'));
   assert.ok(enforcePrompt.includes('引用前先看说话人'));
 });

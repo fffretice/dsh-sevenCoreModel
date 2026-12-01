@@ -856,7 +856,11 @@ server.tool(
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `等待失败：${error?.message ?? error}` }], isError: true };
+      const _wmsg = String(error?.message ?? '');
+      const _wtxt = /ECONNREFUSED|ECONNRESET|socket hang up/i.test(_wmsg)
+        ? '桥接正在重启（连接被拒），等 20 秒再试一次'
+        : errorText(error?.message ?? error, '未知错误（可能是 DSH/桥接重启窗口，稍后重试）');
+      return { content: [{ type: 'text', text: `等待失败：${_wtxt}` }], isError: true };
     }
   }
 );
@@ -1113,7 +1117,7 @@ if (cfg.socialV2?.tools?.memoryTopics !== false) {
 
   server.tool(
     'qq_memory_search',
-    '在所有记忆主题里搜关键词（只读），返回命中的主题和那一行事实。想找「以前是不是记过这件事」但记不清在哪个主题时用。带图的事实行尾会标 📎N张图（括号里是相册 id，可以用 qq_describe_image 看、qq_send_image 发）。',
+    '搜你的记忆（只读）：先搜记忆卡里存下来的原始记录（带日期），再搜主题摘要页。想找「以前是不是记过这件事」但记不清在哪时用。带图的事实行尾会标 📎N张图（括号里是相册 id，可以用 qq_describe_image 看、qq_send_image 发）。',
     {
       key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
@@ -1133,6 +1137,13 @@ if (cfg.socialV2?.tools?.memoryTopics !== false) {
         if (!hits.length) return { content: [{ type: 'text', text: `没有找到包含「${String(q)}」的内容` }] };
         const lines = hits.map((hit) => {
           const topic = String(hit?.topic ?? '').trim() || '未命名';
+          // 2026-11-26：记忆卡原始记录命中（bridge 返回 record:true）；带日期/重要度，方便她自己判断新旧。
+          if (hit?.record === true) {
+            const date = String(hit?.date ?? '').trim();
+            const imp = Number(hit?.importance);
+            const tag = `记忆卡${date ? ` ${date}` : ''}${Number.isFinite(imp) && imp > 0 ? ` · 重要 ${imp}` : ''}`;
+            return `- [${tag}] ${String(hit?.text ?? hit?.line ?? '').trim()}${formatMediaMarker(hit?.media)}`;
+          }
           // 2026-11-22：这条命中带图时补 ` 📎` 标记；没带图的行输出和以前逐字一致。
           return `- [${topic}] ${String(hit?.line ?? '').trim()}${formatMediaMarker(hit?.media)}`;
         });

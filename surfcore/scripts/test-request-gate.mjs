@@ -15,7 +15,7 @@ const resp = (t, ctx = {}) => classifyResponse(t, ctx);
 console.log('—— classifyRequest ——');
 ok('「帮我画一张美铃」→ request', () => eq(req('帮我画一张美铃').label, 'request'));
 ok('「来点表情包」→ request', () => eq(req('来点表情包').label, 'request'));
-ok('「@角色昵称 正在缓冲」→ 不误判 request', () => assert(req('@角色昵称 今天天气不错').label !== 'request'));
+ok('「@角色 正在缓冲」→ 不误判 request', () => assert(req('@角色 今天天气不错').label !== 'request'));
 ok('「早啊」→ greeting', () => eq(req('早啊').label, 'greeting'));
 ok('「晚安」→ greeting', () => eq(req('晚安').label, 'greeting'));
 ok('「啵啵」→ tease', () => eq(req('啵啵').label, 'tease'));

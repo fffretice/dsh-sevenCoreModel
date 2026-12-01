@@ -74,7 +74,9 @@ test('forwarded and legacy messages retain otherwise unresolvable media referenc
   assert.deepEqual(compact.media[1], message.media[1]);
 });
 
-test('self/owner flags, poke context and unknown extensions survive; only known empty values disappear', () => {
+test('self messages drop owner flags; non-self owner flags and poke context survive', () => {
+  // 2026-11-30（归属修复）：她自己发的消息 isSelf=true，模型视图不再保留 isOwner/ownerLabel
+  // ——否则旧态里 self 被错标成 owner，模型会把自己的话看成「管理员说的」。
   const message = {
     messageId: null, userId: null, text: '我来啦', plain: '我来啦',
     isSelf: true, isOwner: true, ownerLabel: '我', kind: 'poke',
@@ -84,9 +86,22 @@ test('self/owner flags, poke context and unknown extensions survive; only known 
   };
   const compact = compactModelMessage(message);
   assert.deepEqual(compact, {
-    text: '我来啦', isSelf: true, isOwner: true, ownerLabel: '我', kind: 'poke',
+    text: '我来啦', isSelf: true, kind: 'poke',
     poke: message.poke, extension: message.extension, futureFlag: false
   });
+  assert.equal('isOwner' in compact, false);
+  assert.equal('ownerLabel' in compact, false);
+
+  // 真·主人的消息仍保留 owner 标记，不能被误删。
+  const ownerMessage = {
+    messageId: '-2027', sender: '管理员', userId: '1000000001', text: '早点睡', plain: '早点睡',
+    isSelf: false, isOwner: true, ownerLabel: '管理员', media: [], forwardIds: []
+  };
+  const ownerCompact = compactModelMessage(ownerMessage);
+  assert.equal(ownerCompact.isOwner, true);
+  assert.equal(ownerCompact.ownerLabel, '管理员');
+  assert.equal(ownerCompact.isSelf ?? false, false); // 假值会被视图层省略
+
   for (const item of [null, undefined, 'string', 1, false, []]) {
     assert.equal(compactModelMessage(item), item);
   }

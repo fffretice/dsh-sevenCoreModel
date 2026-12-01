@@ -2,11 +2,10 @@
 # 桥接守护：launchd 跑这个脚本，脚本负责「DSH 端口发现 + 拉起桥接 + 崩了再拉」。
 # 为什么不直接让 launchd 跑 bridge.js：桥接需要一个会变的 DSH 端口（每次重启都变），
 # 而且要和插件的 autoStartBridge 共存——所以这里做成「有实例就守着，没实例才起」。
-set -u
-BASE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-LOG="$BASE/state/bridge-supervisor.log"
-mkdir -p "$BASE/state"
-TOK=$(cat "$BASE/state/console-token" 2>/dev/null || true)
+export PATH=/opt/homebrew/opt/node@22/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+BASE=/Users/{{USER}}/SurfCore
+LOG=$BASE/state/bridge-supervisor.log
+TOK=$(cat "$BASE/state/console-token" 2>/dev/null)
 say() { echo "$(date '+%m-%d %H:%M:%S') $*" >> "$LOG"; }
 
 bridge_ok() {

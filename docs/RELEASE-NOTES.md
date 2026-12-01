@@ -5,7 +5,198 @@ and how to re-verify.
 
 ---
 
-## 0. Version 2.0.0 (2026-11-25)
+## 0. Version 2.1.0 (2026-12-01)
+
+**SevenCoreModel 2.1 — she learns while it talks.**
+
+2.0 gave the seventh core a way to judge an experience; everything it learned stayed in preview files,
+waiting for a human to flip it on. 2.1 flips the loop on: what she is taught, what a group does
+repeatedly, and what an image is connected to can now come back the next time it matters — each with
+an independent-evidence threshold, an environment boundary, and a kill switch. The language core gains
+the two moments it did not have: **a look at her memory before she opens her mouth, and a fact check
+before she sends.** **In experience terms:** before, she remembered what happened; now she looks at
+her memory before she speaks, and checks the facts after she has said something. Every claim below is
+checkable in the named file and its test.
+
+### The experience core comes online
+
+- **Lessons live on independent evidence.** `experience.lessons.minIndependentEvidence: 3` and a
+  posterior mean ≥0.7 are required before a candidate becomes `active`; only `active` lessons are
+  eligible for injection, and retrieval is per-environment. Contradicting evidence does not delete a
+  lesson — it moves it to `challenged`, and persistent contradiction to `invalidated`
+  (`challengedNegativeWeight: 2` / `invalidatedMeanMax: 0.35` in `src/experience-core.js`).
+- **Owner teaching is routed in one call.** `src/owner-rule-gate.js` + `routePrivateTeaching()` classify
+  a teaching line into `hard_rule / culture / hypothesis / none`; below `route.confidenceMin: 0.7` the
+  line is re-asked on `deepseek-reasoner`. `culture` is generalized before storage, `hypothesis` needs
+  causal evidence before it enters the ledger, and `hard_rule` never edits the rules core by itself:
+  it lands in `state/experience/rule-inbox.jsonl` for human review.
+- **Environment culture is read, not counted.** `src/env-culture.js` (1,156 lines) samples a group's
+  last 7 days (≤160 messages), asks a deep-thinking model for the group's style, and accepts a line
+  only with **≥2 verbatim evidence lines** (or an owner confirmation). `active` entries inject exactly
+  one ≤80-character line into **that** group (`这个群的气氛：…`), at most once per group per day, in the
+  03:00–07:00 low peak, with its own `dailyTokenCap: 60000`. A group never leaks into another; private
+  never leaks into a group. `heuristicEnabled: false` — the old word-frequency aggregator is off, and
+  its entries stay for audit only.
+- **Pattern signals are event-driven.** `deepJudge()` returns `patternSignal: strong|weak` inside the
+  call it already makes (zero extra requests). Strong signals learn immediately (≤20/day), weak
+  signals accumulate (10 → one batch, or on the 2nd occurrence of the same pattern). An entry becomes
+  `active` only with two support windows **≥30 minutes apart**; topical patterns are never injected;
+  same-environment duplicates within 24h are deduped and semantically merged. Injection is one line
+  ≤80 chars, only for patterns learned in the last 7 days.
+- **Concepts become recall.** Observations are induced into concepts (≤12 per batch, 120k tokens/day,
+  auto every 10 minutes); when a wake carries images, an exact media match may inject one
+  `你以前见过` line ≤100 characters (`recall.minConfidence: 0.6`). `disputed` concepts are never
+  injected. `scripts/experience-concepts-split.mjs` deterministically splits an entity from its
+  per-image variants — no model call.
+- **She reflects on herself.** `src/experience-self-reflection.js` turns diary/room lines that
+  explicitly say "next time / from now on / lesson / remember this" into `self_reflection` culture
+  candidates. They are candidates only: phone numbers, links and @-names are scrubbed first, and
+  nothing becomes `active` without evidence.
+- **Attribution fixed.** Her own messages are no longer rendered as the owner's: the memory card uses
+  `SELF_SPEAKER_LABEL = '你自己'` (`src/memory-attribution.js`), the bridge marks `isSelf` on write, and
+  a migration (`migrateFullArchiveSelfSpeaker`) repairs existing records.
+- **Sleep protection (wakeguard).** During a finite "sleep until X", all eight autonomous wake reasons
+  (`diary / drive / selfTime / purpose / sticker-review / proactiveCheck / narrative / kfc`) are
+  skipped; owner messages, @-mentions, questions, images and pokes still wake her. This removes the
+  "slept 10 minutes, got called again" wake storm. Skip logs are throttled to one line per
+  key+reason per 60s (see the `睡眠保护` block in `src/bridge.js`).
+
+### The language core: look before speaking, check before sending
+
+- **Prefetch before opening her mouth** (`src/language-prefetch.js`, 2,669 lines). Every reply and
+  proactive turn: one cheap `deepseek-flash` call turns recent messages + purpose + room/diary + time
+  into 2–4 concrete queries → local recall (hot card → full card → topic pages, environment-isolated:
+  a group only sees records of that group or public ones; the private view keeps its own memory) →
+  `deepseek-v4-pro` rerank → one L3 block, `maxFacts: 5`, `maxChars: 160`, each fact dated. A quality
+  gate drops system lines, short fragments, same-day chatter, self-questions and summaries — in a
+  fresh quality replay 11 of 20 blocks came out empty (**~55%**), by design: silence beats noise.
+- **Budgets are separated and hard.** `prefetchTokenCap: 250000` / `presendTokenCap: 180000` tokens per
+  day (production values; the shipped `config.example.json` uses the conservative 120k/60k),
+  `prefetchTotalTimeoutMs: 8000` with abort (production; the shipped example defaults to 6000), a
+  negative cache for misses, and a kill switch that takes effect within 60 seconds. With the core disabled the composed wake prompt is **byte-for-byte
+  identical** to 2.0 (empty block, no other line changes).
+- **Check before sending.** The draft is compared against *global* memory — cross-window repeats, a
+  question already asked, a contradiction with a remembered fact → a **soft revise** only: the reply
+  is rephrased with generic wording, never hard-blocked, and private-chat source sentences never leak
+  into group output. Greetings get a dedicated cross-window check, and a multi-message send is checked
+  message by message. `presendMode: live` with `presendMinConfidence: 0.85` and
+  `presendHardTimeoutMs: 2000` (production values; the shipped example defaults to `auto` → shadow
+  and 0.8), plus a cross-source judge (v4-pro judging flash) that records `self_judge_fallback` when it has
+  to judge itself. Fail-open everywhere: timeout, bad JSON, no key, over budget → `allow`.
+- **The two halves are budgeted and tested separately.** `scripts/test-language-prefetch.mjs`,
+  `test-language-prefetch-wiring.mjs`, `test-language-prefetch-bridge-hold.mjs`, `test-presend-check.mjs`,
+  `test-presend-hook.mjs`, and `test-prompt-cache-order.mjs` (A/B byte-equality; skips when the
+  implementation-time baseline snapshot is absent, as in this package).
+
+### Quiet background work
+
+- **Daily candidate-pool triage at 04:05.** `src/pending-triage-scheduler.js` (after the daily
+  rotation, `hour: 4 / minute: 5`, `maxItems: 40`, one silent retry after 3 minutes) drives
+  `src/pending-rules-triage.js`: each candidate is classified into rule-inbox / culture / lessons /
+  delete / leave-for-owner. `pending-rules.add` now records env key, speaker hash and message id, so
+  an approval can be traced back. First production run: **16 candidates → 14 deletions, 2 kept,
+  ¥0.01**. `scripts/rule-inbox-review.mjs` is the human gate: lists pending by default, `--approve`
+  writes the rules core only when asked, backs up the rules file, appends an audit record, and is
+  capped at 3 approvals/day.
+- **Perception wiring.** `src/media-observation.js` links each media item across
+  `albumId ↔ messageId ↔ md5` and records observations after the caption callback, with ±3 messages of
+  context (≤300 chars, group/QQ/@ masked). Background re-captioning runs ≤60 images/hour, retries
+  twice, and only for media ≤6h old. A Qwen3-VL-2B structured re-caption CLI
+  (`scripts/experience-recaption-concepts.mjs`) ships for backfill; the 500M caption path stays as the
+  rollback. `src/bili-fullwatch-notify.js` surfaces a finished full-watch (≤1 per wake, outline ≤6
+  lines, titles sanitised). The environment timeline gains a host-computed state header (present /
+  talking / silent / my last line / anomaly) and ≤5 event lines inside an 8-event cap.
+- **Prompt-cache order.** The wake prompt is assembled from an ordered block table
+  (`composeWakePromptBlocks` in `src/bridge.js`); with the switch off the output is byte-identical to
+  the previous assembly. The experiment behind it is honest: reordering alone bought ≈0 — the useful
+  lever is putting stable blocks first, which is what the block table makes possible.
+
+### Direction, stated honestly
+
+The label "from keyword reflection to deep judgement" is a direction, not a finished replacement. An
+internal audit walked four classes of semantic decisions and found ~90 judgements still made by
+keyword or character overlap (~10 of them P0). 2.1 ships the measurements together with the features:
+the rule is now that a new judgement that decides behaviour must be model-based or explicitly
+documented as a heuristic — but not every old one has been migrated yet. Do not read this release as
+"all heuristics replaced".
+
+### Verification
+
+Run inside a clean copy of this package (no `config.json` / `state/`, dependencies installed with
+`npm install`):
+
+- `test-language-prefetch` **38/38**, `test-presend-check` **28/28**, `test-presend-hook` **20/20**,
+  `test-env-culture` **28 assertions**, `test-pending-rules-triage` **18 checks**,
+  `test-teaching-route` **1/1**, `test-self-reflection` **2/2**, `test-media-observation` **14/14**,
+  `test-experience-recaption` **1/1** — all pass; `test-language-prefetch-wiring` and
+  `test-language-prefetch-bridge-hold` pass as well.
+- Tests that need a live `config.json`, a real `state/` copy or an implementation-time snapshot skip
+  with a printed reason and exit 0: `test-prompt-cache-order` (A/B baseline not shipped),
+  `test-experience-media-backfill` (needs `state/`), `test-wake-guard` sections 6–7 (sections 1–5 run
+  and pass). `test-env-state` is not shipped (its 1.5 MB fixture is excluded under the privacy
+  policy). Tests that import npm dependencies require `npm install` first.
+- The package declares **191 test scripts** (43 of them new in 2.1). `node --check` was run over all
+  **505** shipped `.js`/`.mjs` files: 0 syntax errors.
+- `node scripts/release-audit.mjs` now starts at the **repository root** (not just `surfcore/`) and
+  normalises **full-width digits** before matching: **624 files, high 0 / mid 312 / low 4**. `mid` is
+  the historical baseline — public IDs in the Bilibili API documentation shipped by the plugin, test
+  fixture IDs and example numbers, no real people. The same scanner on the 2.0 tree gives 562 files /
+  high 2 / mid 253 / low 4; the two 2.0 `high` hits were Chinese placeholder account names in the
+  install docs (`C:\Users\<name>`), now written as `C:\Users\you`. The `mid` delta (+59) comes
+  from the new test fixtures (test scripts net +101; the Bilibili API docs actually dropped 41), not
+  from 2.1 code. `--strict` still exits 1 because `mid` > 0 — the release gate here is "high 0 +
+  manual denylist = 0".
+
+### Compatibility and upgrade
+
+- Version **2.0.0 → 2.1.0**. Two defaults change. (1) `language.prefetch.enabled` is **true** —
+  prefetch and the send-time check are on out of the box, soft-revise only, fail-open, killable in
+  60 seconds; set it to `false` to restore 2.0 behaviour exactly (byte-identical prompt).
+  (2) `pendingTriage.autoEnabled` is **true** — after 04:05 a daily pass triages the candidate pool:
+  it deletes junk candidates, routes teachable ones to the rule inbox / culture / lessons, and spends
+  a small amount of tokens (first production run: 16 candidates → 14 deletions, 2 kept, ¥0.01).
+  Set it to `false` (or `killSwitch: true`) to keep 2.0 behaviour.
+- The experience core is still **off by default** (`experience.enabled: false`). When enabled, the new
+  sub-sections (`lessons`, `route`, `patterns`, `envCulture`, `perception.concepts.recall`, `deepJudge`)
+  have safe defaults; a missing section means the default.
+- New config sections: `language.prefetch`, `pendingTriage`, `vision.autoCaption`, `presendCheck`.
+  `config.example.json` ships with empty allow lists, an empty experience env list and no secrets.
+- New state (all local, all created on demand, none shipped): `state/language-prefetch-{log.jsonl,
+  ledger.json,stats.json}`, `state/experience/{env-culture,concepts,patterns,rule-inbox}.jsonl`,
+  `state/pending-triage*.json`, `state/self-reflection-digest.json`.
+- No data migration is required. Old `state/` files are read as before; the attribution migration runs
+  lazily over existing records.
+- New npm scripts: `test:concepts-live`, `test:env-culture`, `verify:env-culture`, `test:env-timeline`,
+  `test:pending-triage`, `test:patterns`, `review:rule-inbox`. `test:env-state` is intentionally not
+  shipped: its A/B fixture is a 1.5 MB production bridge snapshot, excluded under the same privacy
+  policy as the 2.0 experience A/B snapshot.
+
+### Privacy
+
+Same policy as previous releases, re-run from scratch for 2.1: no character card, memory card, diary,
+chat log, group ID, QQ number, token, API key, credential, voice sample or runtime state is included.
+Additions checked for this release: `state/experience/**`, `state/language-prefetch-*`,
+`state/pending-triage*.json`, the whole `scripts/fixtures/{experience-ab,env-state,deep-judge}/`
+directories (production snapshots), implementation-time `.bak-pre-*` snapshots (one A/B test now skips
+when its snapshot is missing), and any environment hash or speaker hash: examples use placeholders
+(`group:GROUP_ID`, `private:OWNER_QQ`, `env:EXAMPLE_ENV_HASH`), and the shipped modules only compute
+such hashes at runtime. Comments that carried real incidents had personal details genericised (the
+technical narrative stays, the names, numbers and chat quotes do not).
+
+### Everything else since 2.0.0
+
+- 10 new source modules (`env-culture`, `language-prefetch`, `presend-check` / `presend-hook` /
+  `presend-budget`, `media-observation`, `pending-rules-triage`, `pending-triage-scheduler`,
+  `experience-self-reflection`, `bili-fullwatch-notify`) plus a substantial expansion of
+  `experience-core.js` (2,674 → 9,950 lines: lessons ledger, pattern signals, owner culture, concepts,
+  route, 2B caption fields).
+- 43 new test scripts and 9 new feature CLIs (`rule-inbox-review`, `pending-rules-triage`,
+  `env-culture-once`, `experience-concepts-once` / `-split` / `-audit`, `experience-recaption-concepts`,
+  `experience-media-backfill`).
+- Docs updated in the same commit: `README.md` / `README.zh.md` (this section), this file and its
+  Chinese counterpart, `docs/guides/VERSIONS.md`, plugin README and Bilibili tool docs.
+
+## 1. Version 2.0.0 (2026-11-25)
 
 **SevenCoreModel 2.0 — the seventh core: experience.**
 

@@ -2,7 +2,7 @@
 // release-audit.mjs —— 发布前自检：隐私 / 凭据 / 个人标识 / 大文件
 //
 // 用法：
-//   node scripts/release-audit.mjs            # 扫整个仓库（跳过 .git / node_modules / state）
+//   node scripts/release-audit.mjs            # 扫整个仓库根（跳过 .git / node_modules / state）
 //   node scripts/release-audit.mjs --strict   # 有任何命中就以退出码 1 结束
 //
 // 设计原则：**只报告，不改文件**；输出里对疑似凭据做打码，避免报告本身泄漏。
@@ -12,7 +12,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// 从 surfcore/scripts/ 上两级 = 仓库根（根 README / INSTALL / docs 也要扫）
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SKIP_DIRS = new Set(['node_modules', '.git', 'state', 'dist', 'backups', '.cache']);
 const TEXT = new Set(['.md', '.js', '.mjs', '.cjs', '.json', '.yml', '.yaml', '.sh', '.ps1', '.html', '.css', '.txt', '.example', '']);
 const strict = process.argv.includes('--strict');
@@ -57,7 +58,7 @@ function walk(dir) {
     try { text = fs.readFileSync(p, 'utf8'); } catch { continue; }
     if (text.length > 2_000_000) continue;
     scanned += 1;
-    const lines = text.split('\n');
+    const lines = text.split('\n').map((l) => l.replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0)));   // 全角数字先折半角再扫，防全角 QQ/号码漏网
     for (const rule of RULES) {
       for (let i = 0; i < lines.length; i += 1) {
         if (lines[i].includes('release-audit: allow')) continue;

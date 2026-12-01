@@ -174,7 +174,7 @@ if (ledger && ledger.items) {
 
 // ── 11. DSH 会话目录一致性 ───────────────────────────
 try {
-  const out = execFileSync(process.execPath, [path.join(SURF, 'scripts', 'check-session-integrity.mjs')],
+  const out = execFileSync('/opt/homebrew/opt/node@22/bin/node', [path.join(SURF, 'scripts', 'check-session-integrity.mjs')],
     { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 60000 });
   const bad = (out.match(/项目目录与头部 cwd 不符/g) || []).length;
   add(bad ? 'warn' : 'ok', '会话目录', bad ? `${bad} 个会话的 workspace 路径不一致` : '一致');

@@ -90,12 +90,12 @@ export function clipForVoice(text, max = 120) {
   return `${head.slice(0, max - 1).trim()}…`;
 }
 
-/** 模型偶尔会回「角色：xxx」/ 引号 / markdown；气泡里不需要这些壳。 */
+/** 模型偶尔会回「招牌词：xxx」/ 引号 / markdown；气泡里不需要这些壳。 */
 export function cleanReply(text) {
   let out = String(text ?? '').trim();
   out = out.replace(/^```[a-zA-Z]*\n?/, '').replace(/```$/, '').trim();
   out = out.replace(/^\*\*([\s\S]+)\*\*$/, '$1').trim();
-  out = out.replace(/^(角色|我|她)\s*[:：]\s*/, '').trim();
+  out = out.replace(/^(招牌词|我|她)\s*[:：]\s*/, '').trim();
   out = out.replace(/^["“「『]([\s\S]*)["”」』]$/, '$1').trim();
   return out.slice(0, 600);
 }
@@ -278,7 +278,7 @@ export function createPetChatService({ ctx, stateDir, pluginLog = () => {}, toke
     let name = String(cur?.name || '').trim();
     if (!name) {
       const heading = persona.match(/^#\s*([^\n#]{1,40})/m);
-      name = heading ? heading[1].trim() : '角色';
+      name = heading ? heading[1].trim() : '招牌词';
     }
     return { id: cur?.id || '', name, persona, personaFile, hasPersona: Boolean(persona) };
   }

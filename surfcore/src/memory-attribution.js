@@ -10,6 +10,17 @@
 export const SOURCE_HINT = '群里的话是群友说的，不等于管理员说的；引用前先看说话人。';
 export const ATTRIBUTION_VERSION = 1;
 
+// 2026-11-29（P1 记忆卡 self 标注）：她自己的发言/动作在记忆卡里统一显示成「你自己」。
+// 起因：她的 QQ 昵称里带「管理员」两个字，qq-self 记录以前写成
+// `QQ昵称：正文`，她读记忆卡时把自己的话认成管理员说的（日记里写「管理员在那边说……」）。
+// 渲染侧一律走这里拿显示名，**绝不把 QQ 昵称当说话人**。
+export const SELF_SPEAKER_LABEL = '你自己';
+
+/** 这条记录是不是「她自己说的/做的」（self 记录）。 */
+export function isSelfRecord(record) {
+  return Boolean(record && record.isSelf === true);
+}
+
 const norm = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
 
 export function isGroupSourced(record) {
@@ -32,10 +43,19 @@ export function speakerOf(record) {
   return sp;
 }
 
-/** 徽标：群来源 → `【群<号>·<群友>】`；非群源返回 ''；群来源无 speaker 返回 null（不可注入）。 */
+/**
+ * 给渲染用的说话人显示名：self 记录一律「你自己」，不显示 QQ 昵称
+ * （2026-11-29 P1：昵称里带「管理员」，显示成昵称会被她当管理员说的话）。
+ */
+export function displaySpeakerOf(record) {
+  if (isSelfRecord(record)) return SELF_SPEAKER_LABEL;
+  return speakerOf(record);
+}
+
+/** 徽标：群来源 → `【群<号>·<说话人>】`；self 记录显示「你自己」；非群源返回 ''；群来源无 speaker 返回 null（不可注入）。 */
 export function attributionBadge(record) {
   if (!isGroupSourced(record)) return '';
-  const speaker = speakerOf(record);
+  const speaker = displaySpeakerOf(record);
   if (!speaker) return null;
   const gid = groupNumberOf(record);
   return `【群${gid || '?'}·${speaker}】`;
@@ -99,12 +119,15 @@ export function annotateRecallItem(item, record) {
   const out = { ...(item || {}) };
   if (!record) return out;
   if (isGroupSourced(record)) {
-    out.speaker = speakerOf(record);
+    // self 记录显示「你自己」，不把 QQ 昵称（带「管理员」）回给控制台/回忆接口。
+    out.speaker = displaySpeakerOf(record);
     out.groupId = groupNumberOf(record);
     out.originKind = 'group';
   } else {
     out.originKind = record.originKind || (record.private ? 'private' : 'unknown');
-    if (record.speaker) out.speaker = speakerOf(record) || String(record.speaker);
+    if (record.speaker || isSelfRecord(record)) {
+      out.speaker = isSelfRecord(record) ? SELF_SPEAKER_LABEL : (speakerOf(record) || String(record.speaker));
+    }
   }
   return out;
 }

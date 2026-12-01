@@ -20,7 +20,7 @@ const HOME = process.env.HOME || '';
 const SURF = path.join(HOME, 'SurfCore');
 const STATE = path.join(SURF, 'state');
 const memCandidates = [
-  path.join(HOME, '.dsh/surfcore/characters/char-mvrmbhii/memory'),
+  path.join(HOME, '.dsh/surfcore/characters/char-example/memory'),
 ];
 function resolveMemDir() {
   for (const d of memCandidates) if (fs.existsSync(path.join(d, 'memory-card.json'))) return d;

@@ -32,7 +32,7 @@ fs.mkdirSync(path.join(memDir, 'topics'), { recursive: true });
 fs.mkdirSync(albumDir, { recursive: true });
 fs.writeFileSync(path.join(albumDir, 'ptest1.jpg'), 'fake-jpg-bytes');
 fs.writeFileSync(path.join(albumDir, 'index.json'), JSON.stringify([
-  { id: 'ptest1', file: 'ptest1.jpg', at: Date.now(), note: '阿某女仆装', from: '管理员', key: 'group:1', messageId: '-1000000001' },
+  { id: 'ptest1', file: 'ptest1.jpg', at: Date.now(), note: '香名江女仆装', from: '管理员', key: 'group:1', messageId: '-1000000019' },
 ]));
 const topicBody = [
   '# 学马',
@@ -40,7 +40,7 @@ const topicBody = [
   '## 摘要',
   '- 主要聊学园偶像大师。',
   '',
-  '- 2026-11-19 阿某呀，学马刚实装的新角色，千奈家的女仆（',
+  '- 2026-11-19 氷渡香名江呀，学马刚实装的新角色，千奈家的女仆（',
   '- 2026-11-19 单机游戏还要抽卡池也太奇怪了吧',
   '',
 ].join('\n');
@@ -51,8 +51,8 @@ const card = {
     {
       id: 'mem_test1',
       createdAt: '2026-11-19T09:12:00.000Z',
-      text: '阿某呀，学马刚实装的新角色，千奈家的女仆（',
-      media: [{ kind: 'image', messageId: '-1000000001', desc: '阿某女仆装' }],
+      text: '氷渡香名江呀，学马刚实装的新角色，千奈家的女仆（',
+      media: [{ kind: 'image', messageId: '-1000000019', desc: '香名江女仆装' }],
     },
     { id: 'mem_test2', createdAt: '2026-11-19T09:13:00.000Z', text: '单机游戏还要抽卡池也太奇怪了吧' },
   ],
@@ -62,17 +62,17 @@ writeCard();
 
 // ── 检索结果 ────────────────────────────────────────────────────────────────
 test('带图命中：line 不变，media 带齐 {kind, albumId, messageId, desc, path}', () => {
-  const hits = searchTopics(memDir, '阿某', 12, { albumDir });
+  const hits = searchTopics(memDir, '香名江', 12, { albumDir });
   assert.equal(hits.length, 1);
   assert.equal(hits[0].topic, '学马');
-  assert.equal(hits[0].line, '2026-11-19 阿某呀，学马刚实装的新角色，千奈家的女仆（');
+  assert.equal(hits[0].line, '2026-11-19 氷渡香名江呀，学马刚实装的新角色，千奈家的女仆（');
   const media = hits[0].media;
   assert.ok(Array.isArray(media) && media.length === 1);
   assert.deepEqual(Object.keys(media[0]).sort(), ['albumId', 'desc', 'kind', 'messageId', 'path']);
   assert.equal(media[0].kind, 'image');
   assert.equal(media[0].albumId, 'ptest1', 'messageId 要能反查回相册 id');
-  assert.equal(media[0].messageId, '-1000000001');
-  assert.equal(media[0].desc, '阿某女仆装');
+  assert.equal(media[0].messageId, '-1000000019');
+  assert.equal(media[0].desc, '香名江女仆装');
   assert.equal(media[0].path, path.join(albumDir, 'ptest1.jpg'), '要拼出相册里的真实路径');
   // MCP 检索结果里：相册 id + 真实路径都给（一个能发、一个能看）
   assert.equal(formatMediaMarker(media),
@@ -85,15 +85,15 @@ test('不带图命中：结构和以前完全一样（没有 media 字段）', (
 });
 
 test('withMedia:false 保持旧口径（不用索引）', () => {
-  assert.deepEqual(searchTopics(memDir, '阿某', 12, { withMedia: false }), [
-    { topic: '学马', line: '2026-11-19 阿某呀，学马刚实装的新角色，千奈家的女仆（' },
+  assert.deepEqual(searchTopics(memDir, '香名江', 12, { withMedia: false }), [
+    { topic: '学马', line: '2026-11-19 氷渡香名江呀，学马刚实装的新角色，千奈家的女仆（' },
   ]);
 });
 
 test('只有 albumId 的指针也能拼路径', () => {
   card.records[0].media = [{ kind: 'image', albumId: 'ptest1' }];
   writeCard();
-  const hits = searchTopics(memDir, '阿某', 12, { albumDir });
+  const hits = searchTopics(memDir, '香名江', 12, { albumDir });
   assert.equal(hits[0].media[0].albumId, 'ptest1');
   assert.equal(hits[0].media[0].path, path.join(albumDir, 'ptest1.jpg'));
 });
@@ -101,17 +101,17 @@ test('只有 albumId 的指针也能拼路径', () => {
 test('只有 messageId、相册里对不上：不编路径，但仍标明带图', () => {
   card.records[0].media = [{ kind: 'image', messageId: '-999' }];
   writeCard();
-  const hits = searchTopics(memDir, '阿某', 12, { albumDir });
+  const hits = searchTopics(memDir, '香名江', 12, { albumDir });
   assert.deepEqual(hits[0].media, [{ kind: 'image', messageId: '-999' }]);
   assert.equal(formatMediaMarker(hits[0].media), ' 📎1张图（messageId:-999）');
 });
 
 // ── 主题正文 ────────────────────────────────────────────────────────────────
 test('readTopic 只在带图行尾加标记，其它行/结尾换行逐字不变', () => {
-  card.records[0].media = [{ kind: 'image', messageId: '-1000000001' }];
+  card.records[0].media = [{ kind: 'image', messageId: '-1000000019' }];
   writeCard();
   const text = readTopic(memDir, '学马', { albumDir });
-  assert.ok(text.includes('阿某呀，学马刚实装的新角色，千奈家的女仆（ 📎1张图（album:ptest1）'), text);
+  assert.ok(text.includes('氷渡香名江呀，学马刚实装的新角色，千奈家的女仆（ 📎1张图（album:ptest1）'), text);
   assert.ok(text.includes('- 2026-11-19 单机游戏还要抽卡池也太奇怪了吧\n'));
   assert.equal(text.split('\n').length, topicBody.split('\n').length);
   assert.equal(readTopic(memDir, '学马', { albumDir, withMedia: false }), topicBody);
@@ -123,13 +123,13 @@ test('热卡变了要重读（mtime 缓存不能拿旧索引）', () => {
   writeCard();
   const stamp = new Date(fs.statSync(path.join(memDir, 'memory-card.json')).mtimeMs + 5000);
   fs.utimesSync(path.join(memDir, 'memory-card.json'), stamp, stamp);
-  const hits = searchTopics(memDir, '阿某', 12, { albumDir });
+  const hits = searchTopics(memDir, '香名江', 12, { albumDir });
   assert.equal(hits[0].media[0].albumId, 'ptest1');
 });
 
 test('热卡坏 JSON：检索退化但不抛错', () => {
   fs.writeFileSync(path.join(memDir, 'memory-card.json'), '{not json');
-  const hits = searchTopics(memDir, '阿某', 12, { albumDir });
+  const hits = searchTopics(memDir, '香名江', 12, { albumDir });
   assert.equal(hits.length, 1);
   assert.ok(!('media' in hits[0]));
 });
@@ -137,8 +137,8 @@ test('热卡坏 JSON：检索退化但不抛错', () => {
 test('空 query 返回空；limit 生效', () => {
   writeCard();
   assert.deepEqual(searchTopics(memDir, ''), []);
-  fs.appendFileSync(path.join(memDir, 'topics', '学马.md'), '- 2026-11-19 阿某又一条\n');
-  assert.equal(searchTopics(memDir, '阿某', 1, { albumDir }).length, 1);
+  fs.appendFileSync(path.join(memDir, 'topics', '学马.md'), '- 2026-11-19 香名江又一条\n');
+  assert.equal(searchTopics(memDir, '香名江', 1, { albumDir }).length, 1);
 });
 
 test('formatMediaMarker：空/多张/非图/主题正文简短模式', () => {
@@ -165,8 +165,8 @@ test('projectMediaList：相册不存在/指针为空时不硬造', () => {
 // ── 真实数据只读冒烟（不存在就跳过：别的机器/换角色时也能跑）────────────────
 if (fs.existsSync(path.join(REAL_MEMORY, 'memory-card.json'))) {
   test('真实数据：没带图时检索/读主题输出和旧口径逐字一致', () => {
-    const hits = searchTopics(REAL_MEMORY, '阿某');
-    const old = searchTopics(REAL_MEMORY, '阿某', 12, { withMedia: false });
+    const hits = searchTopics(REAL_MEMORY, '香名江');
+    const old = searchTopics(REAL_MEMORY, '香名江', 12, { withMedia: false });
     assert.deepEqual(hits, old);
     assert.ok(hits.every((hit) => !('media' in hit)));
     const topicFile = path.join(REAL_MEMORY, 'topics', '学马.md');

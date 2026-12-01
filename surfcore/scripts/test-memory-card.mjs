@@ -15,7 +15,12 @@ import {
   NORMALIZE_RECORDS_SAFETY_CAP, INBOX_SEEN_KEEP,
   originKindOf, canEnterGroupView, isRecapStatLine,
   isNoteRecord, normalizeRecordStatus, extractQuotes, addManualMemory,
+  selfTitleOf, normalizeSelfRecord, migrateFullArchiveSelfSpeaker, migrateMemoryRecords,
 } from '../src/memory-card.js';
+// 2026-11-29（P1 记忆卡 self 标注）：她自己的显示名/徽标口径。
+import {
+  SELF_SPEAKER_LABEL, attributionBadge, displaySpeakerOf, annotateRecallItem,
+} from '../src/memory-attribution.js';
 
 const temps = [];
 function tempDir() {
@@ -107,12 +112,12 @@ test('隐私：QQ 私事默认不进 B站 提示词；密钥/手机号在入库�
   ingestInboxLines(card, [
     JSON.stringify({
       at: '2026-10-22T10:00:00+08:00', kind: 'private', sender: '主人', senderId: '10001',
-      text: '这个 token=sk-abcdefghijklmnop 和手机 13800138000 别发出去；今天想你了', isOwner: true, private: true, direct: true, // release-audit: allow（测试夹具，假值）
+      text: '这个 token=sk-abcdefghijklmnop 和手机 13800138000 别发出去；今天想你了', isOwner: true, private: true, direct: true,
     }),
   ], CFG, NOW);
   const owner = card.records.find((r) => r.tags.includes('owner'));
   assert.ok(owner);
-  assert.doesNotMatch(owner.text, /sk-abcdefghijklmnop/);   // release-audit: allow（测试夹具，假值）
+  assert.doesNotMatch(owner.text, /sk-abcdefghijklmnop/);
   assert.doesNotMatch(owner.text, /13800138000/);
   assert.match(owner.text, /\[已隐藏\]|\[手机号已隐藏\]/);
   const biliPrompt = renderMemoryCard(card, { config: CFG, platform: 'bili', maxChars: 2000, now: NOW });
@@ -853,4 +858,236 @@ test('task-28：口径版本字段 round-trip（supersededAt/conflictWith/topicK
   assert.deepEqual(got.conflictWith, ['mem_new']);
   assert.equal(got.topicKey, 'image_caption');
   assert.equal(got.stance, 'forbid');
+});
+
+// ── 2026-11-29（P1 记忆卡 self 标注）────────────────────────────────────────
+// 现场：她的 QQ 昵称 `aaa神秘鱼在线装傻·管理员` 带「管理员」。旧代码把 qq-self 记成
+// `昵称：正文`，她读记忆卡时把自己的话当成管理员说的（日记里写「管理员在那边说……」）。
+const SELF_NICK = 'aaa神秘鱼在线装傻·管理员';
+const atIso = (offsetMs) => new Date(NOW + offsetMs).toISOString();
+
+test('P1 self：她自己的话写卡用「你自己」，不写 QQ 昵称、重要度不蹭「直接对你说的」', () => {
+  const card = createEmptyCard(NOW - 10 * DAY_MS);
+  const res = ingestInboxLines(card, [
+    JSON.stringify({
+      at: atIso(-3_600_000), kind: 'group', sender: SELF_NICK, senderId: '2', groupId: '1000000003',
+      isSelf: true, private: false, conversationKey: 'group:1000000003', text: '胆子这么小还敢玩（',
+    }),
+    JSON.stringify({
+      at: atIso(-3_500_000), kind: 'private', sender: SELF_NICK, senderId: '2',
+      isSelf: true, private: true, direct: true, conversationKey: 'private:1000000001', text: '狂欢了个寂寞',
+    }),
+  ], CFG, NOW);
+  assert.equal(res.added, 2);
+  const selfs = card.records.filter((record) => record.source === 'qq-self');
+  assert.equal(selfs.length, 2);
+  const byText = new Map(selfs.map((record) => [record.text, record]));
+  assert.equal(byText.get('胆子这么小还敢玩（').title, '你自己：胆子这么小还敢玩（');
+  assert.equal(byText.get('狂欢了个寂寞').title, '你自己：狂欢了个寂寞');
+  for (const record of selfs) {
+    assert.equal(record.speaker, SELF_SPEAKER_LABEL);
+    assert.equal(record.isSelf, true);
+    assert.deepEqual(record.tags.slice().sort(), ['qq', 'self']);
+    assert.equal(record.importance, 35, '重要度数值保持旧口径（35），只清理由');
+    assert.ok(!record.importanceReasons.includes('直接对你说的'), 'self 的 direct 不是「主人直接对你说的」');
+    assert.ok(!`${record.title} ${record.speaker}`.includes(SELF_NICK), '卡里不能再出现她的 QQ 昵称');
+  }
+  assert.equal(selfTitleOf('狂欢了个寂寞'), '你自己：狂欢了个寂寞');
+});
+
+test('P1 self 动作/桌宠：重要度理由也不蹭「直接对你说的」', () => {
+  const card = createEmptyCard(NOW - 10 * DAY_MS);
+  ingestInboxLines(card, [
+    JSON.stringify({
+      at: atIso(-600_000), kind: 'group', sender: SELF_NICK, senderId: '2', groupId: '1000000003',
+      isSelf: true, action: true, private: false, conversationKey: 'group:1000000003', text: '换了新头像',
+    }),
+    JSON.stringify({
+      at: atIso(-300_000), platform: 'pet', kind: 'private', sender: '角色', isSelf: true,
+      private: true, conversationKey: 'pet', text: '咪…突然想跟你说句话',
+    }),
+  ], CFG, NOW);
+  const action = card.records.find((record) => record.source === 'qq-action');
+  const petSelf = card.records.find((record) => record.source === 'pet-self');
+  assert.ok(action && petSelf);
+  for (const record of [action, petSelf]) {
+    assert.ok(record.isSelf);
+    assert.ok(!record.importanceReasons.includes('直接对你说的'), `${record.source} 不应再有「直接对你说的」`);
+  }
+  // 旧卡里的这条理由由 normalizeSelfRecord 统一清掉（幂等）
+  const legacy = { isSelf: true, source: 'qq-action', title: '她做过：换了新头像', speaker: '记忆整理', importanceReasons: ['直接对你说的', '手动设定'] };
+  assert.equal(normalizeSelfRecord(legacy), true);
+  assert.deepEqual(legacy.importanceReasons, ['手动设定']);
+  assert.equal(normalizeSelfRecord(legacy), false);
+});
+
+test('P1 owner/member：主人和群友的标题/说话人保持原样（不被 self 归一）', () => {
+  const card = createEmptyCard(NOW - 10 * DAY_MS);
+  ingestInboxLines(card, [
+    JSON.stringify({
+      at: atIso(-3_600_000), kind: 'private', sender: '管理员', senderId: '1',
+      isOwner: true, private: true, direct: true, conversationKey: 'private:1', text: '明天早点睡，别熬夜',
+    }),
+    JSON.stringify({
+      at: atIso(-3_500_000), kind: 'group', sender: '群友甲', senderId: '3', groupId: '1000000003',
+      isOwner: false, conversationKey: 'group:1000000003', text: '这个视频好好笑啊',
+    }),
+    JSON.stringify({
+      at: atIso(-3_400_000), kind: 'group', sender: '管理员', senderId: '1', groupId: '1000000003',
+      isOwner: true, private: false, conversationKey: 'group:1000000003', text: '群里聊点正事',
+    }),
+  ], CFG, NOW);
+  const owners = card.records.filter((record) => record.source === 'qq-owner');
+  assert.equal(owners.length, 2);
+  for (const record of owners) {
+    assert.equal(record.speaker, '主人');
+    assert.ok(/^(最早和主人说话|和主人：)/.test(record.title), record.title);
+    assert.ok(record.tags.includes('owner'));
+  }
+  const member = card.records.find((record) => record.source === 'qq-group');
+  assert.equal(member.speaker, '群友甲');
+  assert.equal(member.title, '群友甲：这个视频好好笑啊');
+  assert.equal(member.isSelf, false);
+  // 归一函数只碰 isSelf 记录
+  const before = JSON.stringify(member);
+  assert.equal(normalizeSelfRecord(member), false);
+  assert.equal(JSON.stringify(member), before);
+});
+
+test('P1 渲染：私聊注入里 self 是「你自己」+【群号·你自己】，群视图/全量卡不出现昵称，管理员仍是主人', () => {
+  const card = createEmptyCard(NOW - 10 * DAY_MS);
+  ingestInboxLines(card, [
+    JSON.stringify({
+      at: atIso(-3_600_000), kind: 'group', sender: SELF_NICK, senderId: '2', groupId: '1000000003',
+      isSelf: true, private: false, conversationKey: 'group:1000000003', text: '胆子这么小还敢玩（',
+    }),
+    JSON.stringify({
+      at: atIso(-3_500_000), kind: 'group', sender: '群友甲', senderId: '3', groupId: '1000000003',
+      isOwner: false, conversationKey: 'group:1000000003', text: '这个视频好好笑啊',
+    }),
+    JSON.stringify({
+      at: atIso(-3_400_000), kind: 'group', sender: '管理员', senderId: '1', groupId: '1000000003',
+      isOwner: true, private: false, conversationKey: 'group:1000000003', text: '群里聊点正事',
+    }),
+    JSON.stringify({
+      at: atIso(-3_300_000), kind: 'private', sender: '管理员', senderId: '1',
+      isOwner: true, private: true, direct: true, conversationKey: 'private:1', text: '明天早点睡，别熬夜',
+    }),
+  ], CFG, NOW);
+  const cfg = normalizeMemoryCardConfig({ maxChars: 0, injectMaxChars: { qq: 4000, bili: 1000 }, attributionMode: 'enforce' });
+  const prompt = renderMemoryCard(card, { config: cfg, platform: 'qq', maxChars: 4000, now: NOW, attributionMode: 'enforce' });
+  assert.match(prompt, /【群1000000003·你自己】 你自己：胆子这么小还敢玩（/, '私聊视图：群徽标+正文都要显示「你自己」');
+  assert.ok(!prompt.includes(SELF_NICK), '私聊注入里不能出现她的 QQ 昵称');
+  assert.match(prompt, /【群1000000003·群友甲】/, '群友仍按群友显示');
+  assert.match(prompt, /【群1000000003·主人】/, '管理员在群里发言仍按「主人」标注');
+  assert.ok(!prompt.includes('你自己：明天早点睡'), '管理员的话不能被标成「你自己」');
+
+  const groupPrompt = renderMemoryCard(card, { config: cfg, platform: 'qq', maxChars: 4000, now: NOW, perspective: 'group' });
+  assert.match(groupPrompt, /你自己：胆子这么小还敢玩（/);
+  assert.ok(!groupPrompt.includes(SELF_NICK));
+  assert.ok(!groupPrompt.includes('明天早点睡'), '群视图不应出现私聊记录');
+
+  const full = renderMemoryCard(card, { config: cfg, full: true, now: NOW });
+  assert.match(full, /你自己：胆子这么小还敢玩（/);
+  assert.ok(!full.includes(SELF_NICK), 'memory-card.md 全量渲染也不能出现昵称');
+
+  const selfRecord = card.records.find((record) => record.source === 'qq-self');
+  assert.equal(displaySpeakerOf(selfRecord), SELF_SPEAKER_LABEL);
+  assert.equal(attributionBadge(selfRecord), '【群1000000003·你自己】');
+  assert.equal(annotateRecallItem({ from: 'card', text: '胆子这么小还敢玩（' }, selfRecord).speaker, SELF_SPEAKER_LABEL);
+});
+
+test('P1 读盘归一：旧卡不先跑迁移，loadMemoryCard 也不会把昵称当说话人', () => {
+  const dir = tempDir();
+  const paths = resolveMemoryCardPaths(dir);
+  const raw = createEmptyCard(NOW - 10 * DAY_MS);
+  raw.records.push({
+    id: 'legacy-self-1', source: 'qq-self', text: '狂欢了个寂寞',
+    title: `${SELF_NICK}：狂欢了个寂寞`, speaker: SELF_NICK, isSelf: true, importance: 35,
+    importanceReasons: ['直接对你说的', '手动设定'], tags: ['qq', 'self'],
+    conversationKey: 'group:1000000003', groupId: '1000000003',
+    createdAt: atIso(-7_200_000), lastSeenAt: atIso(-7_200_000),
+  });
+  fs.writeFileSync(paths.json, JSON.stringify(raw));
+  const loaded = loadMemoryCard(paths);
+  const record = loaded.records.find((item) => item.id === 'legacy-self-1');
+  assert.equal(record.title, '你自己：狂欢了个寂寞');
+  assert.equal(record.speaker, SELF_SPEAKER_LABEL);
+  assert.ok(!record.importanceReasons.includes('直接对你说的'));
+  // 再加载一次也不会变（幂等）
+  const again = loadMemoryCard(paths).records.find((item) => item.id === 'legacy-self-1');
+  assert.deepEqual(again, record);
+});
+
+test('P1 迁移：旧热卡+全量归档改成「你自己」；备份、不删记录；二次维护幂等', () => {
+  const dir = tempDir();
+  const paths = resolveMemoryCardPaths(dir);
+  const legacySelf = {
+    id: 'legacy-self-1', source: 'qq-self', text: '狂欢了个寂寞',
+    title: `${SELF_NICK}：狂欢了个寂寞`, speaker: SELF_NICK, isSelf: true, importance: 35,
+    importanceReasons: ['直接对你说的', '手动设定'], tags: ['qq', 'self'],
+    conversationKey: 'group:1000000003', groupId: '1000000003', private: false,
+    createdAt: atIso(-7_200_000), lastSeenAt: atIso(-7_200_000),
+  };
+  const legacyOwner = {
+    id: 'legacy-owner-1', source: 'qq-owner', text: '明天早点睡',
+    title: '和主人：明天早点睡', speaker: '主人', isOwner: true, importance: 60,
+    importanceReasons: ['主人私聊'], tags: ['owner'], private: true,
+    conversationKey: 'private:1', createdAt: atIso(-7_300_000), lastSeenAt: atIso(-7_300_000),
+  };
+  const raw = createEmptyCard(NOW - 10 * DAY_MS);
+  raw.records.push(legacySelf, legacyOwner);
+  fs.writeFileSync(paths.json, JSON.stringify(raw, null, 2));
+  fs.writeFileSync(paths.fullJsonl, `${JSON.stringify({ ...legacySelf, clarity: 'vivid' })}\n${JSON.stringify({ ...legacyOwner, clarity: 'vivid' })}\n`);
+
+  const first = maintainMemoryCard({ paths, config: CFG, inboxLines: [], now: NOW, fullPaths: paths, fullConfig: CFG });
+  assert.equal(first.changed, true);
+  // 热卡（磁盘终态）已归一；记录数不变
+  const disk = JSON.parse(fs.readFileSync(paths.json, 'utf8'));
+  assert.equal(disk.records.length, 2, '迁移不能删记录');
+  const diskSelf = disk.records.find((record) => record.id === 'legacy-self-1');
+  const diskOwner = disk.records.find((record) => record.id === 'legacy-owner-1');
+  assert.equal(diskSelf.title, '你自己：狂欢了个寂寞');
+  assert.equal(diskSelf.speaker, SELF_SPEAKER_LABEL);
+  assert.ok(!diskSelf.importanceReasons.includes('直接对你说的'));
+  assert.equal(diskOwner.title, '和主人：明天早点睡');
+  assert.equal(diskOwner.speaker, '主人');
+  assert.ok(disk.meta.selfSpeakerMigrationAt, '迁移标记要落盘，避免每次维护重做');
+  // 备份：热卡 + 全量归档各一份，且备份里是迁移前的原样
+  const hotBackups = fs.readdirSync(dir).filter((file) => file.startsWith('memory-card.json.bak-pre-memself-'));
+  assert.equal(hotBackups.length, 1);
+  const backupCard = JSON.parse(fs.readFileSync(path.join(dir, hotBackups[0]), 'utf8'));
+  assert.equal(backupCard.records.find((record) => record.id === 'legacy-self-1').speaker, SELF_NICK);
+  const fullBackups = fs.readdirSync(dir).filter((file) => file.startsWith('memory-card-full.jsonl.bak-pre-memself-'));
+  assert.equal(fullBackups.length, 1);
+  // 全量归档（磁盘终态）已归一：所有 legacy-self-1 行都不能带昵称
+  const fullRecords = fs.readFileSync(paths.fullJsonl, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  const legacyFull = fullRecords.filter((record) => record.id === 'legacy-self-1');
+  assert.ok(legacyFull.length >= 1);
+  for (const record of legacyFull) {
+    assert.equal(record.speaker, SELF_SPEAKER_LABEL);
+    assert.equal(record.title, '你自己：狂欢了个寂寞');
+  }
+  assert.ok(!fullRecords.some((record) => `${record.title || ''} ${record.speaker || ''}`.includes(SELF_NICK)), '全量归档不能残留昵称');
+  // 注入块（saveMemoryCardOutputs 产物）也要干净
+  const prompt = fs.readFileSync(paths.promptQq, 'utf8');
+  assert.match(prompt, /你自己：狂欢了个寂寞/);
+  assert.ok(!prompt.includes(SELF_NICK));
+
+  // 幂等：第二次维护不新增备份、不改全量归档、标记不变
+  const filesBefore = fs.readdirSync(dir).filter((file) => file.includes('.bak-pre-memself-')).sort();
+  const fullBefore = fs.readFileSync(paths.fullJsonl, 'utf8');
+  const markerBefore = JSON.parse(fs.readFileSync(paths.json, 'utf8')).meta.selfSpeakerMigrationAt;
+  maintainMemoryCard({ paths, config: CFG, inboxLines: [], now: NOW + 60_000, fullPaths: paths, fullConfig: CFG });
+  assert.deepEqual(fs.readdirSync(dir).filter((file) => file.includes('.bak-pre-memself-')).sort(), filesBefore);
+  assert.equal(fs.readFileSync(paths.fullJsonl, 'utf8'), fullBefore, '幂等：全量归档不应再被重写');
+  assert.equal(JSON.parse(fs.readFileSync(paths.json, 'utf8')).meta.selfSpeakerMigrationAt, markerBefore);
+  // 直接再跑一次迁移函数也不改东西
+  const card2 = loadMemoryCard(paths);
+  const again = migrateMemoryRecords(card2, { paths, now: NOW + 120_000, fullPaths: paths });
+  assert.equal(again.selfFixed, 0);
+  assert.equal(again.changed, false);
+  // 全量归档迁移函数本身也幂等
+  const againFull = migrateFullArchiveSelfSpeaker(paths, NOW + 180_000);
+  assert.equal(againFull.changed, 0);
 });

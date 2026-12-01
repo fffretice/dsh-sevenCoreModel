@@ -15,6 +15,9 @@ import path from 'node:path';
 import { canEnterGroupView, isPureMediaPlaceholderText, originKindOf, resolveMemoryCardPaths } from './memory-card.js';
 // 2026-11-22：主题事实行要能标出「这条记忆带图」——指针落回相册路径的逻辑在 memory-media。
 import { DEFAULT_ALBUM_DIR, formatMediaMarker, projectMediaList } from './memory-media.js';
+// 2026-11-29（P1 记忆卡 self 标注）：主题行也要标「谁说的/谁发的」，她自己的记录一律「你自己」——
+// 她的 QQ 昵称里带「管理员」，直接写进主题页会被她当成管理员说的。
+import { SELF_SPEAKER_LABEL } from './memory-attribution.js';
 
 // 核心主题：管理员定的那几个（B 方案）。keywords 越靠前权重越高。
 export const CORE_TOPICS = [
@@ -24,13 +27,13 @@ export const CORE_TOPICS = [
   { name: '群里的规矩', keywords: ['群里别', '不在群里', '别在群里', '私聊', '转述', '规矩', '规则'] },
   { name: '玩闹', keywords: ['啵', '逗', '玩笑', '耍赖', '欺负', '损'] },
   { name: '表情包', keywords: ['表情'] },
-  { name: 'B站和兴趣', keywords: ['B站', 'bili', '视频'] },
+  { name: 'B站和兴趣', keywords: ['B站', 'bili', '视频', '招牌词娘'] },
   { name: '画画', keywords: ['画画', '画一', '画了', '生图', '出图', '画张'] },
   { name: '这台机器', keywords: ['DSH', '助手', '桥接', 'token', '额度'] },
 ];
 
 // 2026-11-22（PM3 fix3 P1-3 兜底）：带 media 但没命中任何核心主题的记录（纯图/图文混排）归到这里。
-// 不加兜底的话，发图人昵称不含核心关键词时纯媒体记忆进不了任何主题，
+// 不加兜底的话，发图人昵称不含核心关键词（如「群友A」）时纯媒体记忆进不了任何主题，
 // 事后 searchTopics 永远搜不到——P0-1 等于白做。
 export const FALLBACK_TOPIC = '看过的图';
 
@@ -101,7 +104,10 @@ function factTextOf(record) {
   // 主题行变成没有发送人的 `[图片][图片]`，按群友名字搜不到，不同人同日还会并成一行。
   if (!isPureMediaPlaceholderText(text)) return text;
   if (!Array.isArray(record?.media) || !record.media.length) return text;
-  const speaker = String(record?.speaker || '').replace(/\s+/g, ' ').trim();
+  // 2026-11-29（P1）：self 记录的 sender 不能当说话人——统一「你自己」，绝不显示 QQ 昵称。
+  const speaker = record?.isSelf === true
+    ? SELF_SPEAKER_LABEL
+    : String(record?.speaker || '').replace(/\s+/g, ' ').trim();
   if (!speaker) return text;
   return `${speaker}：${text}`.slice(0, FACT_TEXT_MAX);
 }

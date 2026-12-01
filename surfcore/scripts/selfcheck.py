@@ -2,13 +2,14 @@
 """助手定时自检：新指令 + 服务健康 + 距上次自检多久。
 输出人读摘要，并把结构化结果写到 state/selfcheck-last.json。
 """
-import json, os, subprocess, sys, time, urllib.request
+import json, os, shutil, subprocess, sys, time, urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATE = os.path.join(ROOT, "state")
 INBOX = os.path.join(STATE, "assistant-inbox.jsonl")
 CURSOR = os.path.join(STATE, "assistant-inbox-cursor.json")
 OUT = os.path.join(STATE, "selfcheck-last.json")
+FEATURE_HEALTH = os.path.join(ROOT, "scripts", "feature-health.mjs")
 
 
 def read_json(path, fallback):
@@ -31,6 +32,94 @@ def http_code(url, token=None, timeout=4, method="GET", body=None):
             return r.status, r.read().decode("utf-8", "ignore")
     except Exception as e:
         return 0, str(e)
+
+
+def find_node():
+    """找 node（PM 的 shell PATH 不一定包含 Homebrew，launchd 下 PATH 更短）。"""
+    found = shutil.which("node")
+    if found:
+        return found
+    for cand in ("/opt/homebrew/bin/node", "/usr/local/bin/node", "/opt/homebrew/opt/node@22/bin/node"):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return ""
+
+
+def _feature_health_counts():
+    """读 feature-health 自己落的 state/feature-health.json，拿结构化计数（只读；失败返回 None）。
+
+    selfcheck 的 stdout 只保留一行汇总，JSON 里只塞 ok/code/line 会让「有 FAIL」变成
+    ok:false 一句话（2026-11-25 复审 P2：FAIL 不升级、静默失效靠人看日志）。
+    这里把计数/failIds 一并带进 selfcheck-last.json，并让 stdout 多打一行明确告警。
+    """
+    try:
+        data = read_json(os.path.join(STATE, "feature-health.json"), {}) or {}
+        summary = data.get("summary") or {}
+        return {
+            "pass": int(summary.get("pass") or 0),
+            "warn": int(summary.get("warn") or 0),
+            "fail": int(summary.get("fail") or 0),
+            "failIds": [str(x) for x in (summary.get("failIds") or [])],
+            "persistWarn": bool(summary.get("persistWarn")),
+        }
+    except Exception:
+        return None
+
+
+def run_feature_health():
+    """追加「功能体检」（2026-11-25）：除了服务存活，验每个功能到底能不能用。
+
+    轻耦合：逻辑在独立脚本 scripts/feature-health.mjs；这里只跑它、取最后一行汇总。
+    25s 超时，失败/超时都不阻塞自检其它项；脚本自己写 state/feature-health.{json,jsonl,log}，
+    这一行会被 PM 汇总进 state/assistant-selfcheck.log。
+    返回 {ok, code, line, status, pass, warn, fail, failIds}：status=FAIL 时 main() 会多打一行
+    显式告警，JSON 里也能直接读到 failIds（不再只有 ok:false）。
+    """
+    if not os.path.isfile(FEATURE_HEALTH):
+        return {"ok": False, "code": None, "status": "ERROR", "line": "功能体检: 脚本缺失（scripts/feature-health.mjs）"}
+    node = find_node()
+    if not node:
+        return {"ok": False, "code": None, "status": "ERROR", "line": "功能体检: 未找到 node，本轮跳过"}
+    env = dict(os.environ)
+    # DSH 注入的 NODE_USE_ENV_PROXY=1 是 Node 22 实验特性（启动会打一条 undici 告警）；
+    # 体检只打本机端口，去掉它让 stderr 干净些。
+    env.pop("NODE_USE_ENV_PROXY", None)
+    fh_state = os.path.join(STATE, "feature-health.json")
+    try:
+        state_mtime_before = os.path.getmtime(fh_state)
+    except OSError:
+        state_mtime_before = 0
+    try:
+        proc = subprocess.run(
+            [node, FEATURE_HEALTH],
+            capture_output=True, text=True, timeout=25, cwd=ROOT, env=env,
+        )
+        lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+        line = lines[-1] if lines else ""
+        if not line:
+            line = f"功能体检: 无输出（exit={proc.returncode}）"
+        elif proc.returncode not in (0, 1):
+            line += f"（exit={proc.returncode}）"
+        # 只信任「本轮新写出来的」结构化结果；读不到就退化为看退出码/汇总行
+        try:
+            state_mtime_after = os.path.getmtime(fh_state)
+        except OSError:
+            state_mtime_after = 0
+        counts = _feature_health_counts() if state_mtime_after and state_mtime_after != state_mtime_before else None
+        result = {"ok": proc.returncode == 0, "code": proc.returncode, "line": line}
+        if counts:
+            result.update(counts)
+        if proc.returncode not in (0, 1):
+            result["status"] = "ERROR"
+        elif (counts and counts["fail"] > 0) or proc.returncode == 1:
+            result["status"] = "FAIL"
+        else:
+            result["status"] = "PASS"
+        return result
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "code": None, "status": "ERROR", "line": "功能体检: 超时（>25s，已跳过，不影响其它项）"}
+    except Exception as e:  # 附加项：任何异常都不能影响自检主线
+        return {"ok": False, "code": None, "status": "ERROR", "line": f"功能体检: 运行失败（{str(e)[:120]}）"}
 
 
 def main():
@@ -116,6 +205,9 @@ def main():
     prev = int(read_json(OUT, {}).get("atEpoch", 0) or 0)
     gap = int((now - prev) / 60) if prev else -1
 
+    # 4) 功能体检（附加项：只读、25s 超时；脚本自己落 state/feature-health*）
+    feature_health = run_feature_health()
+
     result = {
         "atEpoch": now,
         "at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -131,6 +223,7 @@ def main():
             "petAlive": pet_alive,
         },
         "gapMinutes": gap,
+        "featureHealth": feature_health,
     }
     with open(OUT, "w", encoding="utf-8") as f:
         json.dump(result, f, ensure_ascii=False, indent=2)
@@ -139,6 +232,12 @@ def main():
     print(f"  新指令: {len(new_rows)} 条（inbox {total} 行，已读到 {seen}）")
     print(f"  服务: dshReady={dsh_ready} voxd={voxd} gsv={gsv} snowluma={snow} 桌宠={pet_alive}({pet_pid or '-'})")
     print(f"  距上次自检: {gap} 分钟")
+    print(f"  {feature_health['line']}")
+    if feature_health.get("status") == "FAIL":
+        fail_ids = ",".join(feature_health.get("failIds") or []) or "?"
+        print(f"  ⚠ 功能体检有 FAIL：{fail_ids}（明细看 state/feature-health.json）")
+    elif feature_health.get("status") == "ERROR":
+        print("  ⚠ 功能体检本轮没跑成（脚本缺失/超时/异常），不能当作健康")
     # 群额度动态分配（2026-11-01）：读 bridge 每小时写下的 caps
     try:
         q = json.load(open(os.path.expanduser("~/SurfCore/state/quota-rebalance.json"), encoding="utf-8"))

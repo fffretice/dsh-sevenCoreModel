@@ -4,7 +4,7 @@
  * 模块边界：本文件零 import、零 I/O，未来可以原样抽成独立小插件；
  * 当前按用户要求并入 SurfCore（副作用都在 src/bridge.js）。
  *
- * 2026-10-24 用户要求：角色要能「定期、稳定地主动找主人搭话」。
+ * 2026-10-24 用户要求：招牌词要能「定期、稳定地主动找主人搭话」。
  * 原理不是定时复读一句问候，而是像人一样：
  *   · 从近期 QQ + B站 + 人格卡 + 记忆卡里提取「目的」；
  *   · 区分「谁的目标」（我 / 主人 / 群友 / 视频里）与「观察/推断/事实」；
@@ -802,7 +802,7 @@ const NEED_WORDS = Object.freeze({
   connect: ['主人', '陪', '寂寞', '孤独', '抱', '亲', '喜欢', '爱', '关系', '一起', '聊天', '晚安', '早安', '想你'],
   care: ['面试', '考试', '加班', '累', '生病', '医院', '压力', '难过', '开心', '吃饭', '睡觉', '工作', '休息'],
   share: ['好笑', '离谱', '可爱', '好看', '梗', '笑死', '分享', '给你看', '有趣', '震撼', '绝了'],
-  identity: ['ai', '机器人', '人机', '意识', '记忆', '自我', '是谁', '角色', '主兴趣', '模型', '人格', '灵魂'],
+  identity: ['ai', '机器人', '人机', '意识', '记忆', '自我', '是谁', '招牌词', '招牌词', '模型', '人格', '灵魂'],
   create: ['写文', '画画', '二创', '剪辑', '编曲', '做视频', '手工', '创作', '拍'],
   consume: ['想吃', '想喝', '想买', '想去', '展览', '店', '旅行', '门票', '礼物', '好吃', '好喝'],
 });
@@ -826,7 +826,7 @@ const POSITIVE_RE = /开心|喜欢|爱|可爱|好笑|笑死|厉害|治愈|温暖
 const NEGATIVE_RE = /难过|累|焦虑|害怕|孤独|寂寞|羡慕|嫉妒|生气|烦|压力|遗憾|哭|担心|崩溃/;
 const AROUSAL_RE = /笑死|炸|疯|激动|震撼|刺激|太|超|绝了|!!!|！！/;
 const RELATION_RE = /爱|关系|人机|机器人|ai|寂寞|孤独|陪|想你|主人/;
-const SELF_REF_RE = /角色|主兴趣|招牌词|ai|人工智能|机器人|模型|人格|插件|harness|dsh/;
+const SELF_REF_RE = /招牌词|招牌词|招牌词|ai|人工智能|机器人|模型|人格|插件|harness|dsh/;
 
 /** 0~1 的驱动向量；坏值回默认，不抛。 */
 export function normalizeDrives(input) {
@@ -852,7 +852,7 @@ export function needAffinity(text) {
     if (value > 0) any += 1;
   }
   if (!any) out.share = 0.3;
-  // 交叉增强：提到「插件/AI/角色」时，既可能是「装」也可能是「自我」；
+  // 交叉增强：提到「插件/AI/招牌词」时，既可能是「装」也可能是「自我」；
   // 游戏 + 一起/主人 时，既可能是「玩」也可能是「陪」。
   if (out.install > 0 && out.identity > 0) out.identity = Math.min(1, out.identity + 0.2);
   if (out.play > 0 && out.connect > 0) out.play = Math.min(1, out.play + 0.15);
@@ -1607,6 +1607,9 @@ export function goalToCandidate(goal) {
     sourceId: goal.id,
     at: goal.lastSeenAt,
     evidence: goal.evidence?.[0]?.text || '',
+    // 2026-11-27：候选的「为什么是这件事」原来不带时间，旧素材（如 11-13 的群聊）
+    // 会被她当成最近/昨天的事，进而问出「做出来没」这种过期问题。带上原素材时间。
+    evidenceAt: Number(goal.evidence?.[0]?.at) || 0,
     nextStep: goal.nextStep,
     weight: 1,
     fromPending: false,
@@ -2006,6 +2009,8 @@ export function buildPurposePrompt({
   ownerName = '主人',
   token = '',
   contextBlocks = [],
+  // 2026-12-01（语言核心）：开口前预取块（带日期的旧记忆）。空串时输出与改前逐字节一致。
+  prefetchBlock = '',
   materials = [],
   candidates = [],
   selected = null,
@@ -2057,6 +2062,12 @@ export function buildPurposePrompt({
     lines.push('');
   }
 
+  const prefetchText = String(prefetchBlock || '').trim();
+  if (prefetchText) {
+    lines.push(prefetchText);
+    lines.push('');
+  }
+
   if (pending.length) {
     lines.push('【你心里还惦记着】');
     lines.push(...pending.slice(-5).map((p) => `- ${clip(p.text, 90)}（${kindLabel(p.kind)}）`));
@@ -2084,7 +2095,11 @@ export function buildPurposePrompt({
     if (selected.emotionLabel) lines.push(selected.emotion === 'content'
       ? '（说这句话时你心里挺平静的，不用直接说出来。）'
       : `（说这句话时你心里有点${selected.emotionLabel}，不用直接说出来。）`);
-    if (selected.evidence) lines.push(`【为什么是这件事】${selected.evidence}`);
+    if (selected.evidence) {
+      // 带时间：让她自己分得清「昨天说的」和「两周前说的」，不用替她判断要不要提。
+      const when = selected.evidenceAt ? relTime(selected.evidenceAt, now) : '';
+      lines.push(`【为什么是这件事】${when ? `${when}：` : ''}${selected.evidence}`);
+    }
     if (selected.goalOwner === 'member') {
       lines.push('（这是群友的目标，不是你的。你可以跟主人聊聊他们在玩什么，但不要写成「我也好想玩」。）');
     } else if (selected.goalOwner === 'media') {

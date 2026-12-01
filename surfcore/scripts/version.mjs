@@ -46,7 +46,8 @@ function git(args, { allowFail = false } = {}) {
 }
 
 function isGitRepo() {
-  return fs.existsSync(path.join(ROOT, '.git'));
+  // 发布包布局：包根是 surfcore/，.git 在上一层；不能只看 ROOT/.git，否则 tag 检查会静默空跑。
+  return git(['rev-parse', '--is-inside-work-tree'], { allowFail: true }) === 'true';
 }
 
 function latestTag() {

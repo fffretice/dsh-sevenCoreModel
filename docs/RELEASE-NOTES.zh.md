@@ -6,7 +6,159 @@
 
 ---
 
-## 零、版本 2.0.0（2026-11-25）
+## 零、版本 2.1.0（2026-12-01）
+
+**SevenCoreModel 2.1 —— 她一边说话，一边学会怎么说话。**
+
+2.0 给了第七核「判断一次经历」的能力，但学到的东西全停在预览文件里，等人去打开。2.1 把这条闭环
+接上：被教的东西、一个群反复出现的做事方式、一张图和它的名字，都能在下一次用得上的时候回来——
+每一条都有独立证据门槛、环境边界和 kill switch。语言核心补上它原本缺的两个时机：
+**开口前先看自己的记忆，发送前核一遍事实。** **体验上变了什么：** 以前她记得发生过什么；现在开口前
+会先想一下，说完会回头核一遍。下面每一条都能在点名的文件和它的测试里核对。
+
+### 经验核心进入日常
+
+- **经验按独立证据转 live。** `experience.lessons.minIndependentEvidence: 3` 且后验均值 ≥0.7 才从候选
+  变 `active`；只有 active 参与注入，且按环境隔离检索。反证不会删掉经验，而是推进
+  `challenged`；持续反证才进 `invalidated`（`challengedNegativeWeight: 2` /
+  `invalidatedMeanMax: 0.35`，见 `src/experience-core.js`）。
+- **教学先路由，不硬塞。** `src/owner-rule-gate.js` 的 `routePrivateTeaching()` 用一次调用把管理员的教学句
+  分成 `hard_rule / culture / hypothesis / none`；置信度低于 `route.confidenceMin: 0.7` 时换
+  `deepseek-reasoner` 再判。`culture` 先通用化再落库，`hypothesis` 要有因果证据才进账本，`hard_rule`
+  自己不改规则核心——只写进 `state/experience/rule-inbox.jsonl` 等人工批。
+- **群风是「读」出来的，不是数词频。** `src/env-culture.js`（1,156 行）取一个群最近 7 天（≤160 条）的聊天
+  窗口，用深度思考归纳这个群的风格；要 **≥2 条逐字证据**（或管理员确认）才 `active`。active 只往这个群
+  注入一行 ≤80 字的「这个群的气氛：…」，每群每天 ≤1 次，只在 03:00–07:00 低峰跑，单独
+  `dailyTokenCap: 60000`。A 群不进 B 群，私聊不进群。`heuristicEnabled: false`——旧的词频聚合关掉，
+  旧条目只留审计。
+- **模式信号事件驱动。** `deepJudge()` 在本来就要调的那次里顺手返回 `patternSignal: strong|weak`
+  （零额外请求）。强信号立即学（≤20/日）；弱信号先攒（10 条一批，或同一模式第 2 次出现就学）。
+  要 **≥2 个相差 ≥30 分钟的时间窗**支持才 `active`；topic 类不注入；同环境 24 小时内去重并做语义合并。
+  注入只有一行 ≤80 字，且只注入最近 7 天学到的。
+- **概念变成召回。** 观察归纳成概念（≤12 条/批、120k token/日、每 10 分钟自动跑）；唤醒带图时，精确命中
+  媒体才注入一行 ≤100 字的「你以前见过」（`recall.minConfidence: 0.6`）；`disputed` 的概念永不注入。
+  `scripts/experience-concepts-split.mjs` 用确定性规则把实体与逐图变体拆开——零模型调用。
+- **她会反省自己。** `src/experience-self-reflection.js` 把日记/房间里明确写「以后 / 下次 / 学到 / 记一句」
+  的句子变成 `self_reflection` 群风候选。只是候选：号码、链接、@昵称先脱敏，没有证据不会 `active`。
+- **归属修好了。** 她自己的消息不再被渲染成管理员说的：记忆卡统一用
+  `SELF_SPEAKER_LABEL = '你自己'`（`src/memory-attribution.js`），桥接写入时标 `isSelf`，存量记录由
+  `migrateFullArchiveSelfSpeaker` 迁移。
+- **睡眠保护（wakeguard）。** 有限「睡到 X 点」期间，八类自主唤醒
+  （`diary / drive / selfTime / purpose / sticker-review / proactiveCheck / narrative / kfc`）一律不叫；
+  管理员消息、@、提问、图片、拍一拍照常唤醒。这修掉了「睡下十分钟又被叫」的唤醒风暴。跳过日志按
+  key+原因 60 秒节流一行（见 `src/bridge.js` 的「睡眠保护」段）。
+
+### 语言核心：开口前先看，发送前先核
+
+- **开口前预取**（`src/language-prefetch.js`，2,669 行）。每轮回复和主动开口：一次便宜的 `deepseek-flash`
+  把最近消息 + 目的 + 房间/日记 + 时间变成 2~4 条具体查询 → 本地检索（热卡 → 全量卡 → 主题页；按环境隔离：
+  群只看得见本群与 public 记录，私聊沿用私聊视角）→ `deepseek-v4-pro` rerank → 拼一个 L3 块：
+  `maxFacts: 5`、`maxChars: 160`，每条带日期。质量闸挡掉系统行、短碎片、当天闲话、自问句和摘要——
+  质量回放里 20 块有 11 块为空（**约 55%**），这是设计：宁缺毋滥。
+- **预算是分开的，而且很硬。** 生产配置 `prefetchTokenCap: 250000` / `presendTokenCap: 180000` token/日
+  （随包 `config.example.json` 用更保守的 120k/60k），`prefetchTotalTimeoutMs: 8000` 到点 abort
+  （生产值；随包示例默认 6000），未命中走负缓存，kill switch 60 秒内生效。关闭时拼出来的唤醒 prompt 与 2.0 **逐字节相同**
+  （空块，其余一个字不改）。
+- **发送前核对。** 草稿对**全局记忆**比对：跨窗口重复、是不是已经问过、有没有和记忆里的事实冲突 →
+  只做**软 revise**：用通用话术改写，绝不硬 block，私聊原话绝不进群消息。问候类有跨窗口专项；一次发多条
+  就逐条核对。`presendMode: live`、`presendMinConfidence: 0.85`、`presendHardTimeoutMs: 2000`
+  （生产值；随包示例默认 `auto` → shadow、0.8），异源裁判（v4-pro 判 flash），
+  不得不自判时记 `self_judge_fallback`。失败一律放行：超时、坏 JSON、
+  没有 key、超预算 → `allow`。
+- **两条链分开记账、分开测。** `scripts/test-language-prefetch.mjs`、
+  `test-language-prefetch-wiring.mjs`、`test-language-prefetch-bridge-hold.mjs`、
+  `test-presend-check.mjs`、`test-presend-hook.mjs`、`test-prompt-cache-order.mjs`（A/B 逐字节；
+  发布包缺实现期基线快照时按 skip 处理）。
+
+### 安静的背景活
+
+- **每天 04:05 自动分诊候选池。** `src/pending-triage-scheduler.js` 在每日换代之后
+  （`hour: 4 / minute: 5`、`maxItems: 40`、失败 3 分钟后静默重试一次）驱动
+  `src/pending-rules-triage.js`，把候选分成 rule-inbox / culture / lessons / 删除 / 留她认。
+  `pending-rules.add` 现在会记 env key、说话人 hash、messageId，批准之后能回溯来源。
+  首跑：**16 条 → 删 14、留 2，成本 ¥0.01**。`scripts/rule-inbox-review.mjs` 是人工闸：默认只列
+  pending，`--approve` 才写规则核心，写前自动备份、追加审计记录，每天最多批 3 条。
+- **感知链路。** `src/media-observation.js` 把每张媒体的 `albumId ↔ messageId ↔ md5` 串起来，在 caption
+  回调之后登记观察，带 ±3 条消息上下文（≤300 字、群号/QQ/@ 掩码）。后台补看 ≤60 张/小时、最多重试 2 次、
+  只补最近 6 小时。Qwen3-VL-2B 结构化重看 CLI（`scripts/experience-recaption-concepts.mjs`）随包用于回填，
+  500M caption 链路保留可回滚。`src/bili-fullwatch-notify.js` 把一部看完的结果带进下一次唤醒
+  （每次 ≤1 部、大纲 ≤6 行、标题清洗）。环境时间线加了 host 算的状态头（在场/在聊/沉默/我上次说/异常）
+  和 ≤5 行事件（事件上限 8 条）。
+- **prompt 缓存顺序。** 唤醒 prompt 改成按有序块表拼装（`src/bridge.js` 的
+  `composeWakePromptBlocks`）；开关关闭时输出与旧拼装逐字节相同。背后的实验结论是诚实的：
+  单独重排收益≈0，真正的杠杆是把稳定块前置，块表让这件事可做。
+
+### 方向，说清楚
+
+「从关键词反射走向深度判定」是方向，不是已完成的替换。内部审计走了四类语义判定，盘出约 90 处仍在用
+关键词/字符重叠下判断（其中 P0 约 10 处）。2.1 把测量结果和功能一起交出来，并且定下规矩：新加的、
+会决定行为的判定必须基于模型，或者明确注释成启发式——但旧的并没有全部搬完。请不要把这次发布读成
+「启发式全换掉了」。
+
+### 验证
+
+在发布包的干净副本里跑（不带 `config.json` / `state/`；先 `npm install`）：
+
+- `test-language-prefetch` **38/38**、`test-presend-check` **28/28**、`test-presend-hook` **20/20**、
+  `test-env-culture` **28 条断言**、`test-pending-rules-triage` **18 项**、`test-teaching-route` **1/1**、
+  `test-self-reflection` **2/2**、`test-media-observation` **14/14**、`test-experience-recaption`
+  **1/1**——全部通过；`test-language-prefetch-wiring`、`test-language-prefetch-bridge-hold` 也通过。
+- 需要真实 `config.json`、真实 `state/` 副本或实现期快照的测试，会打印原因后 skip 并以 0 退出：
+  `test-prompt-cache-order`（A/B 基线快照不分发）、`test-experience-media-backfill`（需要 `state/`）、
+  `test-wake-guard` 第 6–7 节（1–5 节照常跑且通过）。`test-env-state` 不分发（1.5 MB 夹具按隐私口径
+  排除）。需要 npm 依赖的测试要先 `npm install`。
+- 发布包含 **191 个测试脚本**（2.1 新增 43 个）。`node --check` 跑完 **505** 个 `.js`/`.mjs`：0 语法错误。
+- `node scripts/release-audit.mjs` 现在从**仓库根**开始扫（不再只扫 `surfcore/`），并在匹配前做
+  **全角数字归一**：**624 文件，high 0 / mid 312 / low 4**。`mid` 是历史基线——插件里随包的 B站 API
+  文档中的公开 ID、测试夹具 ID、示例号码，不是真人标识。同一脚本扫 2.0 树是 562 文件 /
+  high 2 / mid 253 / low 4；2.0 那 2 条 high 是安装文档里的中文占位用户名（`C:\Users\<名字>`），
+  现在写作 `C:\Users\you`。`mid` 多出的 59 条来自新增测试夹具（test 脚本净 +101；B站 API 文档反而
+  少了 41 条），不是 2.1 代码。`--strict` 仍因 `mid` > 0 退出 1——本仓库的发布闸是「high 0 + 人工
+  denylist 为 0」。
+
+### 兼容与升级
+
+- 版本 **2.0.0 → 2.1.0**。默认有两处变化：（1）`language.prefetch.enabled` 为 **true**——预取与发送前
+  核对默认开，只软 revise、失败放行、60 秒可关；设成 `false` 就完全回到 2.0 行为（prompt 逐字节相同）。
+  （2）`pendingTriage.autoEnabled` 为 **true**——04:05 之后每天自动分诊候选池：删 junk 候选、把可教的分到
+  rule-inbox / culture / lessons，花少量 token（生产首跑：16 条 → 删 14、留 2，¥0.01）；设成 `false` 或
+  `killSwitch: true` 可回到 2.0 行为。
+- 经验核心仍**默认关闭**（`experience.enabled: false`）。开启时新的子段
+  （`lessons` / `route` / `patterns` / `envCulture` / `perception.concepts.recall` / `deepJudge`）都有安全默认；
+  缺哪个段就按默认走。
+- 新配置段：`language.prefetch`、`pendingTriage`、`vision.autoCaption`、`presendCheck`。
+  `config.example.json` 里白名单与体验环境列表为空，不含任何密钥。
+- 新 state（全部本地、按需创建、一律不进包）：`state/language-prefetch-{log.jsonl,ledger.json,
+  stats.json}`、`state/experience/{env-culture,concepts,patterns,rule-inbox}.jsonl`、
+  `state/pending-triage*.json`、`state/self-reflection-digest.json`。
+- 不需要数据迁移。旧 `state/` 照旧读；归属迁移对存量记录惰性执行。
+- 新 npm 脚本：`test:concepts-live`、`test:env-culture`、`verify:env-culture`、`test:env-timeline`、
+  `test:pending-triage`、`test:patterns`、`review:rule-inbox`。`test:env-state` 有意不分发：它的 A/B 夹具是
+  1.5 MB 生产桥接快照，按和 2.0 经验 A/B 快照同样的隐私口径排除。
+
+### 隐私
+
+沿用历次发布的口径，2.1 又重新从头跑了一遍：不含角色卡、记忆卡、日记、聊天记录、群号、QQ 号、token、
+API key、凭据、语音样本或运行时状态。这次额外检查了：`state/experience/**`、
+`state/language-prefetch-*`、`state/pending-triage*.json`、`scripts/fixtures/{experience-ab,env-state,
+deep-judge}/` 整个目录（生产快照）、实现期 `.bak-pre-*` 快照（一个 A/B 测试因此改成缺快照就 skip），
+以及任何 env hash / 说话人 hash：示例统一用占位（`group:GROUP_ID`、`private:OWNER_QQ`、
+`env:EXAMPLE_ENV_HASH`），随包模块只在运行时计算这类哈希。带真实事件叙述的注释做了通用化
+（技术脉络留下，人名、号码、聊天原话删掉）。
+
+### 2.0.0 以来的其他改动
+
+- 10 个新源码模块（`env-culture`、`language-prefetch`、`presend-check` / `presend-hook` /
+  `presend-budget`、`media-observation`、`pending-rules-triage`、`pending-triage-scheduler`、
+  `experience-self-reflection`、`bili-fullwatch-notify`），以及 `experience-core.js` 的大幅扩展
+  （2,674 → 9,950 行：经验账本、模式信号、owner 文化、概念、路由、2B caption 字段）。
+- 43 个新测试脚本、9 个新功能 CLI（`rule-inbox-review`、`pending-rules-triage`、`env-culture-once`、
+  `experience-concepts-once` / `-split` / `-audit`、`experience-recaption-concepts`、
+  `experience-media-backfill`）。
+- 同一提交内更新文档：`README.md` / `README.zh.md`（本节）、本文件及中文版、
+  `docs/guides/VERSIONS.md`、插件 README 与 B站工具文档。
+
+## 一、版本 2.0.0（2026-11-25）
 
 **SevenCoreModel 2.0 —— 第七核：经验核心。**
 

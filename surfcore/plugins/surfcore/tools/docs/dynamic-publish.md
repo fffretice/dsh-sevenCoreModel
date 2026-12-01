@@ -241,8 +241,8 @@ curl 'https://api.vc.bilibili.com/dynamic_svr/v1/dynamic_svr/create' \
 	--data-urlencode 'extension={"emoji_type":1,"from":{"emoji_type":1},"flag_cfg":{}}' \
 	--data-urlencode 'at_uids=' \
 	--data-urlencode 'ctrl=[]' \
-	--data-urlencode 'csrf_token=de2731532b4ab96bc8536da948932668' \
-	--data-urlencode 'csrf=de2731532b4ab96bc8536da948932668' \
+	--data-urlencode 'csrf_token=00000000000000000000000000000000' \
+	--data-urlencode 'csrf=00000000000000000000000000000000' \
     -b 'SESSDATA=******'
 ```
 
@@ -274,14 +274,14 @@ curl 'https://api.vc.bilibili.com/dynamic_svr/v1/dynamic_svr/create' \
 
 at_uids
 ```
-15858903,293793435
+15858903,1000000012
 ```
 
 ctrl
 ```json
 [
   { "location": 11, "type": 1, "length": 9, "data": "15858903" },
-  { "location": 20, "type": 1, "length": 9, "data": "293793435" }
+  { "location": 20, "type": 1, "length": 9, "data": "1000000012" }
 ]
 ```
 
@@ -295,10 +295,10 @@ curl 'https://api.vc.bilibili.com/dynamic_svr/v1/dynamic_svr/create' \
     --data-urlencode 'up_choose_comment': '0' \
     --data-urlencode 'up_close_comment': '0' \
     --data-urlencode 'extension': '{"emoji_type":1,"from":{"emoji_type":1},"flag_cfg":{}}' \
-    --data-urlencode 'at_uids': '15858903,293793435' \
-    --data-urlencode 'ctrl': '[{"location":11,"type":1,"length":9,"data":"15858903"},{"location":20,"type":1,"length":9,"data":"293793435"}]' \
-    --data-urlencode 'csrf_token': 'de2731532b4ab96bc8536da948932668' \
-    --data-urlencode 'csrf': 'de2731532b4ab96bc8536da948932668' \
+    --data-urlencode 'at_uids': '15858903,1000000012' \
+    --data-urlencode 'ctrl': '[{"location":11,"type":1,"length":9,"data":"15858903"},{"location":20,"type":1,"length":9,"data":"1000000012"}]' \
+    --data-urlencode 'csrf_token': '00000000000000000000000000000000' \
+    --data-urlencode 'csrf': '00000000000000000000000000000000' \
     -b 'SESSDATA=******'
 ```
 

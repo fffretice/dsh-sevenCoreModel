@@ -1,6 +1,6 @@
 {
   "name": "surfcore",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "license": "MIT",
   "description": "SurfCore — QQ ↔ DeepSeek Harness bridge + QQ/B站 merged plugin: one repo, one settings window, QQ + Bilibili + QQ presets.",
@@ -25,6 +25,7 @@
     "test:issues": "node scripts/test-issue-regressions.mjs",
     "test-wait:e2e": "node scripts/test-dsh-v2-wait.mjs",
     "test-vision": "node scripts/test-vision-media.mjs",
+    "test:concepts-live": "node scripts/test-experience-concepts-live.mjs && node scripts/test-concepts-live-ab.mjs && node scripts/test-concept-preview-bridge.mjs",
     "test:memory-media-recall": "node scripts/test-memory-media-recall.mjs",
     "test-forward": "node scripts/test-forward.mjs",
     "test-slang": "node scripts/test-slang-learn.mjs",
@@ -78,7 +79,13 @@
     "version:tag": "node scripts/version.mjs tag",
     "test:version": "node scripts/test-version.mjs",
     "test:experience": "node scripts/test-experience-core.mjs && node scripts/test-experience-ab.mjs",
-    "test:experience:prod": "node scripts/verify-experience-prod.mjs"
+    "test:env-culture": "node scripts/test-env-culture.mjs",
+    "verify:env-culture": "node scripts/verify-env-culture-prod.mjs",
+    "test:env-timeline": "node scripts/test-environment-timeline.mjs",
+    "test:experience:prod": "node scripts/verify-experience-prod.mjs",
+    "test:pending-triage": "node scripts/test-pending-rules-triage.mjs && node scripts/test-pending-rules-wiring.mjs",
+    "test:patterns": "node scripts/test-pattern-signal.mjs",
+    "review:rule-inbox": "node scripts/rule-inbox-review.mjs"
   },
   "dependencies": {
     "@deepseek-ai/dsh-host-apiproxy": "0.1.1-rc.2",

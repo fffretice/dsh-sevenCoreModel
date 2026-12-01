@@ -29,7 +29,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { isGroupSourced, attributionBadge, appendSourceHint } from './memory-attribution.js';
+import { isGroupSourced, attributionBadge, appendSourceHint, SELF_SPEAKER_LABEL } from './memory-attribution.js';
 
 export const MEMORY_CARD_VERSION = 1;
 export const DAY_MS = 24 * 60 * 60 * 1000;
@@ -501,13 +501,58 @@ export function normalizeCard(raw) {
   return card;
 }
 
+// ── 2026-11-29（P1 记忆卡 self 标注）────────────────────────────────────────
+// 她自己的 QQ 发言以前记成 `QQ昵称：正文`。她的昵称（`aaa神秘鱼在线装傻·管理员`）带「管理员」，
+// 卡里看起来就像「管理员对你说的话」，她读卡时把自己的话记成管理员说的（日记里写「管理员在那边说……」）。
+// 现在 qq-self 记录的 title/speaker 一律是「你自己」；self 记录的重要度理由里不再出现
+// 「直接对你说的」（她自己的话不是主人直接说的，不该蹭这个加分/理由）。
+// 旧卡：读盘时走 normalizeSelfRecord 归一（幂等），migrateMemoryRecords 再一次性落盘 + 备份。
+const SELF_TITLE_PREFIX_RE = /^(?:你自己|角色)：/;
+
+/** qq-self 记录的标准标题：`你自己：正文前 24 字`。 */
+export function selfTitleOf(text) {
+  return `${SELF_SPEAKER_LABEL}：${short(text, 24)}`;
+}
+
+/**
+ * 把一条 self 记录的旧写法归一成「你自己」版本（就地改；幂等；不动 text/重要度数值）。
+ * 返回是否改动了记录。
+ */
+export function normalizeSelfRecord(record) {
+  if (!record || record.isSelf !== true) return false;
+  let changed = false;
+  // ① 说话人：旧 qq-self 记录存的是 QQ 昵称。昵称以后可能再变，但一律不是「她自己的话」。
+  if (record.source === 'qq-self' && String(record.speaker || '') !== SELF_SPEAKER_LABEL) {
+    record.speaker = SELF_SPEAKER_LABEL;
+    changed = true;
+  }
+  // ② 标题：`昵称：正文` → `你自己：正文`；标题不是这个形状就按正文重构。
+  if (record.source === 'qq-self') {
+    const title = String(record.title || '');
+    if (!SELF_TITLE_PREFIX_RE.test(title)) {
+      const cut = title.indexOf('：');
+      const rest = cut >= 0 ? title.slice(cut + 1).trim() : '';
+      const value = rest || short(String(record.text || ''), 24);
+      record.title = `${SELF_SPEAKER_LABEL}：${value}`.slice(0, 80);
+      changed = true;
+    }
+  }
+  // ③ 重要度理由：self 的 direct 不是「主人直接对你说的」，旧记录里的这条理由清掉。
+  const reasons = Array.isArray(record.importanceReasons) ? record.importanceReasons : [];
+  if (reasons.includes('直接对你说的')) {
+    record.importanceReasons = reasons.filter((reason) => reason !== '直接对你说的');
+    changed = true;
+  }
+  return changed;
+}
+
 function normalizeRecord(item) {
   const raw = asObject(item);
   const text = String(raw.text ?? '').trim();
   const title = String(raw.title ?? '').trim();
   if (!text && !title) return null;
   const createdAt = timeOf(raw.createdAt, Date.now());
-  return {
+  const record = {
     id: String(raw.id ?? `mem_${hash(`${createdAt}|${title}|${text}`)}`),
     source: String(raw.source ?? 'system'),
     sourceId: String(raw.sourceId ?? ''),
@@ -562,6 +607,9 @@ function normalizeRecord(item) {
     // 结果是「存得进去、一个周期就没了」。所有新字段都必须在这里显式带出来。
     media: normalizeMedia(raw.media),
   };
+  // 2026-11-29（P1）：self 记录的旧写法读盘时归一（幂等）——渲染/召回永远不会拿到 QQ 昵称。
+  normalizeSelfRecord(record);
+  return record;
 }
 
 // ── 「最初」：独立于「重要」的判定 ─────────────────────────────────────────
@@ -1082,7 +1130,10 @@ export function renderFullMemoryCard(records, { now = Date.now(), truncated = fa
     lines.push('', title);
     for (const record of records) {
       const text = String(record.text ?? record.title ?? '').replace(/\s+/g, ' ').trim();
-      const who = asArray(record.tags).includes('owner') ? '主人' : (record.speaker || '');
+      // 2026-11-29（P1）：她自己的记录一律「你自己」，不把 QQ 昵称当说话人。
+      const who = record.isSelf === true
+        ? SELF_SPEAKER_LABEL
+        : (asArray(record.tags).includes('owner') ? '主人' : (record.speaker || ''));
       const prefix = who ? `${who}：` : '';
       const reply = record.botReply ? ` → 她回：${short(String(record.botReply), 600)}` : '';
       lines.push(`- ${dateOnly(record.createdAt)} [清晰] ${prefix}${short(text, 1200)}${reply}（重要 ${record.importance}）`);
@@ -1713,7 +1764,7 @@ export function ingestInboxLines(card, lines, config = {}, now = Date.now()) {
           title: `桌宠 · ${speaker}主动说：${short(text, 22)}`,
           isSelf: true,
           isPrivate: true,
-          direct: true,
+          // 2026-11-29（P1）：self 的 direct 不是「主人直接对你说的」，不再蹭这个加分/理由。
           createdAt: at,
           lastSeenAt: at,
           speaker,
@@ -1766,7 +1817,7 @@ export function ingestInboxLines(card, lines, config = {}, now = Date.now()) {
         title: `她做过：${short(text, 24)}`,
         isSelf: true,
         isPrivate,
-        direct: true,
+        // 2026-11-29（P1）：self 的 direct 不是「主人直接对你说的」，不再蹭这个加分/理由。
         createdAt: at,
         lastSeenAt: at,
         speaker,
@@ -1802,18 +1853,19 @@ export function ingestInboxLines(card, lines, config = {}, now = Date.now()) {
         touched += 1;
         continue;
       }
-      const speaker = short(item.sender ?? '角色', 24) || '角色';
+      // 2026-11-29（P1 记忆卡 self 标注）：她自己的话不能把她自己的 QQ 昵称当说话人——
+      // 昵称里带「管理员」，卡里写成 `昵称：正文` 会让她把自己的话认成管理员说的。
+      // title/speaker 一律「你自己」；direct 也不再传 true（她自己的话不是「主人直接对你说的」）。
       const result = addMemoryRecord(card, {
         source: 'qq-self',
         sourceId: '',
         text,
-        title: `${speaker}：${short(text, 24)}`,
+        title: selfTitleOf(text),
         isSelf: true,
         isPrivate,
-        direct: true,
         createdAt: at,
         lastSeenAt: at,
-        speaker,
+        speaker: SELF_SPEAKER_LABEL,
         groupId: item.groupId ?? '',
         private: isPrivate,
         conversationKey,
@@ -2100,7 +2152,10 @@ function recordLine(record, { platform = 'qq', full = false, view = 'private', a
   if (record.clarity === 'fuzzy') {
     body = `${short(rawText, 42)}…（细节记不清了）`;
   } else if (record.clarity === 'trace') {
-    body = `${record.title ? `好像有「${short(record.title, 22)}」这件事` : '有一些模糊的印象'}…（想不起来了）`;
+    // 2026-11-29（P1）：self 记录可能带着旧 QQ 昵称的标题（如桌宠「角色主动说：」），
+    // 这里不渲染 self 的标题，免得昵称（含「管理员」）又漏进提示词。
+    const traceTitle = record.isSelf === true ? '' : String(record.title || '');
+    body = `${traceTitle ? `好像有「${short(traceTitle, 22)}」这件事` : '有一些模糊的印象'}…（想不起来了）`;
   } else {
     body = short(rawText, record.clarity === 'vivid' ? 200 : 130);
   }
@@ -2109,7 +2164,10 @@ function recordLine(record, { platform = 'qq', full = false, view = 'private', a
   const digestTitle = Array.isArray(record.tags) && record.tags.includes('回顾')
     && /^(昨天你们聊过|最近回顾)/.test(String(record.title || ''));
   if (digestTitle) body = `【${short(record.title, 22)}】${body}`;
-  if (record.isSelf && record.speaker) body = `${record.speaker}：${body}`;
+  // 2026-11-29（P1）：她自己的话一律标「你自己」，绝不显示 QQ 昵称（昵称带「管理员」会被她
+  // 当成管理员说的话）。旧卡上的昵称由 normalizeSelfRecord 归一，这里再做一道显示兜底。
+  // 非 self 记录的行文保持原样（不加说话人前缀，来源由徽标负责）。
+  if (record.isSelf === true) body = `${SELF_SPEAKER_LABEL}：${body}`;
   if (record.botReply) {
     const reply = redactForMemory(record.botReply, { scope, maxChars: 160 });
     body += ` → 她回：${short(reply, record.clarity === 'vivid' ? 160 : 100)}`;
@@ -2486,6 +2544,73 @@ function buildTranscriptHay(card, inboxLines = [], fullPaths = null, { maxBytes 
   return parts.join('\n');
 }
 
+// ── 2026-11-29（P1 记忆卡 self 标注）：全量归档里的 self 记录归一 ────────────
+// memory-card-full.jsonl 是 append-only，平时绝不该整份重写；这里是**一次性**迁移
+// （card.meta.selfSpeakerMigrationAt 守卫）。只改 title/speaker/importanceReasons，
+// 其余字节原样保留，不删记录；备份名 .bak-pre-memself-<时间戳>。
+const SELF_FULL_ARCHIVE_REWRITE_MAX_BYTES = 512 * 1024 * 1024;
+
+export function migrateFullArchiveSelfSpeaker(paths, now = Date.now()) {
+  const file = paths?.fullJsonl;
+  if (!file || !fs.existsSync(file)) return { changed: 0, skipped: 'missing' };
+  try {
+    if (fs.statSync(file).size > SELF_FULL_ARCHIVE_REWRITE_MAX_BYTES) return { changed: 0, skipped: 'too-large' };
+  } catch {
+    return { changed: 0, skipped: 'stat-failed' };
+  }
+  const stamp = new Date(now).toISOString().replace(/[:.]/g, '-');
+  let backup = '';
+  // 桥接的 evict hook 可能随时 append：读写之间文件一变就重试，绝不吞掉新行。
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    let raw = '';
+    try { raw = fs.readFileSync(file, 'utf8'); } catch { return { changed: 0, skipped: 'read-failed' }; }
+    const out = [];
+    let changed = 0;
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) { out.push(line); continue; }
+      let record;
+      try { record = JSON.parse(line); } catch { out.push(line); continue; }
+      if (record && typeof record === 'object' && normalizeSelfRecord(record)) {
+        changed += 1;
+        out.push(JSON.stringify(record));
+      } else {
+        out.push(line);
+      }
+    }
+    if (!changed) return { changed: 0, backup };
+    const tmp = `${file}.${process.pid}.${Date.now()}.memself.tmp`;
+    try {
+      fs.writeFileSync(tmp, out.join('\n'), { encoding: 'utf8', mode: 0o600 });
+    } catch {
+      return { changed: 0, skipped: 'write-tmp-failed' };
+    }
+    let latest = '';
+    try { latest = fs.readFileSync(file, 'utf8'); } catch {}
+    if (latest !== raw) { try { fs.unlinkSync(tmp); } catch {} continue; }
+    if (!backup) {
+      backup = `${file}.bak-pre-memself-${stamp}`;
+      try { if (!fs.existsSync(backup)) fs.copyFileSync(file, backup); } catch { backup = ''; }
+    }
+    try {
+      fs.renameSync(tmp, file);
+    } catch {
+      try { fs.unlinkSync(tmp); } catch {}
+      return { changed: 0, skipped: 'rename-failed' };
+    }
+    // stats 里的字节数跟着变；记录数/字数不变（正文没动）。
+    try {
+      const stats = loadFullStats(paths);
+      if (stats) {
+        stats.bytes = fs.statSync(file).size;
+        stats.updatedAt = iso(now);
+        writeFullStats(paths, stats);
+      }
+    } catch {}
+    return { changed, backup };
+  }
+  return { changed: 0, skipped: 'file-busy' };
+}
+
 export function migrateMemoryRecords(card, { paths = null, now = Date.now(), inboxLines = [], fullPaths = null } = {}) {
   if (!card || !Array.isArray(card.records)) return { changed: false, removed: 0, reclassified: 0, unpinned: 0 };
   let changed = false;
@@ -2564,7 +2689,48 @@ export function migrateMemoryRecords(card, { paths = null, now = Date.now(), inb
     }
     card.meta.noteVerify = { at: iso(now), verified: noteVerified, unconfirmed: noteUnconfirmed };
   }
-  return { changed, removed, reclassified, unpinned, noteVerified, noteUnconfirmed };
+  // ④ 2026-11-29（P1 记忆卡 self 标注）：qq-self 记录不再把 QQ 昵称当说话人/标题前缀。
+  //    · 每次维护都做记录级归一（幂等；兜住旧进程/旧卡漏进来的）；
+  //    · 第一次做时备份热卡 + 一次性迁移全量归档（memory-card-full.jsonl），不删任何记录。
+  let selfFixed = 0;
+  for (const record of card.records) {
+    if (normalizeSelfRecord(record)) { selfFixed += 1; changed = true; }
+  }
+  let selfMigration = card.meta.selfSpeakerMigration || null;
+  // 没有 paths/fullPaths 就只做记录级归一（不置迁移标记），避免「标记了但全量归档没迁」。
+  const canMigrateSelf = Boolean(paths?.json || fullPaths?.fullJsonl);
+  if (!card.meta.selfSpeakerMigrationAt && canMigrateSelf) {
+    let backup = '';
+    try {
+      if (paths?.json && fs.existsSync(paths.json)) {
+        const stamp = new Date(now).toISOString().replace(/[:.]/g, '-');
+        backup = `${paths.json}.bak-pre-memself-${stamp}`;
+        if (!fs.existsSync(backup)) fs.copyFileSync(paths.json, backup);
+      }
+    } catch {}
+    let fullResult = null;
+    try {
+      if (fullPaths?.fullJsonl) fullResult = migrateFullArchiveSelfSpeaker(fullPaths, now);
+    } catch (error) {
+      fullResult = { changed: 0, skipped: String(error?.message ?? error) };
+    }
+    selfMigration = {
+      at: iso(now),
+      backup,
+      fixed: selfFixed,
+      full: fullResult?.changed ?? 0,
+      fullBackup: fullResult?.backup ?? '',
+      fullSkipped: fullResult?.skipped ?? '',
+    };
+    card.meta.selfSpeakerMigration = selfMigration;
+    card.meta.selfSpeakerMigrationAt = iso(now);
+    changed = true;
+  } else if (selfFixed && selfMigration) {
+    // 二次兜底改到了旧写法（例如旧进程在重启前又写了几条）：把总数记下来，方便审计。
+    selfMigration.fixed = (Number(selfMigration.fixed) || 0) + selfFixed;
+    selfMigration.lastFixedAt = iso(now);
+  }
+  return { changed, removed, reclassified, unpinned, noteVerified, noteUnconfirmed, selfFixed, selfMigration };
 }
 
 export function maintainMemoryCard({
