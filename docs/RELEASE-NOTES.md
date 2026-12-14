@@ -5,7 +5,54 @@ and how to re-verify.
 
 ---
 
-## 0. Version 2.2.0 (2026-12-15)
+## 0. Version 2.2.1 (2026-12-15)
+
+**Hotfix: the room-aware topic directory, preset empty-window retention, and same-correction dedupe.**
+
+2.2.0's notes already promised that the group topic directory lists only topics with group/public facts;
+the directory endpoint itself still returned the private list. This hotfix makes the promise true and
+picks up two boundaries found while verifying it after the release build. No config or data migration is
+needed; upgrade 2.2.0 → 2.2.1 is a drop-in.
+
+- **Group topic directory has a view.** `listTopics(memoryDir, { view = 'private' })` (and the
+  `listMemoryTopics` alias used by the bridge) now accepts `'group'`: it counts only group/public facts
+  and only lists topics that have at least one; rule-archive pages (`规则-*.md`) stay by the same rule as
+  `_index-group.md`; if the hot card cannot be read the group view fails closed to `[]` instead of
+  falling back to the private list. `GET /api/socialV2/memory-topics?key=...` passes `view` from the
+  token's conversation key and returns `view` in the response; the private view is byte-for-byte the old
+  behaviour (default, `view=private`, and no options all agree). On the reference deployment the group
+  directory is **14 topics vs 18** in the private view; a mixed topic's `facts`/`latest` no longer expose
+  private count or date. (`src/memory-topics.js`, `src/bridge.js`; `test-memory-topics-view` adds the
+  list-view cases, `test-issue-regressions` asserts HTTP group/private directory output.)
+- **Preset empty window no longer retires sessions.** When `dshPresetIds` is empty (startup instant, a
+  transient `agentPresets.list` failure), `sessionPolicy()`'s preset column is not reliable; existing
+  sessions are now reused when mode and owner still match, the stored policy is kept for re-validation,
+  the agent token is not rotated, and `[preset空窗]` is logged. A real mode/owner change still returns
+  false and retires the session; once the preset list returns, `isCurrentSession` compares the real
+  policy again. (`src/bridge.js`; `test-issue-regressions` — reuse, no new session, no cancel, no token
+  rotation, delivery succeeds, and mode change still retires.)
+- **Same correction is injected once per wake.** `situationLineFor()` now accepts a precomputed
+  `guessLine` (an explicit empty string means "already shown in evidence"); `buildWakePromptV2` computes
+  the identity-correction line once and passes it to both the evidence and the `先看一眼` blocks, so the
+  same sentence (same key, ~60 characters) appears once instead of twice. (`src/bridge.js`;
+  `test-issue-regressions`.)
+- **Test clock fixture.** `audit-bridge-harness.mjs` now disables the wall-clock quiet-hours window
+  (01:00–07:00) by default, like token guard; tests that exercise quiet hours override it explicitly.
+  This is why `test-issue-regressions` and the history/answer/reply-check suites could fail after 1 a.m.
+  on a green tree. `test-issue-regressions` moved its `quietHours` override into `socialV2` accordingly.
+- **Verification for this hotfix.** `node --check` over all 533 shipped `.js`/`.mjs` files: 0 errors.
+  `release-audit`: 657 files, **high 0 / mid 320 / low 4** (unchanged from 2.2.0; no new identifiers).
+  Green: `test-issue-regressions` **11 PASS** (added memory-topics directory + preset empty-window +
+  same-correction dedupe), `test-memory-topics-view` pass (added listTopics group/private/fail-closed
+  cases), `test-memory-card` 44/44, `test-memory-card-wiring` OK, `test-memory-recap-filter` 6/6,
+  `test-audit-security-mcp` 12/12, `test-media-search` pass, `test-history-index` 41/41,
+  `test-history-index-fixes` 79/79, `test-history-wiki-bridge` 37 groups. `test-prompt-cache-order`
+  still skips the A/B in the clean package (snapshot not shipped).
+- **Honest note.** The 2.2.0 release notes described the group topic directory as already view-aware;
+  that sentence was ahead of the code. 2.2.1 is the code catching up. The reference bridge was restarted
+  at 01:07 with these fixes before this commit.
+
+## 0.1 Version 2.2.0 (2026-12-15)
 
 **SevenCoreModel 2.2 — same person, different rooms.**
 

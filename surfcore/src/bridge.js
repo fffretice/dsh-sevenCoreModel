@@ -4322,7 +4322,9 @@ let reviewGapConfigAccessor = null;
 // 只摆事实，不给说法；她愿不愿意想是她的事。
 const situationShownAt = new Map();
 // 2026-12-15（task-17）：dry 构建（预览/单测）只读，不占 15 分钟冷却 —— 否则真投递那份看不到【先看一眼】。
-function situationLineFor(key, st, { dry = false } = {}) {
+// 2026-12-15（task-20）：guessLine 可由调用方传入（buildWakePromptV2 统一算一次，供 evidence/situation 去重）；
+// 不传时保持旧行为自行计算；显式传 '' 表示「这句已由【眼前这些事实】展示，本块不重复」。
+function situationLineFor(key, st, { dry = false, guessLine = undefined } = {}) {
   try {
     if (!causalOn()) return '';
     const now = Date.now();
@@ -4341,14 +4343,16 @@ function situationLineFor(key, st, { dry = false } = {}) {
     const teasesReplied = Object.entries(bs).filter(([src]) => String(src).startsWith('tease:')).reduce((n, [, v]) => n + (Number(v?.replied) || 0), 0);
     // 2026-12-14（task-13 接线）：只显示本会话、近 7 天、身份/认错类的纠正（与 causal-core.guessMissLine 同口径）；
     // 旧实现直接取全账本最后一条，会把 A 群的纠正带进 B 群/私聊，也会显示已判为误报的「不是这个」。
-    const guessLine = causalGuessMissLine(c, { at: now, scene: 'identity', key });
+    const guessLineText = guessLine === undefined
+      ? causalGuessMissLine(c, { at: now, scene: 'identity', key })
+      : String(guessLine || '');
     const bits = [];
     bits.push(`- 刚才那句是 ${String(last.sender || '某人').slice(0, 12)} 说的（${mins} 分钟前）`);
     if (accept.n || deflect.n || refuse.n) {
       bits.push(`- 这类事你以前：顺着接 ${accept.n} 次（${accept.replied || 0} 次有人接）· 推回去 ${deflect.n} 次（${deflect.replied || 0} 次有人接）· 推掉 ${refuse.n} 次`);
     }
     if (teaseN) bits.push(`- 被逗的时候你接过 ${teaseN} 次，${teasesReplied} 次对方还接着闹`);
-    if (guessLine) bits.push(guessLine);
+    if (guessLineText) bits.push(guessLineText);
     if (bits.length < 2) return '';
     if (!dry) situationShownAt.set(k, now);
     return `\n【先看一眼】\n${bits.join('\n')}\n（这句话是在问、在逗、还是在让你做事？你手头能查什么？以前这么接，后来是怎么收场的？不想也行。）\n`;
@@ -9530,9 +9534,31 @@ async function main() {
     return JSON.stringify([currentMode, modePreset(key, currentMode, cfg) ?? '', currentMode === 'closed-agent' ? cfg.ownerQQ : null]);
   }
 
+  /**
+   * 2026-12-15（task-20）：preset 清单空窗时的「忽略 preset 列」一致判定。
+   *
+   * `dshPresetIds` 为空（启动瞬间、`agentPresets.list` 瞬时失败/返回空）时，`sessionPolicy()`
+   * 依赖 `modePreset()` 算出的 preset 列会变成空串，与已存策略（如 `["reserved2","qq-chat-v2",null]`）
+   * 不相等；但 mode / ownerQQ 仍然可靠。这里只比较这两项，避免把已有会话误判成「权限已变」。
+   * 真正换了模式或 owner 时仍然返回 false（照常退役）；reset/会话映射不存在时也返回 false。
+   */
+  function sessionPolicyMatchesIgnoringPreset(key, sessionId) {
+    try {
+      if (!isSessionAllowedInCurrentMode(key) || state.sessions[key] !== sessionId) return false;
+      const saved = JSON.parse(state.sessionPolicies[key] ?? 'null');
+      const cur = JSON.parse(sessionPolicy(key));
+      if (!Array.isArray(saved) || !Array.isArray(cur) || saved.length < 3 || cur.length < 3) return false;
+      return saved[0] === cur[0] && saved[2] === cur[2];
+    } catch { return false; }
+  }
+
   function isCurrentSession(key, sessionId) {
-    return isSessionAllowedInCurrentMode(key) && state.sessions[key] === sessionId
-      && state.sessionPolicies[key] === sessionPolicy(key);
+    if (!isSessionAllowedInCurrentMode(key) || state.sessions[key] !== sessionId) return false;
+    if (state.sessionPolicies[key] === sessionPolicy(key)) return true;
+    // 2026-12-15（task-20）：preset 清单空窗保护 —— 清单为空只是「暂时不知道 preset 清单」，
+    // 不等于会话权限变了。此时放行 mode/owner 一致、映射完好的已有会话，
+    // 避免 ensureSession / 投递前检查 / 事件帧处理把会话误退役、轮换 agentToken。
+    return dshPresetIds.length === 0 && sessionPolicyMatchesIgnoringPreset(key, sessionId);
   }
 
   /**
@@ -14657,7 +14683,10 @@ h1{font-size:18px;margin:0 0 4px;color:#f2f4f8}p.sub{color:#8b93a3;font-size:12p
           if (!key) { sendJson({ ok: false, error: 'key 不能为空' }, 400); return; }
           if (req.headers['x-agent-token'] && !tokenOkForSend(key, req.headers['x-agent-token'])) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return; }
           if (req.headers['x-agent-token'] && !v2ToolEnabled('memoryTopics')) { sendJson({ ok: false, error: '工具未启用：memoryTopics' }, 403); return; }
-          sendJson({ ok: true, key, topics: listMemoryTopics(MEMORY_CARD_PATHS.dir) });
+          // 2026-12-15（task-20）：按 key 传视图 —— 群会话只列群/public 主题（不泄露仅私聊主题名/条数/日期）；
+          // 私聊保持全量。listMemoryTopics 是 memory-topics.listTopics 的别名，签名 (dir, { view='private' } = {})。
+          const view = /^group:/.test(key) ? 'group' : 'private';
+          sendJson({ ok: true, key, view, topics: listMemoryTopics(MEMORY_CARD_PATHS.dir, { view }) });
           return;
         }
         if (req.method === 'GET' && url.pathname === '/api/socialV2/memory-topic') {
@@ -18822,6 +18851,12 @@ h1{font-size:18px;margin:0 0 4px;color:#f2f4f8}p.sub{color:#8b93a3;font-size:12p
     if (!isSessionAllowedInCurrentMode(key)) throw new Error(`当前模式不允许会话 ${key}`);
     const existing = state.sessions[key];
     if (existing) {
+      // 2026-12-15（task-20）：preset 清单空窗保护。dshPresetIds 为空时 sessionPolicy() 的 preset 列
+      // 不可靠；只要 mode/owner 仍一致，就复用现有会话、不退役、不轮换 agentToken，并打日志。
+      // 清单恢复后由 isCurrentSession 重新按真实 preset 核对（届时不再匹配才走退役重建）。
+      if (dshPresetIds.length === 0 && sessionPolicyMatchesIgnoringPreset(key, existing)) {
+        log(`[preset空窗] DSH preset 清单为空，复用已有会话 ${key} -> ${existing}（不退役、不轮换 token；待清单恢复后重新校验）`);
+      }
       // reset/清空工作区期间旧映射可能尚未清理；发现代际不匹配必须丢弃旧会话，防止复活。
       if (!isCurrentSession(key, existing)) {
         retireSession(key);
@@ -27271,6 +27306,10 @@ h1{font-size:18px;margin:0 0 4px;color:#f2f4f8}p.sub{color:#8b93a3;font-size:12p
     const topicIndexLine = topicIndexText
       ? `\n【我记着的几件事（目录）】\n${topicIndexText}\n（这是目录，不是全部内容。要用细节就自己去翻：qq_memory_topics 列目录、qq_memory_topic 读一个、qq_memory_search 搜关键词。翻不到就说记不清。）\n`
       : '';
+    // 2026-12-15（task-20）：同一句认错纠正只注入一次。统一算一次（同 key、同一句），
+    // 供【眼前这些事实】与【先看一眼】共用；谁先展示就在谁那里保留，另一块不重复（约 60 字）。
+    let guessMissForPrompt = '';
+    try { guessMissForPrompt = causalGuessMissLine(readCausal(), { at: Date.now(), scene: 'identity', key }); } catch {}
     // 2026-11-06：摆事实，不劝她怎么说。只在「有图」或「话里在说像不像谁」时出现，
     // 免得每轮都占位置。
     const evidenceLine = (() => {
@@ -27299,8 +27338,8 @@ h1{font-size:18px;margin:0 0 4px;color:#f2f4f8}p.sub{color:#8b93a3;font-size:12p
         bits.push('- 能翻的：群聊记录、记忆检索、自己的头像、直接问他');
         // 2026-12-14（task-13 接线）：guessMissLine 现在必须带 key，只取本会话的认错类纠正；
         // 不传 key 会永远返回空（等于这条提醒静默失效）。
-        const miss = causalGuessMissLine(readCausal(), { at: Date.now(), scene: 'identity', key });
-        if (miss) bits.push(miss);
+        // 2026-12-15（task-20）：复用 build 统一算好的同 key 纠正（同句去重；evidence 先展示时 situation 不再重复）。
+        if (guessMissForPrompt) bits.push(guessMissForPrompt);
         return `\n【眼前这些事实】\n${bits.join('\n')}\n`;
       } catch { return ''; }
     })();
@@ -27888,7 +27927,10 @@ h1{font-size:18px;margin:0 0 4px;color:#f2f4f8}p.sub{color:#8b93a3;font-size:12p
     } catch {}
     const learnLine = learnPromptLine(loadLearnLedger(), { limit: 3 });
     const nameLine = '';  // 2026-11-15：名字在【当前角色】和人格卡里都有，「今天改名」是过时模板，删
-    const situationLine = situationLineFor(key, st, { dry: dryMode });
+    // 2026-12-15（task-20）：同句认错纠正去重 —— evidence 块（【眼前这些事实】）已带上这句时，
+    // 【先看一眼】不再重复；evidence 没出现（没图/话里不像在说谁）时才由 situation 展示。
+    const evidenceHasGuessMiss = Boolean(guessMissForPrompt && evidenceLine.includes(guessMissForPrompt));
+    const situationLine = situationLineFor(key, st, { dry: dryMode, guessLine: evidenceHasGuessMiss ? '' : guessMissForPrompt });
     // 2026-11-11：防止把 A 会话的早安/旧话题用 B 会话的 key 发出去。
     // 只在有 key 的回合加；日记/selfTime 等没有明确会话的回合不加。
     const sessionGuardLine = key

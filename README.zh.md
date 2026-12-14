@@ -10,7 +10,29 @@
 这不是一个聊天机器人框架。它给模型的是**身份、会遗忘的记忆、一份作息、两个平台的手**，
 以及一套让行为随状态变化的耦合机制；不是「把大模型接进 QQ」。
 
-当前版本：**2.2.0**。
+当前版本：**2.2.1**。
+
+## 2.2.1 热修 — 群主题目录按视图、preset 空窗不误退役
+
+给 2.2.0 的一个短补丁：把 2.2.0 说明里已经承诺、或发布后才暴露的三处边界做实。
+
+- **群主题目录也有视图了。** `GET /api/socialV2/memory-topics` 与 `listTopics()` 按会话取视图：群会话
+  只列有 `group`/`public` 事实的主题，`facts`/`latest` 也只统计群事实——仅私聊主题的名称、条数、日期
+  都不暴露（规则档案页按 `_index-group.md` 同口径保留）。私聊视图保持原样；热卡读不到时群视角
+  fail-closed 返回 `[]`。参考部署群目录 14 个主题、私聊 18 个。（`src/memory-topics.js`、`src/bridge.js`；
+  `test-memory-topics-view`、`test-issue-regressions`。）
+- **preset 清单空窗不再误退役会话。** DSH 的 preset 清单瞬时为空（启动瞬间、`agentPresets.list` 失败）时，
+  `sessionPolicy()` 的 preset 列不可靠；现在会复用已有会话、不轮换 agentToken，并打 `[preset空窗]` 日志。
+  真正换模式或换 owner 仍照常退役；清单恢复后重新按真实 preset 校验。（`src/bridge.js`；
+  `test-issue-regressions`。）
+- **同一句纠正只注入一次。** 同一条身份纠正同时命中 evidence 块与「先看一眼」块时，`buildWakePromptV2`
+  只算一次并透传：同 key、同一句（约 60 字）只出现一次，不再重复。（`src/bridge.js`。）
+- **测试时钟夹具修复。** 桥接测试夹具默认关掉 wall-clock 夜间静默（01:00–07:00），与 token guard 同处理；
+  真要测夜间静默的用例显式覆盖，`test-issue-regressions` 与 history/answer/reply-check 套件在凌晨 1 点
+  之后跑不再假红。（`scripts/audit-bridge-harness.mjs`。）
+
+无需配置或数据迁移。升级：**2.2.0 → 2.2.1**（直接替换即可）。完整说明：
+[docs/RELEASE-NOTES.zh.md](docs/RELEASE-NOTES.zh.md)。
 
 [安装](INSTALL.zh.md) · [角色卡怎么写](docs/CHARACTER.zh.md) · [自动化与子智能体](docs/AUTOMATION.zh.md) · [Windows 指南](docs/INSTALL-Windows.zh.md) · [macOS 指南](docs/INSTALL-macOS.zh.md)
 

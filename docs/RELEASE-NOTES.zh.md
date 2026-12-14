@@ -6,7 +6,43 @@
 
 ---
 
-## 零、版本 2.2.0（2026-12-15）
+## 零、版本 2.2.1（2026-12-15）
+
+**热修：群主题目录按视图、preset 空窗不误退役、同一句纠正去重。**
+
+2.2.0 的发布说明已经写了「群主题目录只列有 group/public 事实的主题」，但目录接口当时仍返回私聊全量。
+这个热修补上这句承诺，并收进验证时发现的两处边界。无需配置或数据迁移；2.2.0 → 2.2.1 直接替换即可。
+
+- **群主题目录有了视图。** `listTopics(memoryDir, { view = 'private' })`（以及桥接用的
+  `listMemoryTopics` 别名）现在接受 `'group'`：只统计 group/public 事实、只列至少有一条这类事实的主题；
+  规则档案页（`规则-*.md`）按 `_index-group.md` 同口径保留；热卡读不到时群视角 fail-closed 返回 `[]`，
+  不回退到私聊列表。`GET /api/socialV2/memory-topics?key=...` 按令牌所属会话 key 传 `view` 并在响应里
+  返回 `view`；私聊视图行为完全不变（默认、`view=private`、不传 options 三者一致）。参考部署群目录
+  **14 个主题 vs 私聊 18 个**；混合主题的 `facts`/`latest` 不再泄露私聊条数或日期。
+  （`src/memory-topics.js`、`src/bridge.js`；`test-memory-topics-view` 增加列表视图用例，
+  `test-issue-regressions` 断言 HTTP 群/私聊目录输出。）
+- **preset 空窗不误退役。** `dshPresetIds` 为空（启动瞬间、`agentPresets.list` 瞬时失败）时，
+  `sessionPolicy()` 的 preset 列不可靠；现在只要 mode 与 owner 仍一致就复用已有会话、保留已存策略待
+  复核、不轮换 agentToken，并打 `[preset空窗]` 日志。真正换模式/换 owner 仍返回 false 并退役；清单恢复
+  后 `isCurrentSession` 重新按真实策略校验。（`src/bridge.js`；`test-issue-regressions` 覆盖复用、
+  不新建、不取消、不轮换 token、投递成功、换模式仍退役。）
+- **同一句纠正只注入一次。** `situationLineFor()` 现在接受调用方预计算的 `guessLine`（显式空串表示
+  「已由 evidence 展示」）；`buildWakePromptV2` 统一算一次身份纠正行并同时传给 evidence 与「先看一眼」
+  块，同 key、同一句（约 60 字）只出现一次。（`src/bridge.js`；`test-issue-regressions`。）
+- **测试时钟夹具。** `audit-bridge-harness.mjs` 默认关掉 wall-clock 夜间静默（01:00–07:00），与 token
+  guard 同处理；真要测夜间静默的用例显式覆盖。这是 `test-issue-regressions` 与 history/answer/reply-check
+  套件凌晨 1 点后在绿树上假红的原因。`test-issue-regressions` 相应把 `quietHours` 覆盖移进 `socialV2`。
+- **本热修验证。** `node --check` 覆盖全部 533 个随包 `.js`/`.mjs`：0 错误。`release-audit`：657 个文件，
+  **high 0 / mid 320 / low 4**（与 2.2.0 相同，无新增标识）。绿色：`test-issue-regressions` **11 项 PASS**
+  （新增主题目录 + preset 空窗 + 同句纠正去重）、`test-memory-topics-view` 通过（新增 listTopics
+  群/私聊/fail-closed 用例）、`test-memory-card` 44/44、`test-memory-card-wiring` OK、
+  `test-memory-recap-filter` 6/6、`test-audit-security-mcp` 12/12、`test-media-search` 通过、
+  `test-history-index` 41/41、`test-history-index-fixes` 79/79、`test-history-wiki-bridge` 37 组。
+  `test-prompt-cache-order` 在干净包里仍跳过 A/B（快照不随包）。
+- **如实说明。** 2.2.0 发布说明把群主题目录写成已经按视图过滤，那句话跑在代码前面；2.2.1 让代码追上。
+  参考部署桥接已在提交前于 01:07 重启生效。
+
+## 零·一、版本 2.2.0（2026-12-15）
 
 **SevenCoreModel 2.2 —— 同一个人，不同的房间。**
 

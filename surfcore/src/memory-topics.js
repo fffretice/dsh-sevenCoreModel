@@ -502,21 +502,47 @@ export function readTopicIndex(memoryDir, maxChars = 1200, { view = 'private' } 
   }
 }
 
-/** 列出主题（内存里读，给工具用）。 */
-export function listTopics(memoryDir) {
+/**
+ * 列出主题（内存里读，给工具用）。
+ *
+ * view='private'（默认，向后兼容）：保持原样，列出全部主题及事实条数/最近日期。
+ * view='group'：只列有 group/public 事实的主题（facts/latest 也只统计群/public 事实），
+ *   复用 readTopic/searchTopics 同一套 buildRecallOriginIndex + isGroupVisibleFactText 判定，
+ *   不泄露仅私聊主题的名称/条数/日期；规则档案页（`规则-*.md`）是群安全的行为规则，
+ *   且本来就在群目录 `_index-group.md` 的「规矩档案」里，按原样保留（不把规则页当私聊主题隐藏）。
+ *   热卡读不到时返回空（fail-closed，不回退私聊目录）。
+ */
+export function listTopics(memoryDir, { view = 'private' } = {}) {
   const paths = resolveTopicPaths(memoryDir);
+  const groupView = view === 'group';
+  let originIndex = null;
+  if (groupView) {
+    originIndex = buildRecallOriginIndex(memoryDir);
+    if (!originIndex) return [];
+  }
   try {
     return fs.readdirSync(paths.dir)
       .filter((f) => f.endsWith('.md') && f !== '_index.md' && f !== '_index-group.md')
       .map((f) => {
+        const name = f.replace(/\.md$/, '');
         const body = fs.readFileSync(path.join(paths.dir, f), 'utf8');
-        const facts = body.split('\n').filter((l) => l.startsWith('- '));
-        return { name: f.replace(/\.md$/, ''), facts: facts.length, latest: facts[0] ? facts[0].slice(2, 12) : '' };
-      });
+        const allFacts = body.split('\n').filter((l) => l.startsWith('- '));
+        // 规则档案页（规则-*.md）与 _index-group.md 的「规矩档案」同口径保留；其余主题只算 group/public 事实。
+        const ruleArchive = /^规则-/.test(name);
+        const facts = groupView && !ruleArchive
+          ? allFacts.filter((l) => isGroupVisibleFactText(l.slice(2), originIndex))
+          : allFacts;
+        if (groupView && !facts.length) return null;
+        return { name, facts: facts.length, latest: facts[0] ? facts[0].slice(2, 12) : '' };
+      })
+      .filter(Boolean);
   } catch {
     return [];
   }
 }
+
+/** bridge 侧惯用别名（`listTopics as listMemoryTopics`）；语义同 listTopics(memoryDir, { view })。 */
+export const listMemoryTopics = listTopics;
 
 // ── 2026-11-22：检索带图 ────────────────────────────────────────────────────
 // 主题事实是「一行文字」，重建时 record.media 没写进 md（主题文件格式不动，旧文件照常能读）。

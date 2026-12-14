@@ -72,7 +72,14 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
   };
   // 旧审计用例按“每条消息都能醒”写；Token 防爆破默认会让部分用例被 2 分钟间隔拦住。
   // 这里默认关掉，专门的 test-token-guard 覆盖开启逻辑，需要开启的用例显式覆盖。
-  harnessConfig.socialV2 = { tokenGuard: { enabled: false }, ...(config.socialV2 ?? {}) };
+  // 2026-12-15（task-20）：夜间静默（默认 01:00–07:00）也是 wall-clock 行为，同一套回归白天过、
+  // 凌晨 1 点后会被拦（bootstrap/history/answer/replyCheck 等群唤醒不排/不投）→ 假红。
+  // 与 tokenGuard 同处理：默认关掉；专门测夜间静默的用例显式覆盖（test-history-wiki-bridge、test-issue-regressions）。
+  harnessConfig.socialV2 = {
+    tokenGuard: { enabled: false },
+    quietHours: { enabled: false },
+    ...(config.socialV2 ?? {}),
+  };
   fs.writeFileSync(path.join(temp, 'config.json'), JSON.stringify(harnessConfig));
   if (savedState) fs.writeFileSync(path.join(temp, 'state/sessions.json'), JSON.stringify(savedState));
   // 额外状态文件（用于测试"启动时读到损坏/旧版文件"这类路径）。

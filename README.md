@@ -10,7 +10,35 @@ This is not another "LLM wired to a chat app" framework. It gives the model an i
 a memory that forgets, a circadian rhythm, and two hands (QQ + Bilibili) — and it makes
 all of those things **interact**, so behaviour changes with state instead of being executed.
 
-Current release: **2.2.0**.
+Current release: **2.2.1**.
+
+## What's new in 2.2.1 — Hotfix for the room-aware topic directory and the preset window
+
+A short follow-up to 2.2.0. It makes three boundaries real that 2.2.0's notes had already promised or
+that showed up only after the release build:
+
+- **The group topic directory has a view now.** `GET /api/socialV2/memory-topics` and `listTopics()`
+  take the conversation view: a group session only lists topics that have `group`/`public` facts, and
+  its `facts`/`latest` counts reflect those facts only — a private-only topic's name, count and date are
+  not exposed (rule-archive pages stay, matching `_index-group.md`). The private view is unchanged; if
+  the hot card is unreadable the group view fails closed to `[]`. On the reference deployment the group
+  directory is 14 topics vs 18 for the private view. (`src/memory-topics.js`, `src/bridge.js`;
+  `test-memory-topics-view`, `test-issue-regressions`.)
+- **An empty preset window no longer retires sessions.** When DSH's preset list is momentarily empty
+  (startup, a failed `agentPresets.list`), `sessionPolicy()` can no longer be compared reliably; existing
+  sessions are now reused, tokens are not rotated, and a `[preset空窗]` line is logged. A real mode or
+  owner change still retires the session, and the check is re-applied once the preset list returns.
+  (`src/bridge.js`; `test-issue-regressions`.)
+- **A correction is injected once per wake.** When the same identity correction matches both the
+  evidence block and the `先看一眼` block, `buildWakePromptV2` computes it once and passes the line
+  through; the same sentence (same key, ~60 chars) appears once instead of twice. (`src/bridge.js`.)
+- **Test clock fix.** The bridge test harness disables the wall-clock quiet-hours window
+  (01:00–07:00) by default, exactly as it already does for token guard; tests that exercise quiet hours
+  override it explicitly, so `test-issue-regressions` and the history/answer/reply-check suites no longer
+  flake when run after 1 a.m. (`scripts/audit-bridge-harness.mjs`.)
+
+No configuration or data migration is needed. Upgrade: **2.2.0 → 2.2.1** (drop-in). Full notes:
+[docs/RELEASE-NOTES.md](docs/RELEASE-NOTES.md).
 
 ## What's new in 2.2 — Same person, different rooms
 

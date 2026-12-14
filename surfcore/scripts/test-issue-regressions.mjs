@@ -236,6 +236,29 @@ await test('记忆主题按 key 过滤：群会话只读群/public 事实，私�
     const pp = await callTopic('private:123', '这台机器');
     assert.equal(pp.status, 200, JSON.stringify(pp.json).slice(0, 200));
     assert.match(pp.json.text, /私聊机器秘密/);
+
+    // 2026-12-15（task-20）：主题目录同样按 key 传 view —— 群会话只列群/public 主题，私聊保持全量。
+    const callList = async (key) => {
+      const token = h.getSocialV2State(key).agentToken;
+      const res = await fetch(`http://127.0.0.1:${port}/api/socialV2/memory-topics?key=${encodeURIComponent(key)}`, {
+        headers: { 'x-console-token': 'fixture-console-token', 'x-agent-token': token },
+      });
+      return { status: res.status, json: await res.json() };
+    };
+    const gl = await callList('group:456');
+    assert.equal(gl.status, 200, JSON.stringify(gl.json).slice(0, 200));
+    assert.equal(gl.json.view, 'group');
+    const gNames = (gl.json.topics || []).map((t) => t.name);
+    assert.ok(gNames.includes('群里的规矩'), '群目录应列出有群/public 事实的主题');
+    assert.ok(!gNames.includes('这台机器'), '群目录不得出现仅私聊主题名（不泄露名称/条数/日期）');
+    const gMixed = (gl.json.topics || []).find((t) => t.name === '群里的规矩');
+    assert.equal(gMixed?.facts, 1, '群视角 facts 只统计群/public 事实，不能把私聊事实算进去');
+    assert.doesNotMatch(JSON.stringify(gl.json.topics || []), /私聊机器秘密|私聊秘密事实/, '群目录不得泄露私聊事实');
+    const pl = await callList('private:123');
+    assert.equal(pl.status, 200, JSON.stringify(pl.json).slice(0, 200));
+    assert.equal(pl.json.view, 'private');
+    const pNames = (pl.json.topics || []).map((t) => t.name);
+    assert.ok(pNames.includes('群里的规矩') && pNames.includes('这台机器'), '私聊目录保持全量（含仅私聊主题）');
   } finally {
     await new Promise((resolve) => server.close(resolve));
     await h.close();
@@ -297,9 +320,8 @@ await test('dry 构建不消费一次性块；真实投递（单次构建）包�
   };
   const h = await bridgeHarness({
     config: {
-      socialV2: { tokenGuard: { enabled: false }, sticker: { enabled: false }, wake: { maxWakePerMinute: 0, maxWakePerHour: 0 } },
+      socialV2: { tokenGuard: { enabled: false }, sticker: { enabled: false }, wake: { maxWakePerMinute: 0, maxWakePerHour: 0 }, quietHours: { enabled: false } },
       fishGuard: { enabled: false },
-      quietHours: { enabled: false },
       perception: { timeGap: { enabled: false }, ailments: { enabled: false }, environmentTimeline: { enabled: false } },
     },
     files: {
@@ -390,6 +412,139 @@ await test('重启加载：save 白名单里的收尾反思/教学回看/等他�
     assert.ok(dry.includes('【上一段收尾之后】'), '加载后的收尾反思必须能进 prompt');
     assert.ok(dry.includes('【刚收尾，先想一下管理员教你的】'), '加载后的教学回看必须能进 prompt');
     assert.ok(dry.includes('【他在等你回话】'), '加载后的「他在等你回话」必须能进 prompt');
+  } finally { await h.close(); }
+});
+
+await test('preset 清单空窗：dshPresetIds 为空时不退役已有会话/不轮换 token，复用并打日志；换模式仍退役', async () => {
+  const h = await bridgeHarness({
+    config: {
+      socialV2: { tokenGuard: { enabled: false }, sticker: { enabled: false }, wake: { maxWakePerMinute: 0, maxWakePerHour: 0 }, quietHours: { enabled: false } },
+      fishGuard: { enabled: false },
+      perception: { timeGap: { enabled: false }, ailments: { enabled: false }, environmentTimeline: { enabled: false } },
+    },
+  });
+  try {
+    h.setMode('reserved2');
+    h.setReady(true);
+    const key = 'group:456';
+    const sid = await h.ensureSession(key);
+    const st = h.getSocialV2State(key);
+    const token = st.agentToken;
+    const policy = h.state.sessionPolicies[key];
+    assert.ok(String(policy).includes('qq-chat-v2'), `初始会话应挂 qq-chat-v2，实际 ${policy}`);
+    const createdBefore = h.calls.created.length;
+    const cancelledBefore = h.calls.cancelled.length;
+
+    // 模拟启动瞬间 / agentPresets.list 瞬时失败：清单为空
+    h.setPresets([]);
+    const reused = await h.ensureSession(key);
+    assert.equal(reused, sid, '清单空窗时必须复用已有会话，不得重建');
+    assert.equal(st.agentToken, token, '清单空窗时不得轮换 agentToken');
+    assert.equal(h.state.sessionPolicies[key], policy, '不得改写已存策略（清单恢复后还要能对上）');
+    assert.equal(h.state.sessions[key], sid);
+    assert.equal(h.calls.created.length, createdBefore, '不得新建会话');
+    assert.equal(h.calls.cancelled.length, cancelledBefore, '不得退役/归档已有会话');
+    const bridgeLog = fs.readFileSync(path.join(h.temp, 'state', 'bridge.log'), 'utf8');
+    assert.match(bridgeLog, /\[preset空窗\][^\n]*复用已有会话[^\n]*group:456/, '清单空窗复用必须打日志');
+
+    // 投递前的 isCurrentSession 检查同样要容错：空窗期内真实投递不能因「权限已变化」被拒
+    const delivered = await h.deliverPrompt(key, '', { wakeReason: 'message' });
+    assert.notEqual(delivered?.ok, false, `空窗期投递不应失败：${JSON.stringify(delivered)}`);
+    assert.equal(h.calls.prompts.length, 1, '空窗期应真正投递一次 prompt');
+
+    // 清单恢复后仍复用同一会话/token，不因空窗期产生退役
+    h.setPresets(['standard', 'qq-chat', 'qq-chat-v2']);
+    const reused2 = await h.ensureSession(key);
+    assert.equal(reused2, sid, '清单恢复后仍是同一会话');
+    assert.equal(st.agentToken, token, 'token 仍未轮换');
+    assert.equal(h.calls.cancelled.length, cancelledBefore);
+    assert.equal(h.calls.created.length, createdBefore);
+
+    // 反面：模式真的变了（即使清单为空）仍必须退役重建/轮换 token，不能过度放行
+    const priv = 'private:123';
+    const sidP = await h.ensureSession(priv);
+    const stP = h.getSocialV2State(priv);
+    const tokenP = stP.agentToken;
+    h.setPresets([]);
+    h.setMode('closed-agent');
+    const sidP2 = await h.ensureSession(priv);
+    assert.notEqual(sidP2, sidP, '模式切换后即使清单为空也必须退役重建');
+    assert.notEqual(stP.agentToken, tokenP, '模式切换退役应轮换 agentToken');
+    await new Promise((r) => setImmediate(r));
+    assert.ok(h.calls.cancelled.includes(sidP), '旧会话应被停用/归档');
+  } finally { await h.close(); }
+});
+
+await test('同句认错纠正去重：evidence 与 situation 同时命中只出现一次（同 key/同句，约 60 字）', async () => {
+  const now = Date.now();
+  const causal = {
+    version: 2, pending: [], log: [], sceneMisses: [], stats: { bySource: { 'request:accept': { n: 2, replied: 1 } } },
+    guessMisses: [{ at: now - 3600e3, key: 'group:456', detail: '这是美铃不是你', scene: 'identity' }],
+  };
+  const h = await bridgeHarness({
+    config: {
+      allow: { private: ['123'], groups: ['456'] },
+      socialV2: { tokenGuard: { enabled: false }, sticker: { enabled: false }, wake: { maxWakePerMinute: 0, maxWakePerHour: 0 }, quietHours: { enabled: false } },
+      fishGuard: { enabled: false },
+      perception: { timeGap: { enabled: false }, ailments: { enabled: false }, environmentTimeline: { enabled: false } },
+    },
+    files: { 'state/causal.json': JSON.stringify(causal) },
+  });
+  const KEY = 'group:456';
+  const MISS = '最近这种判断你出过错';
+  const countMiss = (text) => (String(text).match(new RegExp(MISS, 'g')) || []).length;
+  const split = (text) => {
+    const ei = text.indexOf('【眼前这些事实】');
+    const si = text.indexOf('【先看一眼】');
+    return {
+      ei, si,
+      evidence: ei >= 0 ? text.slice(ei, si > ei ? si : undefined) : '',
+      situation: si >= 0 ? text.slice(si) : '',
+    };
+  };
+  try {
+    h.setMode('reserved2');
+    h.setReady(true);
+    const st = h.getSocialV2State(KEY);
+    st.bootstrapSent = true;
+    const msg = { sender: '群友', text: '这像是美铃不是你', plain: '这像是美铃不是你', time: now - 60e3, isSelf: false, seq: 1, messageId: 'm1' };
+    st.recentMessages.push(msg);
+
+    // ① 有图/像在说谁（evidence 命中）+ situation 命中：只保留一处（evidence），【先看一眼】不重复
+    const p1 = h.buildWakePromptV2(KEY, 'message', 0, [], { dry: true });
+    const s1 = split(p1);
+    assert.ok(s1.ei >= 0 && s1.si >= 0, '应同时出现 evidence 与 situation 块');
+    assert.equal(countMiss(p1), 1, '同一句纠正只能出现一次');
+    assert.match(s1.evidence, new RegExp(MISS), '同时命中时保留在【眼前这些事实】');
+    assert.doesNotMatch(s1.situation, new RegExp(MISS), '【先看一眼】不得重复同一句');
+
+    // ② evidence 不命中（没图、话里不像在说谁）但 situation 命中：由 situation 展示且只一次
+    msg.text = '今天天气不错'; msg.plain = '今天天气不错';
+    const p2 = h.buildWakePromptV2(KEY, 'message', 0, [], { dry: true });
+    const s2 = split(p2);
+    assert.equal(s2.ei, -1, '中性消息不应出现 evidence 块');
+    assert.ok(s2.si >= 0, 'situation 仍应出现');
+    assert.equal(countMiss(p2), 1, '仍只能出现一次');
+    assert.match(s2.situation, new RegExp(MISS), 'evidence 不出现时由【先看一眼】保留');
+
+    // ③ 真实投递（dry 不消费冷却；投递时 situation 才计 15 分钟冷却）：delivered 同样只出现一次
+    msg.text = '这像是美铃不是你'; msg.plain = '这像是美铃不是你';
+    await h.sendWakePromptV2(KEY, 'message');
+    for (let i = 0; i < 100 && !h.calls.prompts.length; i += 1) await new Promise((r) => setImmediate(r));
+    assert.equal(h.calls.prompts.length, 1, '应真实投递一次');
+    const delivered = h.calls.prompts[0].content.map((c) => String(c?.text ?? '')).join('\n');
+    const sd = split(delivered);
+    assert.equal(countMiss(delivered), 1, '真实交付里同一句也只得一次');
+    assert.match(sd.evidence, new RegExp(MISS));
+    assert.doesNotMatch(sd.situation, new RegExp(MISS));
+
+    // ④ 投递后 situation 进入 15 分钟冷却，但 evidence 仍命中：纠正仍在 evidence 出现且只一次
+    const p3 = h.buildWakePromptV2(KEY, 'message', 0, [], { dry: true });
+    const s3 = split(p3);
+    assert.ok(s3.ei >= 0, 'evidence 块仍应出现');
+    assert.equal(s3.si, -1, 'situation 应被冷却压掉');
+    assert.equal(countMiss(p3), 1, '冷却期也只得一次（在 evidence）');
+    assert.match(s3.evidence, new RegExp(MISS));
   } finally { await h.close(); }
 });
 
