@@ -7,6 +7,7 @@
 
 > 阅读约定：行号写成 `文件:行号`，指向该结论的实现处；`<DSH_HOME>` 指 DSH 用户数据目录（用户主目录下的 `.dsh`，可用环境变量覆盖）；
 > 仓库内路径一律相对；账号例子用 `<主人QQ>` / `<群号>` / `<mid>` 占位；「N 行」按当前版本实际行数记，改动后同步更新标题。
+> **行号说明（2026-12-15）**：文内 `文件:行号` 是 2026-10-28 快照；现行代码请查符号名（见 [../README.md](../README.md) 行号说明）。autoCompact 口径已按 2026-12-15 对账（见下方 ⑥）。
 > **最后核对**：2026-10-26（全仓库逐行梳理）。配套阅读：总纲 [ARCHITECTURE.md](ARCHITECTURE.md) · 边界 [BOUNDARIES.md](BOUNDARIES.md) · 索引 [../README.md](../README.md)。
 
 ## 模块总表
@@ -153,7 +154,8 @@ senderId/groupId/isOwner/isSelf/conversationKey/direct/quoteSelf/text≤500`；�
 
 **⑥ 容量与告警**：字数按 `renderMemoryCard(full=true).length`（`:1858`）；`maxChars>0` 按硬上限算比例，
 `maxChars===0` 时比例/档位改看 `warnChars`（`:1860`–`:1865`），但 `ratio` 仍是硬上限语义，
-**自动压缩只认 ratio**（`:1970`）；100% 且 `autoCompact` → 压到 90%（`:1970`）；
+**自动压缩只认 ratio**（`:1970`）；`maxChars>0` 且 ≥100% 且 `autoCompact` → 压到 90%（`:1970`）；
+**`maxChars=0`（默认/本机）时 `ratio=0`，不会自动压缩，只按 `warnChars` 告警**（2026-12-15 对账，见 `MEMORY_CARD.md §6`）；
 告警档位取压缩前后的较大者（`peakLevel`，`:1969`/`:1975`），所以「刚满过再压回」仍会提醒；
 容量回落后 `level` 与 `acknowledgedLevel` 一起清零（`:1983`），下次再满重弹。
 
@@ -168,7 +170,7 @@ initial:6,owner:8,recent:8,bili:4,qq:8,pet:4,fuzzy:4}`。可见性（`:1695`）�
 
 **⑧ 维护顺序 `maintainMemoryCard`**（`:1940`）是契约：load（坏卡→新建，`:1952`）→ B站 摄取（`:1954`）→
 inbox 摄取（`:1956`）→ **先归档再衰减**（`:1960`，注释 `:1958`）→ 每日衰减（`steps=forceDecay?1:
-decayDaysBetween`，`:1964`）→ 状态 → ≥100% 压缩（`:1970`）→ 写告警（`:1977`）→ 写 4 文件（`:1991`）→
+decayDaysBetween`，`:1964`）→ 状态 →（仅 `maxChars>0`）≥100% 压缩（`:1970`）→ 写告警（`:1977`）→ 写 4 文件（`:1991`）→
 写全量 md（`:1992`）。先归档的原因：刚进来的旧记忆可能同一次补跑就被忘掉，没归档即永久丢失。
 
 **谁在调用它**：桥接（`src/bridge.js:67`）只 import 三个函数；`MEMORY_CARD_PATHS` 在**进程启动时解析一次**（`:143`，

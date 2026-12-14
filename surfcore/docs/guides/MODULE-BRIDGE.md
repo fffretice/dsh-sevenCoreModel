@@ -3,7 +3,8 @@
 > 阅读范围：`src/bridge.js:1-14964`（全文，逐段 500 行）。
 > 本文只描述**桥接这一侧**的行为；插件宿主、SnowLuma 内部、DSH 服务端的实现不在范围内。
 > 所有 `src/bridge.js:行号` 都指本仓库该文件。
-> **最后核对**：2026-10-26（全仓库逐行梳理）。配套阅读：总纲 [ARCHITECTURE.md](ARCHITECTURE.md) · 边界 [BOUNDARIES.md](BOUNDARIES.md) · 索引 [../README.md](../README.md)。
+> **行号说明（2026-12-15）**：文内 `文件:行号` 是 2026-10-28 快照；当前 `src/bridge.js` 已增长/移位（如 role 默认常量现约 `:732`，旧文写 `:357-363`），**现行请查符号名 / 配置键**（见 [../README.md](../README.md) 行号说明）。
+> **最后核对**：2026-10-26（全仓库逐行梳理）；2026-12-15 对账 `role.maxInjectChars`（见 §1）。配套阅读：总纲 [ARCHITECTURE.md](ARCHITECTURE.md) · 边界 [BOUNDARIES.md](BOUNDARIES.md) · 索引 [../README.md](../README.md)。
 
 ---
 
@@ -143,7 +144,7 @@ await pumpMux();      // DSH 事件流主循环（永不返回）
 
 **`chat`**（一代普通模式）：`contextMessages`（0~100，默认 10）、按群覆盖 `groupContextMessages`、`addressFilter`、`presence`（生物钟）、`proactive`（`src/bridge.js:1155-1180`）。
 
-**`role.maxInjectChars`**（1000~20000，默认 6000）由 `applyRoleInjectLimit` 校正，越界会打日志（`src/bridge.js:357-363`、`src/bridge.js:1148-1152`）。
+**`role.maxInjectChars`**（1000~20000；**模板/live 默认 7200**，代码兜底 `ROLE_INJECT_MAX_CHARS_DEFAULT = 6000` 仅字段缺省时；见 `DATA-AND-CONFIG.md §1.1`）由 `applyRoleInjectLimit` 校正，越界会打日志（旧行号 `src/bridge.js:357-363`、`:1148-1152` 现约 `:732-738`，以符号名为准）。
 
 **`greetings.morning`**：`{time, uin, name}`，`uin` 必须过 `normalizeIdList` 才算启用（`src/bridge.js:1183-1190`）。
 

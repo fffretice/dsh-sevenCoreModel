@@ -192,6 +192,15 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     // 2026-11-30（P1-selfreview-persist）：换代自查标记落盘回归用
     saveSocialV2State: typeof saveSocialV2State === 'function' ? saveSocialV2State : null,
     rotateSessionContext: typeof rotateSessionContext === 'function' ? rotateSessionContext : null,
+    // 2026-12-15（task-24）：04:00 换代清理回归用（只读暴露内部账本/测试钩子；旧桥快照用 typeof 兜底）。
+    maybeRotateSessionsDaily: typeof maybeRotateSessionsDaily === 'function' ? maybeRotateSessionsDaily : null,
+    armPendingWakeLease: typeof armPendingWakeLease === 'function' ? armPendingWakeLease : null,
+    pendingWakeLeaseTimers: typeof pendingWakeLeaseTimers !== 'undefined' ? pendingWakeLeaseTimers : null,
+    lastSendFailed: typeof lastSendFailed !== 'undefined' ? lastSendFailed : null,
+    sessionModels: typeof sessionModels !== 'undefined' ? sessionModels : null,
+    activeWaits: typeof activeWaits !== 'undefined' ? activeWaits : null,
+    slangSubmitTimes: typeof slangSubmitTimes !== 'undefined' ? slangSubmitTimes : null,
+    feedbackTimes: typeof feedbackTimes !== 'undefined' ? feedbackTimes : null,
     takeSelfReviewLine: typeof takeSelfReviewLine === 'function' ? takeSelfReviewLine : null,
     // 2026-12-01（P1-promptcache）：四层排序 A/B 与「内容集合一致」断言用（只读工具，不改变行为）
     wakePromptCacheTest: {

@@ -316,8 +316,13 @@ function auditKey(key) {
   if (biliOn) checkBlock({ key, block: 'B站记忆brief', sourceFile: biliFile, sourceText: readText(biliFile), prompt, promptAt: wake.at });
 
   // 5) 底色块（bridge.js: personaMoralBlock 里 text.slice(0,1200)，无截断标记）
+  // 2026-12-15：人格卡已含三·七+十五时，桥接按设计不再重复注底色块（去重 ~500 字 + 防旧三·八回流）；
+  // 这种 prompt 里三·七正文由人格卡携带，不能再拿旧 moralSrc 当「被截断」来报。
   const moralSrc = moralSourceText();
+  const moralCoveredByPersona = prompt.includes('【人格卡（你是这样的人）】')
+    && prompt.includes('## 三·七') && /^##\s*十五/m.test(prompt);
   if (isPurposeRound) info('底色块', key, '目的回合按设计不含底色块，跳过');
+  else if (moralCoveredByPersona) info('底色块', key, '人格卡已含三·七+十五：底色块按设计不重复注入，跳过比对');
   else if (moralSrc) {
     checkBlock({
       key, block: '底色块', sourceText: moralSrc, sourceFile: moralSourceFile(), prompt, promptAt: wake.at,

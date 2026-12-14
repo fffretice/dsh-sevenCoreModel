@@ -1,9 +1,10 @@
 # 工具面与 preset（AGENT-TOOLS-AND-PRESETS）
 
-> 这份文档回答：**agent 的手从哪来**（三个 MCP server + 39 个 `qq_*` 工具）、**哪些手被绑住**
+> 这份文档回答：**agent 的手从哪来**（三个 MCP server + **68 个 `qq_*` 工具**）、**哪些手被绑住**
 > （五层闸门 + fail-closed 守卫）、**她戴哪张面具**（`qq-chat` / `qq-chat-v2` 两代 preset）、
 > **这些是怎么装进 DSH 的**。
-> **最后核对**：2026-10-26（全仓库逐行梳理）。配套阅读：总纲 [ARCHITECTURE.md](ARCHITECTURE.md) · 边界 [BOUNDARIES.md](BOUNDARIES.md) · 索引 [../README.md](../README.md)。
+> **最后核对**：2026-10-26（全仓库逐行梳理）；**2026-12-15 对账**：`qq_*` 39→**68**、`src/mcp-snowluma-safe.js` 1,410→**2,420 行**、`web-search-safe` 92→**206 行 / 5 个工具**。**完整工具表以运行期 `listTools` / `qq_get_prompt.enabledTools` 为准**（文内 §2 表是 10-26 的 39 个旧表，未含后来新增的 recall/diary/narrative/style_review、语音/自图/记忆等；`memory_db_*` 是独立检索工具，不在 `qq_*` 里）。
+> **行号说明**：文内 `文件:行号` 是 2026-10-28 快照，现行请查符号名（见 [../README.md](../README.md) 行号说明）。配套阅读：总纲 [ARCHITECTURE.md](ARCHITECTURE.md) · 边界 [BOUNDARIES.md](BOUNDARIES.md) · 索引 [../README.md](../README.md)。
 
 ---
 
@@ -11,9 +12,9 @@
 
 **两个 MCP 手 + 一张面具。**
 
-- `snowluma`（39 个 `qq_*` 工具）是主力手：读消息、发消息、等待、表情、语音、记忆。
+- `snowluma`（68 个 `qq_*` 工具，2026-12-15 实测 `src/mcp-snowluma-safe.js`）是主力手：读消息、发消息、等待、表情、语音、记忆。
 - `snowluma-host`（1 个）是探活手：只问 SnowLuma 在不在，**没有启停能力**（EULA）。
-- `web-search-safe`（2 个）是外部信息手：只读搜索与抓取，带 SSRF 防护。
+- `web-search-safe`（5 个）是外部信息手：只读搜索/抓图与抓取（`web_search`、`web_fetch`、`web_image_search`、`web_page_images`、`web_image_preview`），带 SSRF 防护。
 - preset 决定"她是谁、在哪说话"：`qq-chat`（一代/普通）与 `qq-chat-v2`（二代仿真）。
 
 ---
@@ -22,9 +23,9 @@
 
 | server | 入口 | 工具 | 挂载 | 边界 |
 | --- | --- | --- | --- | --- |
-| `snowluma` | `src/mcp-snowluma-safe.js`（1,410 行） | 39 个 `qq_*` | `~/.dsh/profiles/<profile>/cordis.patch.yml`（`setup-dsh.mjs` 写入） | 发送必须命中白名单；会话绑定 `x-agent-token`；工具开关逐项可控 |
+| `snowluma` | `src/mcp-snowluma-safe.js`（**2,420 行**，2026-12-15 实测） | **68 个 `qq_*`**（2026-12-15 实测；10-26 时为 39） | `~/.dsh/profiles/<profile>/cordis.patch.yml`（`setup-dsh.mjs` 写入） | 发送必须命中白名单；会话绑定 `x-agent-token`；工具开关逐项可控 |
 | `snowluma-host` | `src/mcp-host-server.js`（93 行） | `snowluma_status` | 同上 | **只读探活**；v0.1.5 起移除了 `start_snowluma`/`stop_snowluma` |
-| `web-search-safe` | `src/mcp-web-search-safe.js`（92 行） | `web_search`、`web_fetch` | 同上 | 只读；禁内网/环回/CGNAT；DNS 解析后逐地址校验；重定向每跳复核 |
+| `web-search-safe` | `src/mcp-web-search-safe.js`（**206 行**，2026-12-15 实测） | `web_search`、`web_fetch`、`web_image_search`、`web_page_images`、`web_image_preview`（5 个） | 同上 | 只读；禁内网/环回/CGNAT；DNS 解析后逐地址校验；重定向每跳复核 |
 
 三者都是 **stdio** transport，由 DSH 的 MCP 客户端按 profile 配置拉起，进程生命周期归 DSH 管。
 
@@ -33,10 +34,11 @@
 
 ---
 
-## 2. `qq_*` 工具全表（39 个）
+## 2. `qq_*` 工具表（10-26 快照 39 个；当前 68 个）
 
-**配置开关**列对应 `config.json` 的 `socialV2.tools.<key>`（`true` 才注册；默认只有
-`setStickerRemark` 与 `sendVoice` 是 `false`）。**需要令牌**列：二代模式下所有 `qq_*` 调用都要带
+> ⚠️ **表已过时**：下表是 2026-10-26 的 39 个工具快照；2026-12-15 实测 `src/mcp-snowluma-safe.js` 有 **68 个 `qq_*`**（新增 recall/diary/narrative/style_review、语音/自图/记忆等；`memory_db_*` 不在 `qq_*` 内）。**完整工具名、描述、参数以运行期 `listTools`（或 `qq_get_prompt` 的 `enabledTools`）为准**；本表只保留旧分组与设计意图。
+
+**配置开关**列对应 `config.json` 的 `socialV2.tools.<key>`（`true` 才注册）。**2026-12-15 对账**：代码默认 **35** 个开关（仅 `setStickerRemark`、`sendVoice` 默认 `false`）；`config.example.json` **37** 个（同上两项 false）；本机 live **34** 个（`sendVoice` 已开；`voice.enabled`/`tts.enabled` 也开）。**需要令牌**列：二代模式下所有 `qq_*` 调用都要带
 `x-agent-token`（会话令牌）+ `x-agent-call: 1`。
 
 ### 2.1 只读：状态与名单

@@ -3,7 +3,9 @@
 > 这份文档回答：**配置写在哪、每个键管什么、改了什么时候生效**；**运行时数据存在哪、谁写谁读、能不能删**。
 >
 > 一句话记住：**三份配置、两个状态根、一个角色包**。
-> **最后核对**：2026-10-26（全仓库逐行梳理）。配套阅读：总纲 [ARCHITECTURE.md](ARCHITECTURE.md) · 边界 [BOUNDARIES.md](BOUNDARIES.md) · 索引 [../README.md](../README.md)。
+> **最后核对**：2026-12-15（task-28：模板行数/键数、`role.maxInjectChars`、config-drift、旧「模板缺四段」已对账；其余键表仍以 2026-10-26 全仓库梳理为底）。
+> **配置口径**：**以 `config.json` 为准**；`config.example.json` 只是出厂模板（同时被插件当默认层读取）。两者漂移用 `node scripts/config-drift.mjs` 只读核对（见 §1）。
+> 配套阅读：总纲 [ARCHITECTURE.md](ARCHITECTURE.md) · 边界 [BOUNDARIES.md](BOUNDARIES.md) · 索引 [../README.md](../README.md)。
 
 ---
 
@@ -34,8 +36,15 @@
 
 ## 1. `config.json`（QQ 桥接）
 
-> 模板：`config.example.json`（410 行）。**模板不是纯文档**：插件的 `readQqConfig()` 会把它当默认层
-> deepMerge（`plugins/surfcore/lib/store.js:272-280`），所以模板里没有的键 = 插件视图中没有默认值。
+> 模板：`config.example.json`（**1019 行 / 706 个叶子键**）。**以 `config.json` 为准**（live；1080 行 / 691 个叶子键）；模板只是出厂模板，同时被 `readQqConfig()` 当默认层 deepMerge（`plugins/surfcore/lib/store.js`），所以模板里没有的键 = 插件视图中没有默认值。
+>
+> **漂移检查（只读、不阻断）**：
+> ```bash
+> node scripts/config-drift.mjs          # 人类可读
+> node scripts/config-drift.mjs --json   # 机读
+> ```
+> 报告四块：① `missingInExample`（live 有、模板无；敏感键按设计不复制，**非敏感应为 0**）；② `exampleOnly`（模板默认层，live 未显式写）；③ `changed`（两边都有但值不同；敏感键只列路径/掩码、不打印值）；④ `sensitiveLeaks`（live 敏感值漏进模板；`high` 应为 0）。退出码恒 0、不改任何文件。**两边不一致时以 `config.json` 为准**，不要把模板覆盖回 live。
+> 2026-12-15 实测：live 691 / example 706 键；missingInExample 18（全敏感，非敏感 0）；exampleOnly 33；changed 49；example 脱敏 high 0。
 
 ### 1.1 DSH 连接与会话
 
@@ -49,7 +58,7 @@
 | `sessionCwd` | 空 | DSH 会话的工作目录 | 空 = 用 DSH 默认 |
 | `agentPreset` | `qq-chat` | 一代/普通模式用的 preset | `reserved2` 用 `socialV2.agentPreset` |
 | `workspaceTitle` | `QQ 聊天` | 会话统一归到哪个工作区 | 不再散落未分组 |
-| `role.maxInjectChars` | `6000` | 人格卡注入上限 | 超了截断并告警 |
+| `role.maxInjectChars` | `7200` | 人格卡注入上限 | 模板/live 均为 7200；代码兜底 6000（仅字段缺省时），允许 1000~20000；超了截断并告警 |
 
 ### 1.2 B站 桥接（`biliBridge`）
 
@@ -131,7 +140,7 @@
 | 子段 | 关键键 | 作用 |
 | --- | --- | --- |
 | 总开关 | `enabled`、`autoReplyCheckMs`、`agentPreset`（`qq-chat-v2`）、`provideRecommendations` | 二代是"一切皆工具"，文本不自动发送 |
-| `tools` | 31 个布尔开关 | **逐个工具的开关**：发消息/引用/分条/等待/表情/语音/记忆/黑话/收尾…默认全开，`setStickerRemark` 与 `sendVoice` 默认**关** |
+| `tools` | **35 个布尔开关（代码默认）/ 37（example）/ 34（live）** | **逐个工具的开关**：发消息/引用/分条/等待/表情/语音/记忆/黑话/收尾…代码默认仅 `setStickerRemark`、`sendVoice` 为 **false**（example 同；本机 live 已把 `sendVoice` 开为 true、`voice`/`tts` 也开）。2026-12-15 实测 |
 | `wake` | `defaultMode`（diving）、`preSleepWaitEnabled`、`preSleepWaitMs`（300000）、`batchWindowMs`、`maxWakePerMinute/Hour`、`noActionLimit`、`recommended*` | 唤醒调度与"沉睡前观察"的强制窗口 |
 | `closure` | `enabled`、`cooldownMs`（20 分钟）、`requireNoOpenQuestion`、`promptInWake`、`maxSummaryChars`、`maxNextOpeningChars` | 对话收尾：冷却只压普通概率唤醒，@/提问/私聊不压 |
 | `send` | `burstMaxMessages`（8）、`maxSendPerMinute/Hour`、`maxMessageChars`（500）、`gap*` | 发送节流与硬上限（超长 400、超条数 429） |
@@ -174,11 +183,16 @@
   ⚠️ 新版本还有 `carrier`（qq/pet）、`petModality`、`petFallbackToQQ`，**模板里没有**。
 - `greetings.morning`：`time`（08:00）、`uin`、`name`；默认整体关。
 
-### 1.13 ⚠️ 模板缺的四段
+### 1.13 模板与 live 的差异（config-drift；旧「模板缺四段」已处理）
 
-`config.example.json` **没有** `chat`、`platforms.start`、`pet`、`tokenBudget` 四段。
-功能不受影响（代码各处有 `??` 兜底），但这意味着"模板即默认层"这一层缺键，新装用户从模板看不到这些能力。
-修法要先定"哪一层是权威默认"（这是 RISK A5，刻意没动）。
+- **已处理（2026-12-15 task-25/28）**：`config.example.json` 从 576 键补到 **706 键 / 1019 行**，非敏感缺失 148→**0**，敏感缺失 18 按设计占位，example 脱敏 high 0。补进的关键节/键包括 `role.maxInjectChars`、`memoryCard`、`vision.endpoint`、`quietHours`、`bracketStyle`、`recentEvents`、`bili.fullwatch`、`assistant`、`causalCore`、`narrative` 等。
+- **旧「模板缺四段」说法作废**（原写 `chat`、`platforms.start`、`pet`、`tokenBudget`）：
+  - `chat`：根 config 的**可选段**，bridge 启动时按代码默认归一（`src/bridge.js:1684` 起：上下文 10 条、生物钟、主动搭话等）；live/example 都未显式写，要调再显式加。
+  - `platforms.start`：属于**合体层** `~/.dsh/surfcore/config.json`（`DEFAULT_UNIFIED.platforms`；`plugins/surfcore/lib/store.js`），不是根 config。
+  - `pet`：桌宠相关在合体层 `pet.chat.*`（可选，UI 写入；`DEFAULT_UNIFIED` 未内置该段）、组件更新 `updates.pet` 与桌宠工程；不是根 config 的「缺段」。
+  - `tokenBudget`：额度在 `~/.dsh/surfcore/token-budget.json`（`src/token-budget.js`；80% 提醒、100% 拦），不是根 config。
+- **仍不在模板里的可选键**：`purpose.carrier`（`qq`/`pet`，默认 `qq`；bridge 30 秒缓存读 `config.json`）、`purpose.petModality`（`text`/`voice`）、`purpose.petFallbackToQQ`（默认开）；见 [PURPOSE_OUTREACH.md](PURPOSE_OUTREACH.md)。要改显式加，不改不影响默认。
+- **怎么查**：`node scripts/config-drift.mjs`（见 §1 顶部）；以 `config.json` 为准，不要拿模板反向覆盖 live。
 
 ---
 

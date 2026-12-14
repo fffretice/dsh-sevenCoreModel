@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { bridgeHarness } from './audit-bridge-harness.mjs';
+import { addMemoryRecord, createEmptyCard, DEFAULT_MEMORY_CARD_CONFIG } from '../src/memory-card.js';
 
 let failures = 0;
 async function test(name, run) {
@@ -545,6 +546,178 @@ await test('同句认错纠正去重：evidence 与 situation 同时命中只出
     assert.equal(s3.si, -1, 'situation 应被冷却压掉');
     assert.equal(countMiss(p3), 1, '冷却期也只得一次（在 evidence）');
     assert.match(s3.evidence, new RegExp(MISS));
+  } finally { await h.close(); }
+});
+
+await test('rotateSessionContext 清理：退订旧事件 / 解除唤醒租约 / 清按 key 缓存与模型账本；token 与唤醒配置保留', async () => {
+  const h = await bridgeHarness({
+    config: { socialV2: { tokenGuard: { enabled: false }, sticker: { enabled: false } } },
+  });
+  try {
+    h.setMode('reserved2');
+    h.setReady(true);
+    const KEY = 'group:456';
+    const oldSid = await h.ensureSession(KEY);
+    const st = h.getSocialV2State(KEY);
+    const token = st.agentToken;
+    const wakeCfg = JSON.stringify(st.wakeConfig);
+    st.bootstrapSent = true;
+    // 事件订阅读出：harness 默认没有 forget，这里挂一个记录桩（生产 dsh-client 有 forget，retireSession 已在用）
+    const forgotten = [];
+    h.api.events.forget = (sid) => forgotten.push(String(sid));
+    // 挂起唤醒租约 + 各类按 key 缓存 + 旧会话模型账本
+    h.armPendingWakeLease(KEY);
+    assert.equal(h.pendingWakeLeaseTimers.has(KEY), true, 'arm 后应存在待解除租约');
+    h.lastSendFailed.set(KEY, true);
+    h.activeWaits.set(KEY, Date.now());
+    h.slangSubmitTimes.set(KEY, [Date.now()]);
+    h.feedbackTimes.set(KEY, [Date.now()]);
+    h.sessionModels.set(oldSid, { model: 'fixture-model', provider: 'fixture' });
+
+    const r = await h.rotateSessionContext(KEY, { reason: 'unit-cleanup' });
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal(r.oldSessionId, oldSid);
+    assert.deepEqual(forgotten, [oldSid], '必须调用 api.events.forget 退订旧会话');
+    assert.equal(h.pendingWakeLeaseTimers.has(KEY), false, '旧唤醒租约必须解除（不留 30 分钟僵尸定时器）');
+    assert.equal(h.lastSendFailed.has(KEY), false, 'lastSendFailed 必须清');
+    assert.equal(h.activeWaits.has(KEY), false, 'activeWaits 必须清');
+    assert.equal(h.slangSubmitTimes.has(KEY), false, 'slangSubmitTimes 必须清');
+    assert.equal(h.feedbackTimes.has(KEY), false, 'feedbackTimes 必须清');
+    assert.equal(h.sessionModels.has(oldSid), false, '旧会话的模型账本必须清');
+    assert.equal(h.state.sessions[KEY], undefined, '旧映射已删，等下次 ensureSession 重建');
+    assert.ok(h.calls.cancelled.includes(oldSid), '旧会话必须 stopSessionWork');
+    assert.ok(h.calls.archived.includes(oldSid), '旧会话必须归档');
+    assert.equal(st.agentToken, token, '换代保留 agentToken（不轮换）');
+    assert.equal(JSON.stringify(st.wakeConfig), wakeCfg, '换代保留唤醒配置');
+    assert.equal(st.bootstrapSent, true, '换代不清 bootstrapSent');
+    // 下次 ensureSession 重建新会话
+    const newSid = await h.ensureSession(KEY);
+    assert.notEqual(newSid, oldSid, '换代后应重建新会话');
+  } finally { await h.close(); }
+});
+
+await test('04:00 换代：busy 会话记入 pending 并在后续心跳重试；不阻塞其它会话换代', async () => {
+  const h = await bridgeHarness({
+    config: { socialV2: { tokenGuard: { enabled: false }, sticker: { enabled: false } } },
+    files: { 'state/session-rotate.json': JSON.stringify({ day: '2026-12-14', at: Date.now() - 86400e3 }) },
+  });
+  const busyTimer = setTimeout(() => {}, 60_000);
+  busyTimer.unref?.();
+  try {
+    h.setMode('reserved2');
+    h.setReady(true);
+    const G = 'group:456';
+    const P = 'private:123';
+    const oldG = await h.ensureSession(G);
+    const oldP = await h.ensureSession(P);
+    const stG = h.getSocialV2State(G);
+    // 模拟 04:00 时 G 正在忙（排着唤醒 timer → isConversationBusyV2 判忙）；P 空闲
+    stG.pendingWakeTimer = busyTimer;
+
+    const r1 = await h.maybeRotateSessionsDaily(new Date(2026, 11, 15, 4, 5, 0));
+    assert.ok(r1 && Array.isArray(r1.results), '首次调用应返回结果');
+    assert.ok(h.calls.archived.includes(oldP), '空闲会话 P 必须先换代（不被 busy 会话阻塞）');
+    assert.equal(h.state.sessions[P], undefined, 'P 旧映射已删');
+    assert.equal(h.state.sessions[G], oldG, 'busy 会话 G 本轮保持旧会话');
+    assert.ok(!h.calls.archived.includes(oldG), 'busy 会话不得被停/归档');
+    const rec1 = JSON.parse(fs.readFileSync(path.join(h.temp, 'state', 'session-rotate.json'), 'utf8'));
+    assert.equal(rec1.day, '2026-12-15');
+    assert.deepEqual(rec1.pending, [G], 'busy 会话必须写入 pending 待重试');
+    const log1 = fs.readFileSync(path.join(h.temp, 'state', 'bridge.log'), 'utf8');
+    assert.match(log1, /每日 04:00 完成：[^\n]*busy 待重试[^\n]*group:456/, '日志应明确记录 busy 待重试');
+
+    // busy 解除，模拟下一次 5 分钟心跳：只重试 pending，不重复换已换过的 P
+    clearTimeout(busyTimer);
+    stG.pendingWakeTimer = null;
+    const r2 = await h.maybeRotateSessionsDaily(new Date(2026, 11, 15, 4, 10, 0));
+    assert.ok(r2 && r2.retried === true, '第二次应走 pending 重试');
+    assert.ok(h.calls.archived.includes(oldG), 'busy 解除后应重试换代 G');
+    assert.equal(h.state.sessions[G], undefined, 'G 旧映射已删');
+    assert.equal(h.calls.archived.filter((x) => x === oldP).length, 1, 'P 不得被重复换代');
+    const rec2 = JSON.parse(fs.readFileSync(path.join(h.temp, 'state', 'session-rotate.json'), 'utf8'));
+    assert.deepEqual(rec2.pending, [], '重试成功后 pending 清空');
+    assert.ok(Number(rec2.retriedAt) > 0, '应记录重试时间');
+    const log2 = fs.readFileSync(path.join(h.temp, 'state', 'bridge.log'), 'utf8');
+    assert.match(log2, /重试 04:00 时忙碌的会话（group:456）/, '重试应有明确日志');
+    assert.match(log2, /重试完成：[^\n]*group:456 ok/, '重试完成日志应标出 ok');
+
+    // 第三次心跳：无 pending，不再换代
+    const archivedBefore = h.calls.archived.length;
+    const r3 = await h.maybeRotateSessionsDaily(new Date(2026, 11, 15, 4, 15, 0));
+    assert.equal(r3, undefined, '无 pending 时当天不再执行');
+    assert.equal(h.calls.archived.length, archivedBefore, '无 pending 时不得归档任何会话');
+  } finally {
+    clearTimeout(busyTimer);
+    await h.close();
+  }
+});
+
+await test('全量归档防重复：已归档 victim（fullArchivedAt）淘汰不追加；未归档仍追加；跳过日志节流', async () => {
+  const h = await bridgeHarness();
+  const prodFull = path.join(process.env.HOME || '', '.dsh', 'surfcore', 'characters', 'char-example', 'memory', 'memory-card-full.jsonl');
+  const prodBefore = fs.existsSync(prodFull) ? fs.statSync(prodFull).size : null;
+  try {
+    const memDir = path.join(h.temp, 'dsh', 'surfcore', 'memory');
+    fs.mkdirSync(memDir, { recursive: true });
+    const fullJsonl = path.join(memDir, 'memory-card-full.jsonl');
+    fs.writeFileSync(fullJsonl, '', 'utf8');
+    const cfg = { ...DEFAULT_MEMORY_CARD_CONFIG, maxRecords: 100 };
+    const now = Date.now();
+    // 满卡淘汰夹具：100 条保留记录 + 1 条 importance 最低的 victim；add 新记录时淘汰 victim。
+    const evictVictim = ({ id, fullArchivedAt }) => {
+      const card = createEmptyCard(now);
+      const victim = {
+        id, source: 'qq-group', speaker: '群友', text: `旧记录 ${id}`, tags: [], importance: 10,
+        pinned: false, isInitial: false, createdAt: new Date(now - 86400e3).toISOString(),
+        fullArchivedAt: fullArchivedAt ?? '', media: [],
+      };
+      card.records = [victim];
+      for (let i = 0; i < 99; i += 1) {
+        card.records.push({
+          id: `keep-${id}-${i}`, source: 'qq-group', speaker: '群友', text: `保留 ${i}`, tags: [],
+          importance: 80 + (i % 10), pinned: false, isInitial: false,
+          createdAt: new Date(now - 3600e3 + i * 1000).toISOString(), media: [],
+        });
+      }
+      addMemoryRecord(card, {
+        source: 'qq-owner', text: `新来的未归档记录 ${id}`, isOwner: true, private: true, direct: true,
+        conversationKey: 'private:123', createdAt: new Date(now).toISOString(),
+      }, cfg, now);
+      return { card, victim, evicted: !card.records.some((r) => r.id === id) };
+    };
+
+    // ① 已归档 victim（fullArchivedAt 非空）：淘汰但不追加；连打 3 次，日志 60s 节流为 1 条
+    for (let i = 0; i < 3; i += 1) {
+      const r = evictVictim({ id: `archived-victim-${i}`, fullArchivedAt: '2026-12-14T10:00:00.000Z' });
+      assert.equal(r.evicted, true, `第 ${i + 1} 个已归档 victim 应被淘汰`);
+    }
+    assert.equal(fs.readFileSync(fullJsonl, 'utf8'), '', '已归档 victim 不得追加进全量归档（防 evicted 双胞胎）');
+    const logText = fs.readFileSync(path.join(h.temp, 'state', 'bridge.log'), 'utf8');
+    const skipLogs = logText.match(/跳过已归档淘汰记录的重复追加/g) || [];
+    assert.equal(skipLogs.length, 1, `跳过日志必须 60s 节流（实际 ${skipLogs.length} 条）`);
+    assert.match(logText, /跳过已归档淘汰记录的重复追加：1 条[^\n]*fullArchivedAt=2026-12-14T10:00:00\.000Z/, '节流日志应带条数/最近 id/时间戳');
+
+    // ② 未归档 victim（fullArchivedAt 空）：仍照常追加，带 evictedAt，内容不丢
+    const u = evictVictim({ id: 'unarchived-victim', fullArchivedAt: '' });
+    assert.equal(u.evicted, true, '未归档 victim 应被淘汰');
+    const lines = fs.readFileSync(fullJsonl, 'utf8').trim().split('\n').filter(Boolean);
+    assert.equal(lines.length, 1, '未归档 victim 必须追加一行');
+    const row = JSON.parse(lines[0]);
+    assert.equal(row.id, 'unarchived-victim');
+    assert.equal(row.text, '旧记录 unarchived-victim', 'victim 内容字段必须保留');
+    assert.equal(row.fullArchivedAt, '', '未归档 victim 的 fullArchivedAt 仍为空');
+    assert.ok(!Number.isNaN(Date.parse(row.evictedAt)), '追加行应带合法 evictedAt');
+    assert.equal(row.evictedAt, new Date(row.evictedAt).toISOString());
+
+    // ③ 空白 fullArchivedAt 也按未归档处理（不误杀）
+    const w = evictVictim({ id: 'blank-fa-victim', fullArchivedAt: '   ' });
+    assert.equal(w.evicted, true);
+    const lines2 = fs.readFileSync(fullJsonl, 'utf8').trim().split('\n').filter(Boolean);
+    assert.equal(lines2.length, 2, '空白 fullArchivedAt 视为未归档，仍应追加');
+
+    // 安全：整个测试只写 harness 临时目录，不得碰生产全量归档
+    const prodAfter = fs.existsSync(prodFull) ? fs.statSync(prodFull).size : null;
+    assert.equal(prodAfter, prodBefore, '不得写生产全量归档');
   } finally { await h.close(); }
 });
 

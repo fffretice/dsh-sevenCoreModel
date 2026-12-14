@@ -10,7 +10,60 @@ This is not another "LLM wired to a chat app" framework. It gives the model an i
 a memory that forgets, a circadian rhythm, and two hands (QQ + Bilibili) — and it makes
 all of those things **interact**, so behaviour changes with state instead of being executed.
 
-Current release: **2.2.1**.
+Current release: **2.2.2**.
+
+## What's new in 2.2.2 — Maintenance: inbox keys, 04:00 rotation, archive dedupe, config drift
+
+A maintenance release for the edges that show up after a few days of running. No new features; the
+release notes from 2.2.0/2.2.1 stay as written.
+
+- **Inbox dedupe keys include the conversation.** The memory inbox hash was `date|senderId|text|mediaKey`,
+  so the same person saying the same thing in two different groups (or in a DM and a group) on the same
+  day could be swallowed as a duplicate. The key now includes the conversation/group id and
+  `findDuplicate` compares it too; old keys are still matched as a fallback, so existing inbox rows are
+  neither re-deduplicated nor re-written. Same-session duplicates still collapse. (`src/memory-card.js`;
+  `test-memory-card` 46/46.)
+- **04:00 rotation cleans up after the old session.** `rotateSessionContext` now does what `retireSession`
+  already did: unsubscribes the old session's events (`api.events.forget`), disarms the pending wake lease,
+  clears per-key caches/last-send/active-wait/rate-limit timestamps and old model/tool ledgers, and cancels
+  that key's pending/queued prompt work — while keeping the wake config, memory and agent token (a
+  rotation is not a retirement). A session that is busy at 04:00 is no longer skipped for the whole day:
+  idle sessions rotate first, busy keys are stored as `pending` in `state/session-rotate.json` and retried
+  on the 5-minute heartbeat until they clear; a real mode/owner change still retires. (`src/bridge.js`.)
+- **Full-archive duplicates stop recurring.** `memory-full-dedupe.mjs` is the dry-run-by-default tool for
+  the append-only full archive (exact classification of same-id rows, `evictedAt` twins, double
+  `archivedAt`, identical rows and content conflicts; `--apply --yes` backs up, writes a manifest and can
+  `--rollback`; refuses to overwrite if the file changed since the backup). On the reference archive the
+  one-off pass took 19,129 rows → 18,271 with 0 duplicate rows; the bridge side now refuses to append a
+  second `evictedAt` copy when the victim already carries `fullArchivedAt` (throttled log, unarchived
+  victims still append). (`scripts/memory-full-dedupe.mjs`, `src/bridge.js`; `test-memory-full-dedupe` 3/3,
+  `test-issue-regressions`.)
+- **Config drift and log rotation.** `config.example.json` is now the key-complete template
+  (1,019 lines on the reference tree; 1,016 here after public defaults); `scripts/config-drift.mjs`
+  compares live `config.json` against it read-only, reports missing/extra/changed keys plus sensitive
+  leaks, masks credential values and always exits 0 (`--json` for machines). **`config.json` is the
+  source of truth — the example is a template**; do not copy the template over live. `shadow-runner.sh`
+  and `recent-events.mjs` now rotate their append-only logs when they exceed 5 MB (one backup kept), so a
+  long-running install no longer grows a 10 MB+ log. (`scripts/config-drift.mjs`,
+  `scripts/test-config-drift.mjs` 7/7, `scripts/test-log-rotation.mjs` 5/5.)
+- **Content audit looks at both cards.** `content-audit.mjs` now checks the group prompt as well as the
+  private one: section counts, recap counts/ratio, blank lines, and whether the group card contains
+  private-recap lines; thresholds only flag real problems (a normal 8 recaps / 8 sections card is clean),
+  and the existing `summaryLine` stays compatible. On the reference deployment the run reported one
+  pre-existing short experience impression and no new findings. `injection-audit.mjs` no longer treats
+  the known 8-recap trim as a silent truncation (comparison is against the trimmed card), and its
+  persona-candidate fallback follows the same list as the bridge.
+- **Docs reconciled.** `docs/guides/DATA-AND-CONFIG.md` (template line/key counts, `role.maxInjectChars`
+  7200, tool-switch counts, config-drift usage), `MEMORY_CARD.md` (`autoCompact` only when
+  `maxChars > 0`; `maxChars = 0` only warns), `MODULE-BRIDGE.md`, `MODULE-CORE-A.md`, `UI-AND-CONSOLE.md`,
+  `ARCHITECTURE.md`, `BOUNDARIES.md`, `AGENT-TOOLS-AND-PRESETS.md` (68 `qq_*` tools, 5 web-search tools),
+  `SECURITY_BASELINE.md`, `docs/README.md` and the older guides now carry dated historical/snapshot notes
+  and up-to-date numbers; dead internal links were removed or converted to code paths. `surfcore/docs`
+  broken internal links drop from 45 (2.1 tree) to 25, with no new links broken.
+
+Upgrade: **2.2.1 → 2.2.2** (drop-in, no config or data migration). `config.example.json` grew new
+keys; run `node scripts/config-drift.mjs` against your live file if you want the diff. Full notes:
+[docs/RELEASE-NOTES.md](docs/RELEASE-NOTES.md).
 
 ## What's new in 2.2.1 — Hotfix for the room-aware topic directory and the preset window
 

@@ -2,6 +2,7 @@
 // 覆盖：重要度评分 / 主人锚点 / QQ inbox / B站摄取 / 清晰度衰减 / 压缩 / 容量告警 / 隐私边界。
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1349,4 +1350,178 @@ test('task-9：插件维护只在 daily decay 到期时备份（卡+full-stats �
   assert.deepEqual(out.after0417, { card: 1, fullStats: 1 }, '当天已衰减过，不应再备份');
   assert.deepEqual(out.afterForce, { card: 2, fullStats: 2 }, '显式 forceDecay 仍应各备份一次');
   assert.equal(out.lastDecayDate, '2026-12-14', 'daily decay 应已执行并更新 lastDecayDate');
+});
+
+// ── 2026-12-15（task-23）：inbox 会话去重键 + content-audit 群 prompt/回顾体检 ─────
+
+test('task-23：inbox 去重键带会话 —— 同文跨群/私聊都保留，同会话仍去重；旧 key/旧记录兼容', () => {
+  const baseAt = '2026-10-20T20:00:00+08:00';
+  const row = (over = {}) => JSON.stringify({
+    at: baseAt, kind: 'group', sender: '管理员', senderId: '1000000001', groupId: '1000000004',
+    isOwner: true, direct: true, conversationKey: 'group:1000000004', text: '奈何共军有英仙', ...over,
+  });
+  const card = createEmptyCard(NOW);
+  const first = ingestInboxLines(card, [
+    row(),
+    row({ at: '2026-10-20T20:01:00+08:00', groupId: '1000000002', conversationKey: 'group:1000000002' }),
+    row({ at: '2026-10-20T20:02:00+08:00', kind: 'private', private: true, groupId: '', conversationKey: 'private:1000000001' }),
+  ], CFG, NOW);
+  assert.equal(first.added, 3, '同人同日同文在群 A / 群 B / 私聊应各保留一条');
+  const hits = card.records.filter((r) => r.text === '奈何共军有英仙');
+  assert.equal(hits.length, 3);
+  assert.deepEqual(hits.map((r) => r.conversationKey).sort(), ['group:1000000002', 'group:1000000004', 'private:1000000001']);
+  // 新行只写新 key，不写旧 key（否则下一条跨会话同文会被旧 key 回退挡住）
+  const legacyBase = crypto.createHash('sha1').update('2026-10-20|1000000001|奈何共军有英仙').digest('hex').slice(0, 20);
+  assert.ok(!card.meta.inboxSeen.includes(legacyBase), '新摄入不应再写旧口径 key');
+
+  // 同会话重复（同一天、不同时间）→ 仍去重
+  const sameConv = ingestInboxLines(card, [row({ at: '2026-10-20T20:05:00+08:00' })], CFG, NOW);
+  assert.equal(sameConv.added, 0, '同一会话同文仍应去重');
+  // 同会话同文但 senderId 不同 → inbox key 不同，由 findDuplicate 兜底（同会话仍去重）
+  const sameConvDiffSender = ingestInboxLines(card, [row({ at: '2026-10-20T20:06:00+08:00', senderId: '999' })], CFG, NOW);
+  assert.equal(sameConvDiffSender.added, 0, 'findDuplicate 应同步按会话去重');
+  assert.equal(card.records.filter((r) => r.text === '奈何共军有英仙').length, 3);
+
+  // findDuplicate 直接跨会话/同会话回归
+  const card2 = createEmptyCard(NOW);
+  const add = (conv, offset) => addMemoryRecord(card2, {
+    source: 'qq-owner', text: 'findDuplicate同文', isOwner: true, private: true, direct: true,
+    conversationKey: conv, createdAt: NOW + offset, lastSeenAt: NOW + offset,
+  }, CFG, NOW).added;
+  assert.equal(add('private:1000000001', 0), true);
+  assert.equal(add('group:1000000004', 1000), true, 'findDuplicate 不应合并跨群/私聊同文');
+  assert.equal(add('group:1000000004', 2000), false, 'findDuplicate 同会话仍去重');
+  assert.equal(card2.records.length, 2);
+
+  // 旧 key 兼容：历史 seen 只有旧 key 时，旧 inbox 行不能再写一遍；命中后补记新 key
+  const legacyKey = crypto.createHash('sha1').update('2026-10-20|1000000001|旧消息').digest('hex').slice(0, 20);
+  const card3 = createEmptyCard(NOW);
+  card3.meta.inboxSeen = [legacyKey];
+  const oldRow = JSON.stringify({
+    at: baseAt, kind: 'group', sender: '管理员', senderId: '1000000001', groupId: '1000000004',
+    isOwner: true, direct: true, conversationKey: 'group:1000000004', text: '旧消息',
+  });
+  const legacy = ingestInboxLines(card3, [oldRow], CFG, NOW);
+  assert.equal(legacy.added, 0, '旧 key 已摄入的 inbox 行不能重复写');
+  assert.equal(card3.records.length, 0);
+  const newKey = crypto.createHash('sha1').update('2026-10-20|1000000001|旧消息|group:1000000004|1000000004').digest('hex').slice(0, 20);
+  assert.ok(card3.meta.inboxSeen.includes(newKey), '旧键命中后应补记新 key，旧 key 轮出后仍可命中');
+
+  // conversationKey 缺失时，groupId 仍参与会话区分（不能因为没 conv 就跨群吞掉）
+  const card5 = createEmptyCard(NOW);
+  const gRow = (gid, at) => JSON.stringify({
+    at, kind: 'group', sender: '甲', senderId: '2', groupId: gid, isOwner: false,
+    conversationKey: '', text: '只有groupId的同文',
+  });
+  const gRes = ingestInboxLines(card5, [
+    gRow('111', '2026-10-20T20:00:00+08:00'),
+    gRow('222', '2026-10-20T20:01:00+08:00'),
+  ], CFG, NOW);
+  assert.equal(gRes.added, 2, 'conversationKey 缺失时 groupId 仍应区分会话');
+  assert.equal(card5.records.filter((r) => r.text === '只有groupId的同文').length, 2);
+
+  // 旧记录缺 conversationKey → 维持旧口径去重（避免换键后把旧事实再写一遍）
+  const card4 = createEmptyCard(NOW);
+  assert.equal(addMemoryRecord(card4, {
+    source: 'qq-owner', text: '旧记录同文', isOwner: true, private: true, direct: true,
+    createdAt: NOW, lastSeenAt: NOW,
+  }, CFG, NOW).added, true);
+  assert.equal(addMemoryRecord(card4, {
+    source: 'qq-owner', text: '旧记录同文', isOwner: true, private: true, direct: true,
+    conversationKey: 'private:1000000001', createdAt: NOW + 1000, lastSeenAt: NOW + 1000,
+  }, CFG, NOW).added, false, '旧记录缺会话键时仍按旧口径去重');
+  assert.equal(card4.records.length, 1);
+});
+
+test('task-23：content-audit 扩到群版 prompt；正常 8 条/8 板块不误报，旧事故形态能报出', () => {
+  const auditPath = fileURLToPath(new URL('../scripts/content-audit.mjs', import.meta.url));
+  const buildPrompt = (kind, { blankBetweenRecaps = false } = {}) => {
+    const isGroup = kind === 'group';
+    const sections = isGroup
+      ? ['永远不会忘的', '最近回顾', '最初的日子（和主人）', '和主人（管理员）的记忆', '最近记得的', 'QQ 与群里的记忆', '正在模糊的事']
+      : ['初次相遇（和主人）', '永远不会忘的', '最近回顾', '最初的日子（和主人）', '和主人（管理员）的记忆', '最近记得的', 'QQ 与群里的记忆', '正在模糊的事'];
+    const out = ['【记忆卡 · 你自己的记忆】', ''];
+    for (const sec of sections) {
+      out.push(`## ${sec}`);
+      if (sec === '最近回顾') {
+        for (let i = 0; i < 8; i += 1) {
+          const mark = isGroup ? '群 1000000002' : '私聊';
+          out.push(`- 2026-12-${String(14 - i).padStart(2, '0')} [清楚] 【最近回顾 · ${mark}】普通回顾第 ${i} 条`);
+          if (blankBetweenRecaps && i === 0) out.push('');
+        }
+      } else {
+        out.push(`- 2026-12-14 [清楚] ${sec}普通记忆内容`);
+        out.push(`- 2026-12-13 [清楚] ${sec}另一条普通记忆`);
+      }
+      out.push('');
+    }
+    return `${out.join('\n')}`;
+  };
+  const runAudit = ({ privatePrompt, groupPrompt }) => {
+    const root = tempDir();
+    const state = path.join(root, 'state');
+    fs.mkdirSync(state, { recursive: true });
+    const rulesFile = path.join(root, '规则.md');
+    fs.writeFileSync(rulesFile, '# 测试规则\n\n## 前言\n');
+    fs.writeFileSync(path.join(state, 'rules-meta.json'), JSON.stringify({ rules: [] }));
+    fs.writeFileSync(path.join(state, 'learn-ledger.json'), JSON.stringify({ items: {} }));
+    fs.writeFileSync(path.join(state, 'teachings.json'), JSON.stringify({ items: [] }));
+    fs.writeFileSync(path.join(state, 'pending-rules.json'), JSON.stringify({ items: [] }));
+    const pFile = path.join(root, 'memory-card-prompt-qq.md');
+    const gFile = path.join(root, 'memory-card-prompt-qq-group.md');
+    fs.writeFileSync(pFile, privatePrompt);
+    if (groupPrompt !== null && groupPrompt !== undefined) fs.writeFileSync(gFile, groupPrompt);
+    const res = spawnSync(process.execPath, [auditPath, '--json'], {
+      encoding: 'utf8', timeout: 60 * 1000,
+      env: {
+        ...process.env,
+        CONTENT_AUDIT_STATE_DIR: state,
+        CONTENT_AUDIT_RULES_FILE: rulesFile,
+        CONTENT_AUDIT_CARD_PROMPT: pFile,
+        CONTENT_AUDIT_CARD_PROMPT_GROUP: gFile,
+      },
+    });
+    assert.equal(res.status, 0, `content-audit 失败：${res.stderr || res.stdout}`);
+    return JSON.parse(String(res.stdout || '{}'));
+  };
+  const memoryOf = (report) => report.cores.find((c) => c.core === 'memory');
+
+  // 正常形态：私聊 8 板块/8 回顾、群版 7 板块/8 回顾、无空行/无私聊回顾 → memory 0 误报
+  const normal = runAudit({ privatePrompt: buildPrompt('private'), groupPrompt: buildPrompt('group') });
+  const nm = memoryOf(normal);
+  assert.equal(nm.issueCount, 0, `正常 prompt 不应误报：${JSON.stringify(nm.issues)}`);
+  assert.equal(nm.info.sections, 8);
+  assert.equal(nm.info.recapLines, 8);
+  assert.equal(nm.info.blankLinesBetweenBullets, 0);
+  assert.equal(nm.info.group.sections, 7);
+  assert.equal(nm.info.group.recapLines, 8);
+  assert.equal(nm.info.group.privateRecapLines, 0);
+  assert.equal(normal.summaryLine, 'content-audit: 0 issues (rules 0 / exp 0 / teaching 0 / memory 0)');
+
+  // 缺失群版 prompt：不新增误报（info.group.exists=false）
+  const noGroup = runAudit({ privatePrompt: buildPrompt('private'), groupPrompt: null });
+  assert.equal(memoryOf(noGroup).issueCount, 0);
+  assert.equal(memoryOf(noGroup).info.group.exists, false);
+
+  // 旧事故形态：私聊回顾行间空行（null 行痕迹）；群版 2 板块/17 条回顾/30%+ 占比 + 混入 1 条私聊回顾
+  const privateBad = buildPrompt('private', { blankBetweenRecaps: true });
+  const groupBadLines = ['【记忆卡 · 你自己的记忆】', '', '## 永远不会忘的', '- 2026-12-14 [清晰] 锚点记忆', '', '## 最近回顾'];
+  for (let i = 0; i < 17; i += 1) {
+    const mark = i === 0 ? '私聊' : '群 1000000002';
+    groupBadLines.push(`- 2026-12-14 [清楚] 【最近回顾 · ${mark}】2026-12-13~2026-12-14 回顾第 ${i} 条，内容很长很长很长很长很长很长很长很长很长很长很长很长很长`);
+  }
+  const bad = runAudit({ privatePrompt: privateBad, groupPrompt: `${groupBadLines.join('\n')}\n` });
+  const bm = memoryOf(bad);
+  const types = bm.issues.map((i) => i.type).sort();
+  assert.deepEqual(types, [
+    'memory_group_private_recap', 'memory_prompt_blank_lines', 'memory_prompt_sections_low', 'memory_recap_bloat',
+  ], `应报出 4 类真问题，实际：${JSON.stringify(bm.issues)}`);
+  assert.equal(bm.issues.find((i) => i.type === 'memory_prompt_blank_lines').view, 'private');
+  assert.equal(bm.issues.find((i) => i.type === 'memory_prompt_blank_lines').blankLinesBetweenBullets, 1);
+  assert.equal(bm.issues.find((i) => i.type === 'memory_recap_bloat').view, 'group');
+  assert.equal(bm.issues.find((i) => i.type === 'memory_prompt_sections_low').sections, 2);
+  assert.equal(bm.issues.find((i) => i.type === 'memory_group_private_recap').count, 1);
+  assert.match(bad.summaryLine, /^content-audit: 4 issues \(rules 0 \/ exp 0 \/ teaching 0 \/ memory 4\)$/);
+  // 正常 8 条/8 板块的私聊不应因为“回顾存在”被误报 bloat
+  assert.ok(!bm.issues.some((i) => i.type === 'memory_recap_bloat' && i.view === 'private'));
 });

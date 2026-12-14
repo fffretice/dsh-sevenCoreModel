@@ -1628,6 +1628,25 @@ function makeRecord(input, config, now) {
   };
 }
 
+function conversationKeyOfRecord(record = {}) {
+  const conv = String(record?.conversationKey ?? '').trim();
+  if (conv) return conv;
+  const gid = String(record?.groupId ?? '').trim();
+  return gid ? `group:${gid}` : '';
+}
+
+/**
+ * findDuplicate 的会话比较（2026-12-15 task-23）。
+ * 两边都有会话键时必须相同；任意一边缺会话键（旧记录/旧数据）保持旧口径视为可比，
+ * 避免换键后把老记录再写一遍。这样同人同日同文跨群/私聊不再被合并，同会话内仍去重。
+ */
+function sameConversationForDuplicate(a = {}, b = {}) {
+  const ca = conversationKeyOfRecord(a);
+  const cb = conversationKeyOfRecord(b);
+  if (!ca || !cb) return true;
+  return ca === cb;
+}
+
 function findDuplicate(card, record) {
   if (record.sourceId) {
     const same = card.records.find((item) => item.sourceId && item.sourceId === record.sourceId);
@@ -1641,6 +1660,8 @@ function findDuplicate(card, record) {
     if (item.speaker !== record.speaker) return false;
     if (item.text !== record.text) return false;
     if (Math.abs(timeOf(item.createdAt, created) - created) > windowMs) return false;
+    // 2026-12-15（task-23）：同人同日同文跨群/私聊是两件事；会话键同步比较。
+    if (!sameConversationForDuplicate(item, record)) return false;
     // 2026-11-22（PM3 fix P0-2）：文本相同不等于同一件事——同一个人同一天连发 3 张纯图，
     // text 都是 `[图片]`，只按 source/speaker/text 去重会把 3 张塌成 1 条（P0-2 修好 ingest
     // 后仍会丢 2 张）。两边都带 media 时再比一次媒体指纹；没有 media 的老路径不加任何条件，
@@ -1796,9 +1817,23 @@ export function ingestInboxLines(card, lines, config = {}, now = Date.now()) {
     // 2026-11-22（PM3 fix P0-2）：去重键带上媒体指纹。同一人同一天连发多张纯图时
     // text 都是 `[图片]`，不带指纹只会记住每天第一张。没有 media 的行不加这一段，
     // 去重键与旧口径逐字一致（inboxSeen 里已有的老 key 不失效）。
+    // 2026-12-15（task-23）：去重键再加会话（conversationKey + groupId）。旧键只有
+    // 日期|发送人|正文|媒体，同人同日同文在「群 A → 群 B / 私聊」会被吞；新键按会话区分。
     const mediaKey = itemMedia.length ? `|${mediaFingerprint(itemMedia)}` : '';
-    const inboxKey = hash(`${dateOnly(at)}|${item.senderId ?? ''}|${text}${mediaKey}`, 20);
+    const baseKey = `${dateOnly(at)}|${item.senderId ?? ''}|${text}${mediaKey}`;
+    const legacyInboxKey = hash(baseKey, 20);
+    const itemGroupId = String(item.groupId ?? '').trim();
+    const itemConv = String(item.conversationKey ?? '').trim()
+      || (itemGroupId ? `group:${itemGroupId}` : (item.private === true || item.kind === 'private' ? 'private' : ''));
+    const inboxKey = hash(`${baseKey}|${itemConv}|${itemGroupId}`, 20);
     if (seen.has(inboxKey)) continue;
+    // 旧 key 兼容：历史版本已摄入的行（只留了旧 key）不能再写一遍；这里回退匹配旧 key，
+    // 并补记新 key（旧 key 轮出后仍能命中）。新行只写新 key、不写旧 key，这样跨群/私聊同文
+    // 的新消息不会互相污染；只有「旧 key 仍在 5000 窗口内且同日同人同文」的存量边缘场景会走旧键。
+    if (seen.has(legacyInboxKey)) {
+      seen.add(inboxKey);
+      continue;
+    }
     seen.add(inboxKey);
 
     // 2026-11-06：记忆整理写进来的「回顾」条目。走同一条摄入链路，

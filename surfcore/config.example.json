@@ -10,7 +10,7 @@
     "allowRemote": false
   },
   "role": {
-    "maxInjectChars": 6000
+    "maxInjectChars": 7200
   },
   "biliBridge": {
     "enabled": true,
@@ -132,7 +132,14 @@
     "injectMax": 8,
     "learnerPreset": "qq-chat",
     "workspaceTitle": "QQ 黑话学习",
-    "autoResearch": true
+    "autoResearch": true,
+    "loop": {
+      "mode": "on",
+      "injectUseMax": 6,
+      "injectUnderstandMax": 3,
+      "injectMaxChars": 1200
+    },
+    "injectUnderstandMax": 18
   },
   "social": {
     "enabled": true,
@@ -209,7 +216,10 @@
       "historySearch": true,
       "historyResearch": true,
       "sendVoice": false,
-      "recall": true
+      "recall": true,
+      "sendImage": true,
+      "sendScreenshot": true,
+      "readGroupHistory": true
     },
     "recall": {
       "enabled": true,
@@ -238,7 +248,8 @@
       "maxWakePerMinute": 1,
       "maxWakePerHour": 12,
       "noActionLimit": 3,
-      "maxWakeConfigReminders": 2
+      "maxWakeConfigReminders": 2,
+      "replyCheckSurviveMs": 600000
     },
     "closure": {
       "enabled": true,
@@ -246,7 +257,8 @@
       "requireNoOpenQuestion": true,
       "promptInWake": true,
       "maxSummaryChars": 160,
-      "maxNextOpeningChars": 120
+      "maxNextOpeningChars": 120,
+      "groupCooldownMs": 0
     },
     "send": {
       "burstEnabled": true,
@@ -271,7 +283,9 @@
       "minWakeGapMs": 120000,
       "directBypassGap": true,
       "maxOutboundPerTurn": 8,
-      "maxDailyCostCNY": 8
+      "maxDailyCostCNY": 8,
+      "groupWakesPerDay": {},
+      "groupHourlyWakes": {}
     },
     "wait": {
       "defaultMs": 30000,
@@ -295,7 +309,8 @@
         "maxPerMinute": 2,
         "maxPerHour": 10,
         "maxRemarkChars": 20
-      }
+      },
+      "autoAppend": true
     },
     "voice": {
       "enabled": false,
@@ -319,12 +334,21 @@
         "endpoints": {
           "local": "http://127.0.0.1:8765",
           "cloud": "http://127.0.0.1:8767"
-        }
+        },
+        "provider": "voxd"
       },
       "trigger": {
         "who": "owner",
         "groups": [],
         "members": []
+      },
+      "opportunity": {
+        "enabled": true,
+        "maxGlobalPerDay": 2,
+        "maxGroupPerDay": 1,
+        "maxGroupPer3Days": 1,
+        "sameScenePerDay": 1,
+        "allowGroups": []
       }
     },
     "proactive": {
@@ -372,6 +396,90 @@
       "maxBytes": 8388608,
       "maxPixels": 64000000,
       "maxCount": 5
+    },
+    "rulesGate": {
+      "enabled": true
+    },
+    "quietHours": {
+      "enabled": true,
+      "start": 1,
+      "end": 7,
+      "allow": [
+        "atMention"
+      ],
+      "note": "群里这个时段只留直接叫她（默认只 @）；私聊、日记/叙事不受影响。时段和白名单可改。"
+    },
+    "moodPatience": {
+      "mode": "shadow",
+      "groups": {
+        "main": {
+          "baseTarget": 0.76,
+          "idleTarget": 0.72,
+          "revertRatePerH": 0.3,
+          "drainWeight": 0.1,
+          "cooldownMs": 180000,
+          "trigger": "extended",
+          "pushBaseline": 0.78
+        },
+        "flip": {
+          "baseTarget": 0.72,
+          "idleTarget": 0.8,
+          "revertRatePerH": 0.3,
+          "softcap": 0.85,
+          "capRatePerH": 0.4,
+          "hardPush": true,
+          "drainWeight": 0.1,
+          "cooldownMs": 180000,
+          "globalCooldownMs": 300000,
+          "trigger": "gated",
+          "pushBaseline": 0.78
+        }
+      }
+    },
+    "bracketStyle": {
+      "mode": "off",
+      "windowSentences": 20,
+      "rateThreshold": 0.6,
+      "consecutive": 3,
+      "cooldownMs": 10800000
+    },
+    "recentEvents": {
+      "firstTurn": {
+        "mode": "inject",
+        "maxChars": 120
+      }
+    },
+    "draw": {
+      "enabled": true,
+      "dailyLimit": 3,
+      "comfyUrl": "http://127.0.0.1:8188",
+      "checkpoint": "sdxl-anime.safetensors",
+      "size": "832x832",
+      "selfPrompt": "1girl, solo, upper body, anime style, soft lighting",
+      "img2imgDenoise": 0.55,
+      "exitAfterDraw": true
+    },
+    "ownerCallName": "管理员",
+    "groupAliases": {},
+    "diary": {
+      "time": "23:30"
+    },
+    "groupInterests": {},
+    "selfTime": {
+      "enabled": true,
+      "intervalMin": 75,
+      "maxPerDay": 3,
+      "quietMin": 20,
+      "minEnergy": 0.35
+    },
+    "room": {
+      "enabled": true,
+      "_note": "房间（3D 小房间）总开关；enabled=false 关掉房间页与相关注入"
+    },
+    "groupSilence": {
+      "enabled": false,
+      "note": "群聊静音：enabled=true 且 groups=[] 时会静音所有群；只想静音指定群请填 groups；要全部开放请保持 enabled=false",
+      "groups": []
     }
   },
   "webSearch": {
@@ -383,7 +491,13 @@
     "maxUses": 5,
     "maxTokens": 4096,
     "maxResults": 8,
-    "timeoutMs": 35000
+    "timeoutMs": 35000,
+    "pricing": {
+      "inputPerM": 1,
+      "cacheReadPerM": 0.2,
+      "outputPerM": 2,
+      "perSearch": 0.01
+    }
   },
   "purpose": {
     "enabled": true,
@@ -402,7 +516,8 @@
     "retryMs": 900000,
     "maxAttempts": 3,
     "maxCandidates": 6,
-    "promptMaxChars": 16000
+    "promptMaxChars": 16000,
+    "_note": "2026-10-30：保留 purpose（实测能投递且会引发她自主浏览）；与 drive 共享「上次主动」时间戳，避免重复打扰"
   },
   "greetings": {
     "enabled": false,
@@ -659,7 +774,10 @@
         "retentionDays": 60
       },
       "textObservations": {
-        "enabled": false
+        "enabled": false,
+        "judge": {
+          "dailyCallCap": 120
+        }
       },
       "concepts": {
         "enabled": true,
@@ -810,5 +928,89 @@
     "concurrency": 4,
     "batchSize": 8,
     "_note": "2026-12-01 P2：候选池每日后台分诊（04:05 后跑一轮，每轮最多 40 条）。autoEnabled=false 或 killSwitch=true 关闭；失败静默重试 retryLimit 次。只写 state（rule-inbox/culture/lessons + pending-triage.json），不重启、不发消息。"
+  },
+  "bili": {
+    "_note": "B站「完整观看」后台管线（插件 bili_watch fullwatch）。enabled=false 时命令直接返回「没开这个功能」；captionBatch 默认 6（实测 12 张一批本地视觉会退化）；summarizer.enabled=false 则只存英文画面描述，不编中文。",
+    "fullwatch": {
+      "enabled": true,
+      "segmentSec": 120,
+      "framesPerSegment": 24,
+      "captionBatch": 6,
+      "maxConcurrent": 1,
+      "keepVideo": false,
+      "notify": true,
+      "visionTimeoutMs": 90000,
+      "downloadTimeoutMs": 600000,
+      "ffmpegTimeoutMs": 120000,
+      "summarizer": {
+        "enabled": true,
+        "provider": "deepseek",
+        "baseUrl": "https://api.deepseek.com",
+        "model": "deepseek-flash",
+        "maxTokens": 400,
+        "timeoutMs": 45000,
+        "taskTokenCap": 300000
+      }
+    }
+  },
+  "assistant": {
+    "directInstructionsEnabled": false,
+    "_note": "2026-10-30 暂时关闭【助手指令】：消息会被完全忽略（不入库、不唤醒、不回复）"
+  },
+  "causalCore": {
+    "enabled": true,
+    "_note": "因果核心：行动→结果→归因；设 enabled=false 即整条路径停掉"
+  },
+  "narrative": {
+    "enabled": true,
+    "at": "23:50",
+    "_note": "叙事核心 L3：一天一条，睡前写；enabled=false 即整条路径停掉"
+  },
+  "style": {
+    "enabled": true,
+    "_note": "风格层：句子过长/爱列点/从不提问时提醒一句；enabled=false 关掉"
+  },
+  "vision": {
+    "autoCaption": {
+      "enabled": true,
+      "maxPerWake": 3,
+      "maxCharsPerCaption": 220,
+      "timeoutMs": 8000,
+      "wakeBudgetMs": 2500,
+      "queueMax": 200
+    },
+    "_note": "视觉感知层（不是她的工具调用）：图片到达即由本地视觉服务自动看，醒来把画面信息注入唤醒 prompt。endpoint 缺省 8768（旧 SmolVLM2 500M），当前生产 8769（Qwen3-VL-2B）；autoCaption.enabled=false 整条关掉",
+    "endpoint": "http://127.0.0.1:8769"
+  },
+  "hearing": {
+    "autoTranscribe": {
+      "enabled": true,
+      "maxPerWake": 2,
+      "maxCharsPerWake": 400,
+      "maxAudioSeconds": 60,
+      "timeoutMs": 60000
+    },
+    "_note": "听觉感知层（不是她的工具调用）：语音到达即本地 whisper.cpp 转写，醒来把听到的内容注入唤醒 prompt。autoTranscribe.enabled=false 整条关掉"
+  },
+  "perception": {
+    "timeGap": {
+      "enabled": true
+    },
+    "ailments": {
+      "enabled": true
+    },
+    "environmentTimeline": {
+      "enabled": true,
+      "maxEvents": 8,
+      "stateHeader": {
+        "enabled": true
+      }
+    },
+    "_note": "底层感知：timeGap=醒来注入一行时间差（只读）；ailments=发送失败下一轮唤醒提醒一次；environmentTimeline=唤醒 prompt 开头注入环境时间线（最近 N 条消息的时间/身份/摘要，只读 recentMessages，无网络请求）；stateHeader=时间线顶部状态头；enabled=false 分别关掉对应块"
+  },
+  "memoryCard": {
+    "maxRecords": 5000,
+    "warnChars": 350000,
+    "attributionMode": "enforce"
   }
 }

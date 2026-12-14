@@ -5889,9 +5889,26 @@ async function main() {
     log(`[主题] 启动重建失败：${String(e?.message ?? e).slice(0, 80)}`);
   }
   // 热卡满了以后被淘汰的记录推进归档，不直接丢掉（2026-11-06 管理员选的 A 方案）
+  // 2026-12-15（task-27）：全量归档去重（19,129→18,271；115 条 evicted 双胞胎都来自已归档记录）防复发：
+  // victim.fullArchivedAt 非空 = 这条已经在 memory-card-full.jsonl 里（维护器 archiveDecayedToFull 打过标），
+  // 淘汰时不再重复 append；未归档的 victim 仍照常追加（不丢）。跳过日志 60s 节流，避免满卡淘汰时刷屏。
+  const EVICT_ARCHIVED_SKIP_LOG_MS = 60 * 1000;
+  let evictArchivedSkipLogAt = 0;
+  let evictArchivedSkipCount = 0;
   setMemoryEvictHook((victim) => {
     try {
       if (!victim || !victim.id) return;
+      const fullArchivedAt = String(victim.fullArchivedAt || '').trim();
+      if (fullArchivedAt) {
+        evictArchivedSkipCount += 1;
+        const now = Date.now();
+        if (now - evictArchivedSkipLogAt >= EVICT_ARCHIVED_SKIP_LOG_MS) {
+          log(`[记忆归档] 跳过已归档淘汰记录的重复追加：${evictArchivedSkipCount} 条（最近 id=${String(victim.id).slice(0, 40)}，fullArchivedAt=${fullArchivedAt.slice(0, 40)}）；未归档淘汰记录仍照常追加`);
+          evictArchivedSkipLogAt = now;
+          evictArchivedSkipCount = 0;
+        }
+        return;
+      }
       const line = JSON.stringify({ ...victim, evictedAt: new Date().toISOString() });
       fs.appendFileSync(MEMORY_CARD_PATHS.fullJsonl, `${line}\n`, 'utf8');
     } catch {}
@@ -22248,6 +22265,16 @@ h1{font-size:18px;margin:0 0 4px;color:#f2f4f8}p.sub{color:#8b93a3;font-size:12p
     sessionEpoch++;
     delete state.sessions[key];
     delete state.sessionPolicies[key];
+    // 2026-12-15（task-24）：对齐 retireSession，补上审查指出的三处清理（旧事件订阅 / 挂起唤醒租约 /
+    // 按 key 记账缓存），并顺手清旧会话模型账本。旧会话在 DSH 侧已停并归档，但事件订阅、30 分钟唤醒租约、
+    // lastSendFailed/activeWaits/限流时间戳、sessionModels 若不清，会跟着 key 串到新会话；
+    // 重连时还会为旧会话重开 follow 流并重发历史快照。
+    // 注意：这里不能直接调 retireSession —— 换代要保留唤醒配置/记忆/agentToken（retire 会轮换 token、清 bootstrapSent）。
+    forgetConversationCaches(key);
+    // 退订失败不能挡住后面的 stopSessionWork/archiveSession（否则旧会话会在 DSH 侧继续跑）。
+    try { api.events.forget?.(oldSessionId); } catch (error) { log(`⚠️ [会话换代] 退订旧会话事件失败 ${key}：${error?.message ?? error}`); }
+    disarmPendingWakeLease(key);
+    sessionModels.delete(oldSessionId);
     modelAppliedSessions.delete(oldSessionId);
     reverse.delete(oldSessionId);
     collectors.delete(oldSessionId);
@@ -22300,9 +22327,12 @@ h1{font-size:18px;margin:0 0 4px;color:#f2f4f8}p.sub{color:#8b93a3;font-size:12p
     return { ok: true, key, oldSessionId, reason };
   }
 
-  async function rotateAllSessions(reason = 'daily') {
+  async function rotateAllSessions(reason = 'daily', keysArg = null) {
+    const targets = Array.isArray(keysArg)
+      ? keysArg.filter((k) => state.sessions[k])
+      : Object.keys(state.sessions);
     const results = [];
-    for (const key of Object.keys(state.sessions)) {
+    for (const key of targets) {
       try { results.push(await rotateSessionContext(key, { reason })); }
       catch (error) { results.push({ ok: false, key, error: String(error?.message ?? error) }); }
     }
@@ -22317,27 +22347,59 @@ h1{font-size:18px;margin:0 0 4px;color:#f2f4f8}p.sub{color:#8b93a3;font-size:12p
   function saveSessionRotate(o) {
     try { fs.writeFileSync(SESSION_ROTATE_FILE, JSON.stringify(o, null, 2)); } catch {}
   }
-  function maybeRotateSessionsDaily() {
+  function maybeRotateSessionsDaily(nowArg) {
     try {
       if (!dshReady) return;
-      const now = new Date();
+      // 2026-12-15（task-24）：nowArg 仅测试注入（真实调用不传，仍用当前时间）；跨 VM Date 用 getTime 归一。
+      const now = (() => {
+        if (nowArg && typeof nowArg.getTime === 'function') return new Date(nowArg.getTime());
+        if (typeof nowArg === 'number' && Number.isFinite(nowArg)) return new Date(nowArg);
+        return new Date();
+      })();
       if (now.getHours() < 4) return;
       const day = localDayKey(now);
       const rec = loadSessionRotate();
       // 首次启用（功能刚上线）：当天 04:00 已经过了就别立刻换——白天换代等于让她当场断片一次。
       // 先把今天记上，明天凌晨 04:00 再开始。
       if (!rec.day) {
-        saveSessionRotate({ day, at: Date.now(), bootstrapped: true });
+        saveSessionRotate({ day, at: now.getTime(), bootstrapped: true });
         log('[会话换代] 首次启用：今天 04:00 已过，先不动；明天凌晨开始每天换');
         return;
       }
-      if (rec.day === day) return;
-      saveSessionRotate({ day, at: Date.now() });
+      // 2026-12-15（task-24）：busy 会话不再「当天永久跳过」。04:00 首轮先把空闲会话换掉，
+      // busy 的记进 session-rotate.json 的 pending；之后每 5 分钟心跳只重试这批 pending，
+      // 不阻塞其它会话换代，也不会因为一个会话刚好在忙就让它一整天停在旧上下文。
+      const isBusyResult = (x) => x && x.ok === false && x.reason === 'busy';
+      const summarize = (results) => results.map((x) => `${x.key} ${x.ok ? 'ok' : (x.reason || 'fail')}`).join(' · ');
+      if (rec.day === day) {
+        const pending = (Array.isArray(rec.pending) ? rec.pending : []).filter((k) => state.sessions[k]);
+        if (!pending.length) {
+          if (Array.isArray(rec.pending) && rec.pending.length) saveSessionRotate({ ...rec, pending: [] });
+          return;
+        }
+        log(`[会话换代] 重试 04:00 时忙碌的会话（${pending.join('、')}）`);
+        return rotateAllSessions('daily-0400-retry', pending).then((r) => {
+          const stillBusy = r.results.filter(isBusyResult).map((x) => x.key);
+          saveSessionRotate({ ...rec, day, retriedAt: now.getTime(), pending: stillBusy });
+          log(`[会话换代] 重试完成：${summarize(r.results)}${stillBusy.length ? `；仍 busy 待下次心跳：${stillBusy.join('、')}` : '；pending 已清空'}`);
+          return { ...r, pending: stillBusy, retried: true };
+        }).catch((error) => {
+          log('[会话换代] 重试失败:', error?.message ?? error);
+          return { ok: false, results: [], pending, error: String(error?.message ?? error) };
+        });
+      }
+      saveSessionRotate({ day, at: now.getTime(), pending: [] });
       const keys = Object.keys(state.sessions);
       if (!keys.length) return;
-      void rotateAllSessions('daily-0400').then((r) => {
-        log(`[会话换代] 每日 04:00 完成：${r.results.map((x) => `${x.key.includes(':') ? x.key : x.key} ${x.ok ? 'ok' : (x.reason || 'fail')}`).join(' · ')}`);
-      }).catch((error) => log('[会话换代] 每日执行失败:', error?.message ?? error));
+      return rotateAllSessions('daily-0400', keys).then((r) => {
+        const pending = r.results.filter(isBusyResult).map((x) => x.key);
+        saveSessionRotate({ day, at: now.getTime(), pending });
+        log(`[会话换代] 每日 04:00 完成：${summarize(r.results)}${pending.length ? `；busy 待重试：${pending.join('、')}` : ''}`);
+        return { ...r, pending };
+      }).catch((error) => {
+        log('[会话换代] 每日执行失败:', error?.message ?? error);
+        return { ok: false, results: [], pending: [], error: String(error?.message ?? error) };
+      });
     } catch (error) {
       log('[会话换代] 检查失败:', error?.message ?? error);
     }

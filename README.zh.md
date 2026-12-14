@@ -10,7 +10,45 @@
 这不是一个聊天机器人框架。它给模型的是**身份、会遗忘的记忆、一份作息、两个平台的手**，
 以及一套让行为随状态变化的耦合机制；不是「把大模型接进 QQ」。
 
-当前版本：**2.2.1**。
+当前版本：**2.2.2**。
+
+## 2.2.2 维护版 — inbox 会话键、04:00 换代清理、全量归档去重、配置漂移
+
+一次维护版：收掉跑几天之后才会冒出来的边角问题，没有新功能；2.2.0 / 2.2.1 的说明保持原样。
+
+- **inbox 去重键带上会话。** 记忆 inbox 的去重 hash 原来是 `date|senderId|text|mediaKey`，同一个人同一天
+  在两个群（或私聊+群）说同一句话会被当重复吞掉。现在 key 含会话/群 id，`findDuplicate` 也按会话比较；
+  旧 key 仍可回退匹配（旧 inbox 既不会被重复吞、也不会重复写），同会话内仍去重。
+  （`src/memory-card.js`；`test-memory-card` 46/46。）
+- **04:00 换代把旧会话清干净。** `rotateSessionContext` 现在对齐 `retireSession`：退订旧会话事件
+  （`api.events.forget`）、解除挂起唤醒租约、清掉按 key 记的缓存/发送失败/活跃等待/限流时间戳与旧模型/
+  工具账本，并取消该 key 的待投递队列——同时保留唤醒配置、记忆与 agentToken（换代不是退役）。04:00 时
+  正忙的会话不再「当天永久跳过」：先换空闲会话，忙的记进 `state/session-rotate.json` 的 `pending`，
+  之后每 5 分钟心跳重试直到清空；真正换模式/owner 仍照常退役。（`src/bridge.js`。）
+- **全量归档重复行不再复发。** `memory-full-dedupe.mjs` 是默认 dry-run 的全量归档去重工具（精确分类同 id
+  多行、`evictedAt` 双胞胎、两次 `archivedAt`、完全同行与内容冲突；`--apply --yes` 先备份、写 manifest、
+  可 `--rollback`；文件在备份后被追加/改写会拒绝覆盖）。参考归档一次去重 19,129 行 → 18,271 行、0 重复；
+  桥接侧对带 `fullArchivedAt` 的 victim 不再重复追加 `evictedAt`（日志 60 秒节流，未归档的仍照常追加）。
+  （`scripts/memory-full-dedupe.mjs`、`src/bridge.js`；`test-memory-full-dedupe` 3/3、`test-issue-regressions`。）
+- **配置漂移与日志轮转。** `config.example.json` 补齐为键完整模板（参考树 1,019 行；本包保留公开默认后
+  1,016 行）；`scripts/config-drift.mjs` 只读对比 live `config.json` 与模板，报告缺失/多余/变更键与敏感值
+  泄漏，凭据只显示掩码、退出码恒 0（可 `--json`）。**以 `config.json` 为准，example 只是模板**，不要把模板
+  覆盖回 live。`shadow-runner.sh` 与 `recent-events.mjs` 的追加日志超过 5 MB 自动轮转（保留 1 份备份），
+  长期运行不再堆出 10 MB+ 日志。（`scripts/config-drift.mjs`、`scripts/test-config-drift.mjs` 7/7、
+  `scripts/test-log-rotation.mjs` 5/5。）
+- **内容审计同时看群版卡。** `content-audit.mjs` 现在同时读群版与私聊版 prompt：section 数、回顾条数/
+  占比、空行、群版是否混入私聊回顾；阈值只报真问题（正常的 8 条回顾 / 8 板块不误报），`summaryLine` 保持
+  兼容。参考部署实跑仍是 1 条既有经验短印象、无新增误报。`injection-audit.mjs` 不再把已知的 8 条回顾裁剪
+  误报成静默截断（按裁后卡比对），人格卡候选与桥接同一份列表。
+- **文档对账。** `DATA-AND-CONFIG.md`（模板行/键数、`role.maxInjectChars` 7200、工具开关数、config-drift
+  用法）、`MEMORY_CARD.md`（`autoCompact` 仅 `maxChars > 0` 生效；`maxChars = 0` 只告警）、
+  `MODULE-BRIDGE.md`、`MODULE-CORE-A.md`、`UI-AND-CONSOLE.md`、`ARCHITECTURE.md`、`BOUNDARIES.md`、
+  `AGENT-TOOLS-AND-PRESETS.md`（68 个 `qq_*` 工具、5 个 web-search 工具）、`SECURITY_BASELINE.md`、
+  `docs/README.md` 与旧 guides 补上带日期的历史/快照说明与最新数字；死链删除或改代码路径。`surfcore/docs`
+  内部断链从 45（2.1 树）降到 25，无新增断链。
+
+升级：**2.2.1 → 2.2.2**（直接替换，无需配置或数据迁移）。`config.example.json` 新增了键；想对照自己的
+live 配置可跑 `node scripts/config-drift.mjs`。完整说明：[docs/RELEASE-NOTES.zh.md](docs/RELEASE-NOTES.zh.md)。
 
 ## 2.2.1 热修 — 群主题目录按视图、preset 空窗不误退役
 

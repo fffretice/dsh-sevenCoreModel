@@ -13,7 +13,7 @@
 | 内容 | 身份、性格、说话风格、称呼表 | B站冲浪、QQ 聊天、和主人的互动（会模糊/遗忘） | 同样的记忆，但**永久清晰、永不遗忘** |
 | 变化 | 基本不变，只有用户要求才改 | 一直在变：新增、模糊、遗忘 | 只增不删；新记忆先进衰减卡，再归档 |
 | 注入 | 每条 QQ 消息；B站每次醒来（压缩版） | **每条 QQ 消息 / B站每次醒来（按预算裁剪）** | **不注入**；只在控制台/API 里按需查看、搜索、召回 |
-| 上限 | `role.maxInjectChars`（默认 6000 字） | `memoryCard.maxChars`（默认 0=无上限，警告 `warnChars` 默认 60000 字） | `memoryCard.fullMaxBytes`（默认 10GB；0 = 不限制，超过只告警） |
+| 上限 | `role.maxInjectChars`（模板/live 默认 7200 字；代码兜底 6000，仅字段缺省时） | `memoryCard.maxChars`（默认 0=无上限，警告 `warnChars` 默认 60000 字；本机 live 调为 350000） | `memoryCard.fullMaxBytes`（默认 10GB；0 = 不限制，超过只告警） |
 
 **平时只加载衰减记忆卡**：QQ 桥接只读当前角色的 `memory/memory-card-prompt-qq.md`，B站 调度器只读当前角色的 `memory/memory-card-prompt-bili.md`（角色系统见 [`CHARACTER_PERSONA.md`](CHARACTER_PERSONA.md)）；
 全量卡**不生成任何 prompt 文件**，所以不会被自动塞进上下文。全量卡是「以后要查/加载全量记忆」的存档层。
@@ -43,7 +43,7 @@ B站 调度器每次醒来的统一上下文 = 人设卡 + 管理员 + 身份对
   设置 → 桌宠 →「把桌宠对话写进记忆卡」可关；记忆卡总开关关掉时不写。
   桌宠记录 `platform=pet`、`scope=pet`，默认**不进 B站 注入块**；提示词里单独一段「## 桌宠（私下相处）」。
 - **插件宿主**（DSH 进程）启动 8 秒后整理一次，之后每 10 分钟一次：
-  摄取 inbox + `state/bili-memory.json` → **先归档全量卡** → 每日遗忘 → 超 100% 自动压缩 → 写输出 → 容量告警。
+  摄取 inbox + `state/bili-memory.json` → **先归档全量卡** → 每日遗忘 →（仅 `maxChars > 0` 时）超 100% 自动压缩 → 写输出 → 容量告警（`maxChars = 0` 时只按 `warnChars` 告警，**不自动压缩**）。
   「立即整理」的提示会分别报告新增 QQ / 桌宠 / B站 条数。
 - **B站 调度器** 只读 `memory-card-prompt-bili.md`（mtime 缓存），不解析 JSON，也不读全量卡。
 - 只有插件写卡，所以不存在两个进程同时改 JSON 的覆盖问题；桥接只 append。
@@ -177,7 +177,7 @@ retention = importance
 - 被再次提到会更新 `lastSeenAt` / `recallCount`，第二天可能回升一档（复习效应）。
 - 每日整理在 `dailyHour`（默认 4 点）之后的第一次 tick 执行；同一天只跑一次。
 - **补跑**：如果 DSH 关了好几天，下一次整理会按错过天数连续降档（最多 30 天），不会因为停机就停止遗忘。
-- 注意：上面「每天一档」是**每日衰减**；容量压缩（手动或满 100% 自动）会在一次操作里连续降档，直到回到目标容量。两者都遵守「不动置顶 / 主人重要记忆」。
+- 注意：上面「每天一档」是**每日衰减**；容量压缩（手动，或 `maxChars > 0` 且满 100% 自动；`maxChars = 0` 不会自动压缩）会在一次操作里连续降档，直到回到目标容量。两者都遵守「不动置顶 / 主人重要记忆」。
 
 **遗忘是删除正文**，只保留 `stats.forgotten` 计数；不会把「已忘」的内容继续喂给模型。
 
@@ -186,9 +186,10 @@ retention = importance
 ## 6. 容量与告警（80% / 90% / 100%）
 
 - **容量** = 完整 `memory-card.md` 的字符数（含标题、分区、记录行）。
-- 上限 `maxChars` 默认 **0 = 无上限**；正数只是软上限，不再限制到 100000。无上限时用 `warnChars`（默认 60000）在 80/90/100% 只告警。
-- 三档告警：`≥80%` 提醒、`≥90%` 严重、`≥100%` 已满。
-- `≥100%` 且 `autoCompact=true`：自动压缩到 90%，但**告警仍按 100% 保留**（用户仍能看到「刚满过」）。
+- 上限 `maxChars` 默认 **0 = 无上限**；正数只是软上限，不再限制到 100000。
+- **百分比与告警基准**：`maxChars > 0` 时按 `maxChars` 算；`maxChars = 0` 时按 `warnChars`（默认 60000）算。三档告警：`≥80%` 提醒、`≥90%` 严重、`≥100%` 已满。
+- **`autoCompact` 只在 `maxChars > 0` 时生效**：硬上限 `≥100%` 且 `autoCompact=true` → 自动压缩到 90%，但**告警仍按 100% 保留**（用户仍能看到「刚满过」）。
+  **默认/本机 `maxChars = 0` 时不会自动压缩**，只在 `warnChars` 的 80/90/100% 告警（代码：`memoryCardStatus` 里 `unlimited ? ratio = 0`，`maintainMemoryCard` 仅 `status.ratio >= 1 && cfg.autoCompact` 才压；`src/memory-card.js:2574-2578, 2917-2920`）。要自动压，请把 `maxChars` 设成正数，或手动点「立即压缩」/`POST {action:'compact'}`。
 - 告警出口：
   1. DSH 设置 → SurfCore：页面每 60 秒查一次，80% 以上直接弹窗（立即压缩 / 2 小时后再提醒 / 本次不再提醒）；
   2. 「记忆」页顶部永远有容量条与警告框；
@@ -232,12 +233,14 @@ retention = importance
 | `forgetAfterDays` | 60 | 不重要记忆最早可以彻底遗忘的天数 |
 | `dailyHour` | 4 | 每天几点后执行遗忘整理 |
 | `minOwnerImportance` | 65 | 达到这个值的主人记忆永不遗忘 |
-| `autoCompact` | true | 满 100% 自动压到 90% |
+| `autoCompact` | true | **仅 `maxChars > 0` 时**满 100% 自动压到 90%；`maxChars = 0` 只告警不自动压缩（见 §6） |
 | `notifyOwner` | true | 容量告警私聊管理员 |
 | `includeQqInBili` | false | B站 提示词是否带 QQ 记忆（隐私红线，默认关） |
 | `maxRecords` | 600 | 衰减卡 JSON 记录条数上限 |
 | `fullMaxBytes` | 10GB | 全量卡硬上限（按 JSONL 字节数；0 = 不限制，超过只告警） |
 | `fullMaxRecords` | 0 | 全量卡记录条数上限（0 = 不限制） |
+
+> 上表是**代码默认值**（`DEFAULT_MEMORY_CARD_CONFIG`，`src/memory-card.js`）；合体层 `~/.dsh/surfcore/config.json` 的 `memoryCard` 会覆盖它。本机 live 实测已调：`maxRecords=5000`、`warnChars=350000`、`attributionMode=enforce`、`injectMaxChars.qq=3100`。以 live 配置为准；模板/live 漂移见 `DATA-AND-CONFIG.md §1` 与 `node scripts/config-drift.mjs`。
 
 控制台「记忆」页可直接改这些字段（保存后立刻重渲染注入块）：
 - **衰减卡字数上限**在容量条下方直接输入（0 = 无上限，正数 = 软上限）；旁边是**容量警告字数**（默认 60000，0 = 不告警）；
@@ -264,7 +267,10 @@ retention = importance
 
 QQ 桥接侧还有：
 
-- 角色提示 / 二代唤醒提示（v2 `qq_get_prompt` 已不再重复返回顶层 `memoryCard`，记忆卡随 `role.hint` 按会话 key 返回）/ 旧版 `memoryCard` 字段都读同一份 `memory-card-prompt-qq*.md`。
+- 角色提示 / 二代唤醒提示 / `qq_get_prompt` 都读同一份 `memory-card-prompt-qq*.md`（按会话 key：群→群版、私聊→私聊版）：
+  - **v2（reserved2）**：`qq_get_prompt` **不再返回顶层 `memoryCard`**；记忆卡随 `role.hint` 返回（`currentRoleHintV2(key)` → `roleHintForMode('v2', key)` 里拼入 `memoryCardPromptBlock(key)`；`src/bridge.js:22073-22100, 23323, 13558-13561`）。
+  - **一代/控制台**：保留顶层 `memoryCard` 字段（`memoryCardPromptBlock(key)`，同样按 key 取视图）。
+  - 旧实现里 v2 `role.hint` 与 `memoryCard` 各塞一份（且都读私聊卡）的问题已在 2026-12-14 task-8 修掉；群会话不会拿到私聊卡。
 - 全量卡没有对应的 prompt 文件，所以桥接/调度器**没有**加载全量卡的代码路径；以后要接「按需加载全量片段」，
   从 `/memory-card/full?q=` 或 `recallFullMemory()` 取，不要改成常驻注入。
 
@@ -284,7 +290,7 @@ cd plugins/surfcore && npm test   # 含 test-memory-card-api.mjs（临时 DSH_HO
 1. DSH 设置 → SurfCore → 记忆：顶部应明确写「当前提示词加载：衰减记忆卡（日常加载）」；
    下面应看到「记忆卡」容量条、最近记忆、QQ/B站 注入预览，以及「全量记忆卡（只存档）」面板；
 2. 点「立即整理」→ 状态里应出现新增 QQ / B站 / 全量归档条数；全量面板应出现 `memory-card-full.jsonl` 的记录；
-3. 把 `maxChars` 临时调到 2000（或把 `warnChars` 调到很小）→ 容量条变黄/红并弹窗；点「立即压缩到 80%」→ 容量回落；
+3. 把 `maxChars` 临时调到 2000 → 容量条变黄/红并弹窗，满 100% 时自动压到 90%（`autoCompact=true`）；只把 `warnChars` 调小（`maxChars=0`）→ 只告警、不自动压缩；点「立即压缩到 80%」→ 容量回落；
 4. 在全量面板搜一个刚被衰减卡遗忘的词 → 应能搜到原文（全量卡不参与提示词）；
 5. 真机发一条主人情绪消息（例如「今天有点难过」）→ 下一条 QQ 提示词里应出现「和主人（管理员）的记忆」；
 6. B站 醒来时看提示词：应有 `【记忆卡 · 你自己的记忆】`，且**不含** QQ 私聊内容、**不含全量卡**；

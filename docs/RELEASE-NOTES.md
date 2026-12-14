@@ -5,7 +5,73 @@ and how to re-verify.
 
 ---
 
-## 0. Version 2.2.1 (2026-12-15)
+## 0. Version 2.2.2 (2026-12-15)
+
+**Maintenance release: inbox keys, 04:00 rotation cleanup, archive dedupe, config drift, log rotation.**
+
+A short follow-up to 2.2.1 for the edges that only show up after days of running. No new features and no
+config/data migration; upgrade 2.2.1 → 2.2.2 is a drop-in.
+
+- **Inbox dedupe keys include the conversation.** The memory-inbox hash was
+  `date|senderId|text|mediaKey`; the same person saying the same sentence in two groups, or in a DM and a
+  group, on the same day could be swallowed as a duplicate. The key now includes the conversation/group id
+  and `findDuplicate()` compares it; an old-style key is still accepted as a fallback so existing inbox
+  rows are neither re-deduplicated nor re-written, and same-session duplicates still collapse
+  (`src/memory-card.js`; `test-memory-card` 46/46).
+- **04:00 rotation cleans up the old session.** `rotateSessionContext()` now mirrors `retireSession()`:
+  it unsubscribes the old session's events (`api.events.forget`), disarms the pending wake lease, clears
+  per-key caches (last-send-failed, active waits, rate-limit buckets, queued/pending prompt work) and old
+  model/tool ledgers — while keeping the wake config, memory and agent token, because a rotation is not a
+  retirement. A session that is busy at 04:00 is no longer skipped for the whole day: idle sessions rotate
+  first, busy keys are recorded as `pending` in `state/session-rotate.json` and retried on the 5-minute
+  heartbeat until they clear; a real mode/owner change still retires
+  (`src/bridge.js`; `test-issue-regressions`, `test-wake-guard`).
+- **Full-archive duplicates stop recurring.** `scripts/memory-full-dedupe.mjs` is the dry-run-by-default
+  tool for the append-only full archive: exact classification of same-id rows, `evictedAt` twins, double
+  `archivedAt`, identical rows and content conflicts; `--apply --yes` backs up first, writes a manifest and
+  can `--rollback`; a rollback refuses to overwrite when the file changed after the backup. On the
+  reference archive the one-off pass took **19,129 rows → 18,271 rows with 0 duplicate rows** (stats
+  reconciled). The bridge's evict hook now refuses to append a second `evictedAt` copy when the victim
+  already carries `fullArchivedAt` (60-second throttled log; unarchived victims still append)
+  (`scripts/memory-full-dedupe.mjs`, `src/bridge.js`; `test-memory-full-dedupe` 3/3,
+  `test-issue-regressions`).
+- **Config drift and log rotation.** `config.example.json` is now the key-complete template (1,019 lines
+  on the reference tree; 1,016 in this package after public defaults): `role.maxInjectChars: 7200`,
+  `memoryCard`, `vision.endpoint`, `quietHours`, `bracketStyle`, `recentEvents`, `bili.fullwatch`,
+  `assistant`, `causalCore`, `narrative`, `socialV2.moodPatience` etc. are no longer missing.
+  `scripts/config-drift.mjs` compares live `config.json` with the template read-only: `missingInExample`,
+  `exampleOnly`, `changed`, and `sensitiveLeaks`; credential values are masked, exit code is always 0, and
+  `--json` is available. **`config.json` is the source of truth; the example is only a template** — do
+  not copy the template over live. `scripts/shadow-runner.sh` and `scripts/recent-events.mjs` now rotate
+  their append-only logs at 5 MB (keeping one backup), so a long-running install no longer grows a
+  10 MB+ log (`scripts/config-drift.mjs`, `scripts/test-config-drift.mjs` 7/7,
+  `scripts/test-log-rotation.mjs` 5/5).
+- **Content audit reads both cards.** `scripts/content-audit.mjs` now inspects the group prompt as well
+  as the private one: section counts, recap counts/ratio, blank lines and whether the group card contains
+  private-recap lines; thresholds only flag real problems (a normal 8-recap / 8-section card is clean) and
+  `summaryLine` stays compatible. On the reference deployment the run reported one pre-existing short
+  experience impression and no new findings. `scripts/injection-audit.mjs` no longer reports the known
+  8-recap trim as a silent truncation (it compares against the trimmed card), and its persona-candidate
+  fallback follows the same list as the bridge.
+- **Docs reconciliation.** `DATA-AND-CONFIG.md` (template line/key counts, `role.maxInjectChars` 7200,
+  tool-switch counts, config-drift usage, "config.json wins"), `MEMORY_CARD.md` (`autoCompact` only when
+  `maxChars > 0`; `maxChars = 0` warns but never auto-compacts), `MODULE-BRIDGE.md`, `MODULE-CORE-A.md`,
+  `UI-AND-CONSOLE.md`, `ARCHITECTURE.md`, `BOUNDARIES.md`, `AGENT-TOOLS-AND-PRESETS.md` (68 `qq_*` tools,
+  5 web-search tools), `SECURITY_BASELINE.md`, `docs/README.md` and the older guides now carry dated
+  historical/snapshot notes and current numbers; dead internal links were removed or converted to code
+  paths. `surfcore/docs` broken internal links drop from 45 (2.1 tree) to 25, with no new broken links.
+- **Verification.** `node --check` over all 540 shipped `.js`/`.mjs` files: 0 syntax errors.
+  `release-audit`: 665 files, **high 0 / mid 331 / low 4**; the +11 mid versus 2.2.1 are fixtures: ten
+  copies of a placeholder group id in the new `test-config-drift.mjs` fixture and one PRNG constant in
+  `pushcount-shadow.mjs`. Green: `test-issue-regressions` 14 PASS, `test-memory-card` 46/46,
+  `test-memory-full-dedupe` 3/3, `test-config-drift` 7/7, `test-log-rotation` 5/5,
+  `test-audit-security-mcp` 12/12, `test-media-search` pass, `test-forward` 24 pass (its
+  `config.json`-readability check fails in a clean package — pre-existing environment dependency),
+  `test-memory-card-wiring` OK, `test-memory-recap-filter` 6/6, `test-history-index` 41/41,
+  `test-history-index-fixes` 79/79, `test-history-wiki-bridge` 37 groups. `test-prompt-cache-order` still
+  skips the A/B in the clean package (snapshot not shipped).
+
+## 0.1 Version 2.2.1 (2026-12-15)
 
 **Hotfix: the room-aware topic directory, preset empty-window retention, and same-correction dedupe.**
 
@@ -52,7 +118,7 @@ needed; upgrade 2.2.0 → 2.2.1 is a drop-in.
   that sentence was ahead of the code. 2.2.1 is the code catching up. The reference bridge was restarted
   at 01:07 with these fixes before this commit.
 
-## 0.1 Version 2.2.0 (2026-12-15)
+## 0.2 Version 2.2.0 (2026-12-15)
 
 **SevenCoreModel 2.2 — same person, different rooms.**
 

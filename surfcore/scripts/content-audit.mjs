@@ -13,8 +13,10 @@
  *      active 中空/过短/原始碎片/个人信息、env-culture 每群 active > 1。
  *   3) 教学/学习通道：learn-ledger group 源注入候选里的技术/@他人/单次玩梗；
  *      teachings 的系统/开发侧、多句原话、超期、过短；pending-rules 无 triage.kind。
- *   4) 记忆卡 recap：memory-card-prompt-qq.md 里「被批评→自我检讨/保证/道歉」类行、
- *      同主题近 7 天重复、「以后/下次/保证」承诺句。
+ *   4) 记忆卡 recap：私聊（memory-card-prompt-qq.md）与群聊（memory-card-prompt-qq-group.md）
+ *      两个注入块都要体检：sections 数、回顾条数/占比、行间空行、空板块；群版是否混入私聊回顾；
+ *      私聊仍查「被批评→自我检讨/保证/道歉」类行、同主题近 7 天重复、「以后/下次/保证」承诺句。
+ *      阈值取轻量档：正常 8 条回顾 / 7–8 个板块不会误报，只报明显膨胀或退化。
  *
  * 用法：
  *   node scripts/content-audit.mjs                 # 人类可读摘要到 stdout（含最后一行汇总）
@@ -28,7 +30,9 @@
  * 测试/复现用环境变量（不影响生产路径）：
  *   CONTENT_AUDIT_STATE_DIR  覆盖 state/ 目录（可指向备份快照）
  *   CONTENT_AUDIT_RULES_FILE 覆盖规则核心文件
- *   CONTENT_AUDIT_CARD_PROMPT 覆盖记忆卡 prompt
+ *   CONTENT_AUDIT_CARD_PROMPT 覆盖私聊记忆卡 prompt
+ *   CONTENT_AUDIT_CARD_PROMPT_GROUP 覆盖群聊记忆卡 prompt（未设置且私有 prompt 被覆盖时，
+ *                             默认找同目录的 memory-card-prompt-qq-group.md，避免误读生产文件）
  *   CONTENT_AUDIT_OUT_DIR    覆盖 --sync 输出目录
  */
 import fs from 'node:fs';
@@ -51,6 +55,12 @@ const CHAR_DIR = (() => {
 })();
 const RULES_FILE = process.env.CONTENT_AUDIT_RULES_FILE || path.join(CHAR_DIR, '规则.md');
 const CARD_PROMPT_FILE = process.env.CONTENT_AUDIT_CARD_PROMPT || path.join(CHAR_DIR, 'memory/memory-card-prompt-qq.md');
+// 群聊注入块（2026-12-15 task-23）：默认与私聊同目录；测试/备份用 CONTENT_AUDIT_CARD_PROMPT_GROUP 覆盖。
+// 如果只覆盖了 CONTENT_AUDIT_CARD_PROMPT，则优先找同目录的 group 文件，不回头读生产路径。
+const CARD_PROMPT_GROUP_FILE = process.env.CONTENT_AUDIT_CARD_PROMPT_GROUP
+  || (process.env.CONTENT_AUDIT_CARD_PROMPT
+    ? path.join(path.dirname(CARD_PROMPT_FILE), 'memory-card-prompt-qq-group.md')
+    : path.join(CHAR_DIR, 'memory/memory-card-prompt-qq-group.md'));
 
 const DAY = (() => {
   const d = new Date();
@@ -526,71 +536,219 @@ function herQuotes(line) {
   for (const m of String(line).matchAll(/她回：([^\n]*)/g)) out.push({ who: '她回', text: m[1] });
   return out;
 }
+// 2026-12-15（task-23）：群版 prompt + 回顾膨胀/空行体检。
+// 阈值取轻量档：当前生产的 8 条回顾 / 7–8 个板块 / 34–38% 回顾占比 / 0 行间空行都通过；
+// 旧事故形态（17 条回顾挤到只剩 2 板块、null 行渲染成行间空行）会报。
+const MEMORY_PROMPT_LIMITS = Object.freeze({
+  maxRecapLines: 8,
+  maxRecapCharRatio: 0.6,
+  minSections: 5,
+  maxBlankLinesBetweenBullets: 0,
+});
+// 群版 prompt 里不该出现的私聊回顾标记（digest 私聊标题 / 旧标题）。
+const PRIVATE_RECAP_MARK_RE = /(最近回顾\s*·\s*私聊|昨天你们聊过（私聊）)/;
+const round3 = (n) => Math.round((Number(n) || 0) * 1000) / 1000;
+
+/** 纯文本解析：sections / bullets / 回顾条数/字符占比 / 空行 / 空板块。 */
+function analyzeMemoryPrompt(raw) {
+  const text = String(raw || '');
+  const lines = text.split('\n');
+  const sections = [];
+  let cur = null;
+  const bullets = [];
+  for (const line of lines) {
+    if (line.startsWith('## ')) {
+      cur = { title: line.trim(), bullets: [] };
+      sections.push(cur);
+      continue;
+    }
+    const t = line.trim();
+    if (!t.startsWith('- ')) continue;
+    const b = { section: cur ? cur.title : '', text: t };
+    bullets.push(b);
+    if (cur) cur.bullets.push(b);
+  }
+  const recap = bullets.filter((b) => /最近回顾|昨天你们聊过/.test(b.section) || /【最近回顾|【昨天你们聊过/.test(b.text));
+  const recapChars = recap.reduce((n, b) => n + b.text.length, 0);
+  let blankLinesBetweenBullets = 0;
+  let prevBullet = false;
+  let blankRun = 0;
+  for (const line of lines) {
+    const t = line.trim();
+    if (t.startsWith('- ')) {
+      if (prevBullet && blankRun > 0) blankLinesBetweenBullets += blankRun;
+      blankRun = 0;
+      prevBullet = true;
+    } else if (prevBullet && t === '') {
+      blankRun += 1;
+    } else {
+      blankRun = 0;
+      prevBullet = false;
+    }
+  }
+  const emptySectionTitles = sections.filter((s) => s.bullets.length === 0).map((s) => s.title);
+  return {
+    lines: bullets.length,
+    bullets,
+    recap,
+    sections: sections.length,
+    recapLines: recap.length,
+    recapChars,
+    recapRatio: text.length ? round3(recapChars / text.length) : 0,
+    recapLineRatio: bullets.length ? round3(recap.length / bullets.length) : 0,
+    blankLines: lines.filter((line) => line.trim() === '').length,
+    blankLinesBetweenBullets,
+    emptySections: emptySectionTitles.length,
+    emptySectionTitles,
+  };
+}
+
+function memoryThresholdIssues(a, view) {
+  const issues = [];
+  const limits = MEMORY_PROMPT_LIMITS;
+  const reasons = [];
+  if (a.recapLines > limits.maxRecapLines) reasons.push(`回顾 ${a.recapLines} 条 > ${limits.maxRecapLines}`);
+  if (a.recapRatio > limits.maxRecapCharRatio) reasons.push(`回顾占比 ${(a.recapRatio * 100).toFixed(1)}% > ${(limits.maxRecapCharRatio * 100).toFixed(0)}%`);
+  if (reasons.length) {
+    issues.push(issue('memory_recap_bloat', P2, {
+      view,
+      recapLines: a.recapLines, recapChars: a.recapChars,
+      recapRatio: a.recapRatio, recapLineRatio: a.recapLineRatio,
+      limits: { maxRecapLines: limits.maxRecapLines, maxRecapCharRatio: limits.maxRecapCharRatio },
+      reasons,
+      samples: a.recap.slice(0, 3).map((b) => clip(b.text, 160)),
+    }));
+  }
+  // 少于 5 个板块且内容行不少（≥10）才是「回顾/裁剪把板块挤掉」的真问题；
+  // 刚建卡、内容本来就少的 prompt 不误报。
+  if (a.sections < limits.minSections && a.lines >= 10) {
+    issues.push(issue('memory_prompt_sections_low', P2, { view, sections: a.sections, lines: a.lines, minSections: limits.minSections }));
+  }
+  if (a.blankLinesBetweenBullets > limits.maxBlankLinesBetweenBullets) {
+    issues.push(issue('memory_prompt_blank_lines', P2, {
+      view, blankLinesBetweenBullets: a.blankLinesBetweenBullets, blankLines: a.blankLines,
+    }));
+  }
+  if (a.emptySections > 0) {
+    issues.push(issue('memory_prompt_empty_section', P2, {
+      view, emptySections: a.emptySections, sections: a.emptySectionTitles.slice(0, 5),
+    }));
+  }
+  return issues;
+}
+
 function auditMemory() {
   const issues = [];
-  const info = { path: CARD_PROMPT_FILE, exists: exists(CARD_PROMPT_FILE), lines: 0, recapLines: 0, selfReviewLines: 0, promiseLines: 0, repeatThemeLines: 0 };
+  const info = {
+    path: CARD_PROMPT_FILE,
+    exists: exists(CARD_PROMPT_FILE),
+    // 既有字段（保持不变，供旧消费者读取）：都是私聊 prompt 口径。
+    lines: 0, recapLines: 0, selfReviewLines: 0, promiseLines: 0, repeatThemeLines: 0,
+    // 2026-12-15（task-23）新增：私聊 prompt 体检指标。
+    sections: 0, recapChars: 0, recapRatio: 0, recapLineRatio: 0,
+    blankLines: 0, blankLinesBetweenBullets: 0, emptySections: 0,
+    limits: MEMORY_PROMPT_LIMITS,
+    // 群版 prompt 体检指标。
+    group: {
+      path: CARD_PROMPT_GROUP_FILE,
+      exists: exists(CARD_PROMPT_GROUP_FILE),
+      sections: 0, lines: 0, recapLines: 0, recapChars: 0, recapRatio: 0, recapLineRatio: 0,
+      blankLines: 0, blankLinesBetweenBullets: 0, emptySections: 0, privateRecapLines: 0,
+    },
+    groupPrivateRecapLines: 0,
+  };
   const raw = read(CARD_PROMPT_FILE);
   if (!raw.trim()) {
     issues.push(issue('memory_card_prompt_missing', P1, { path: clip(CARD_PROMPT_FILE, 160) }));
-    return { info, issues };
-  }
-  const lines = raw.split('\n');
-  let section = '';
-  const bullets = [];
-  for (const line of lines) {
-    if (line.startsWith('## ')) section = line.trim();
-    const t = line.trim();
-    if (t.startsWith('- ')) bullets.push({ section, text: t });
-  }
-  info.lines = bullets.length;
-  const recap = bullets.filter((b) => /最近回顾|昨天你们聊过/.test(b.section) || /【最近回顾|【昨天你们聊过/.test(b.text));
-  info.recapLines = recap.length;
+  } else {
+    const a = analyzeMemoryPrompt(raw);
+    info.lines = a.lines;
+    info.recapLines = a.recapLines;
+    info.sections = a.sections;
+    info.recapChars = a.recapChars;
+    info.recapRatio = a.recapRatio;
+    info.recapLineRatio = a.recapLineRatio;
+    info.blankLines = a.blankLines;
+    info.blankLinesBetweenBullets = a.blankLinesBetweenBullets;
+    info.emptySections = a.emptySections;
+    issues.push(...memoryThresholdIssues(a, 'private'));
 
-  const selfReview = []; const promises = [];
-  for (const b of bullets) {
-    const quotes = herQuotes(b.text);
-    const selfHits = quotes.filter((q) => SELF_REVIEW_RE.test(q.text)).map((q) => q.text);
-    const promiseHits = quotes.filter((q) => PROMISE_RE.test(q.text)).map((q) => q.text);
-    if (selfHits.length) {
-      info.selfReviewLines += 1;
-      selfReview.push({ section: b.section, text: clip(b.text, 220), quotes: selfHits.map((q) => clip(q, 80)) });
+    const selfReview = []; const promises = [];
+    for (const b of a.bullets) {
+      const quotes = herQuotes(b.text);
+      const selfHits = quotes.filter((q) => SELF_REVIEW_RE.test(q.text)).map((q) => q.text);
+      const promiseHits = quotes.filter((q) => PROMISE_RE.test(q.text)).map((q) => q.text);
+      if (selfHits.length) {
+        info.selfReviewLines += 1;
+        selfReview.push({ section: b.section, text: clip(b.text, 220), quotes: selfHits.map((q) => clip(q, 80)) });
+      }
+      if (promiseHits.length) {
+        info.promiseLines += 1;
+        promises.push({ section: b.section, text: clip(b.text, 220), quotes: promiseHits.map((q) => clip(q, 80)) });
+      }
     }
-    if (promiseHits.length) {
-      info.promiseLines += 1;
-      promises.push({ section: b.section, text: clip(b.text, 220), quotes: promiseHits.map((q) => clip(q, 80)) });
+    for (const s of selfReview) {
+      issues.push(issue('memory_self_review_line', P1, { ...s, reason: '被批评→自我检讨/道歉原文' }));
     }
-  }
-  for (const s of selfReview) {
-    issues.push(issue('memory_self_review_line', P1, { ...s, reason: '被批评→自我检讨/道歉原文' }));
-  }
-  for (const p of promises) {
-    // 同一条行既自省又承诺时只记一次（原因合并），避免翻倍计数。
-    if (selfReview.some((s) => s.text === p.text)) continue;
-    issues.push(issue('memory_promise_line', P2, { ...p, reason: '「以后/下次一定」承诺句' }));
+    for (const p of promises) {
+      // 同一条行既自省又承诺时只记一次（原因合并），避免翻倍计数。
+      if (selfReview.some((s) => s.text === p.text)) continue;
+      issues.push(issue('memory_promise_line', P2, { ...p, reason: '「以后/下次一定」承诺句' }));
+    }
+
+    // 同主题 7 天内重复：按 recap 行里的主题关键词聚，只要同一主题出现 ≥2 行，多出来的行算问题。
+    const themeHits = new Map();
+    for (const b of a.recap) {
+      const dateMatch = b.text.match(/(\d{4}-\d{2}-\d{2})/);
+      const at = dateMatch ? Date.parse(`${dateMatch[1]}T00:00:00+08:00`) : NOW;
+      for (const theme of RECAP_THEMES) {
+        if (!theme.re.test(b.text)) continue;
+        if (!themeHits.has(theme.key)) themeHits.set(theme.key, []);
+        themeHits.get(theme.key).push({ at, text: clip(b.text, 160) });
+      }
+    }
+    for (const [theme, arr] of themeHits) {
+      if (arr.length < 2) continue;
+      const sorted = [...arr].sort((a, b) => b.at - a.at);
+      const within = sorted.filter((x) => Math.abs(NOW - x.at) <= 7 * 86400e3);
+      const extras = within.length - 1;
+      if (extras <= 0) continue;
+      info.repeatThemeLines += extras;
+      issues.push(issue('memory_repeat_theme', P2, {
+        theme, count: within.length, extras,
+        samples: sorted.slice(0, 3).map((x) => x.text),
+      }));
+    }
   }
 
-  // 同主题 7 天内重复：按 recap 行里的主题关键词聚，只要同一主题出现 ≥2 行，多出来的行算问题。
-  const themeHits = new Map();
-  for (const b of recap) {
-    const dateMatch = b.text.match(/(\d{4}-\d{2}-\d{2})/);
-    const at = dateMatch ? Date.parse(`${dateMatch[1]}T00:00:00+08:00`) : NOW;
-    for (const theme of RECAP_THEMES) {
-      if (!theme.re.test(b.text)) continue;
-      if (!themeHits.has(theme.key)) themeHits.set(theme.key, []);
-      themeHits.get(theme.key).push({ at, text: clip(b.text, 160) });
+  // 群版 prompt：存在就体检（缺失时不新增误报，只在 info 里标 exists=false）。
+  const groupRaw = read(CARD_PROMPT_GROUP_FILE);
+  if (groupRaw.trim()) {
+    const g = analyzeMemoryPrompt(groupRaw);
+    const privateRecaps = g.recap.filter((b) => PRIVATE_RECAP_MARK_RE.test(b.text));
+    info.group = {
+      ...info.group,
+      exists: true,
+      sections: g.sections,
+      lines: g.lines,
+      recapLines: g.recapLines,
+      recapChars: g.recapChars,
+      recapRatio: g.recapRatio,
+      recapLineRatio: g.recapLineRatio,
+      blankLines: g.blankLines,
+      blankLinesBetweenBullets: g.blankLinesBetweenBullets,
+      emptySections: g.emptySections,
+      privateRecapLines: privateRecaps.length,
+    };
+    info.groupPrivateRecapLines = privateRecaps.length;
+    issues.push(...memoryThresholdIssues(g, 'group'));
+    if (privateRecaps.length) {
+      issues.push(issue('memory_group_private_recap', P1, {
+        count: privateRecaps.length,
+        samples: privateRecaps.slice(0, 3).map((b) => clip(b.text, 180)),
+        reason: '群版 prompt 混入私聊回顾',
+      }));
     }
-  }
-  for (const [theme, arr] of themeHits) {
-    if (arr.length < 2) continue;
-    const sorted = [...arr].sort((a, b) => b.at - a.at);
-    const within = sorted.filter((x) => Math.abs(NOW - x.at) <= 7 * 86400e3);
-    const extras = within.length - 1;
-    if (extras <= 0) continue;
-    info.repeatThemeLines += extras;
-    issues.push(issue('memory_repeat_theme', P2, {
-      theme, count: within.length, extras,
-      samples: sorted.slice(0, 3).map((x) => x.text),
-    }));
   }
   return { info, issues };
 }
@@ -648,7 +806,15 @@ function humanReport(report) {
   if (r) out.push(`规则：${r.chars || 0} 字 / 自动 ${r.autoEntries || 0} 条 / meta ${r.metaRules || 0} 条（孤儿 ${r.metaOrphans || 0}、缺记 ${r.metaMissing || 0}）`);
   if (e) out.push(`经验：records ${e.records || 0} / env-culture ${e.envCulture || 0} / culture ${e.culture || 0}（同 id 多行 ${e.sameIdMultiLine || 0}、近重复对 ${e.nearDupPairs || 0}）`);
   if (t) out.push(`教学：learn ${t.learnItems || 0}（group ${t.learnGroup || 0}，注入 ${t.learnInjected || 0}）/ teachings ${t.teachings || 0} / pending ${t.pendingRules || 0}`);
-  if (m) out.push(`记忆卡：${m.lines || 0} 行 / 最近回顾 ${m.recapLines || 0} 行（自省 ${m.selfReviewLines || 0}、承诺 ${m.promiseLines || 0}）`);
+  if (m) {
+    const pct = (v) => `${Math.round((Number(v) || 0) * 1000) / 10}%`;
+    const g = m.group || {};
+    const privTxt = `私聊 ${m.lines || 0} 行 / ${m.sections || 0} 板块 / 回顾 ${m.recapLines || 0} 条（${pct(m.recapRatio)}）/ 行间空行 ${m.blankLinesBetweenBullets || 0}`;
+    const groupTxt = g.exists
+      ? `群版 ${g.lines || 0} 行 / ${g.sections || 0} 板块 / 回顾 ${g.recapLines || 0} 条（${pct(g.recapRatio)}）/ 行间空行 ${g.blankLinesBetweenBullets || 0} / 私聊回顾混入 ${g.privateRecapLines || 0}`
+      : '群版缺失（跳过）';
+    out.push(`记忆卡：${privTxt}；${groupTxt}（私聊自省 ${m.selfReviewLines || 0}、承诺 ${m.promiseLines || 0}）`);
+  }
   out.push(report.summaryLine);
   out.push('（完整 JSON：--json，或 --sync 写入 state/content-audit/<日期>.json / latest.json）');
   return out.join('\n');
