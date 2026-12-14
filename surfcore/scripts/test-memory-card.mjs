@@ -1,10 +1,12 @@
 // 记忆卡（src/memory-card.js）的离线单测。
 // 覆盖：重要度评分 / 主人锚点 / QQ inbox / B站摄取 / 清晰度衰减 / 压缩 / 容量告警 / 隐私边界。
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   DAY_MS, INITIAL_WINDOW_DAYS, addMemoryRecord, appendMemoryInboxEvent, applyDailyDecay,
   archiveDecayedToFull, clearFirstMeeting, compactMemoryCard, createEmptyCard, designateFirstMeeting,
@@ -21,6 +23,10 @@ import {
 import {
   SELF_SPEAKER_LABEL, attributionBadge, displaySpeakerOf, annotateRecallItem,
 } from '../src/memory-attribution.js';
+// 2026-12-14（task-9）：主题层回顾笔记过滤 + 群视角读/搜过滤。
+import {
+  rebuildTopics, resolveTopicPaths, readTopic, searchTopics, readTopicIndex, isRecapRecord,
+} from '../src/memory-topics.js';
 
 const temps = [];
 function tempDir() {
@@ -861,9 +867,9 @@ test('task-28：口径版本字段 round-trip（supersededAt/conflictWith/topicK
 });
 
 // ── 2026-11-29（P1 记忆卡 self 标注）────────────────────────────────────────
-// 现场：她的 QQ 昵称 `aaa神秘鱼在线装傻·管理员` 带「管理员」。旧代码把 qq-self 记成
+// 现场：她的 QQ 昵称 `角色在线装傻·管理员` 带「管理员」。旧代码把 qq-self 记成
 // `昵称：正文`，她读记忆卡时把自己的话当成管理员说的（日记里写「管理员在那边说……」）。
-const SELF_NICK = 'aaa神秘鱼在线装傻·管理员';
+const SELF_NICK = '角色在线装傻·管理员';
 const atIso = (offsetMs) => new Date(NOW + offsetMs).toISOString();
 
 test('P1 self：她自己的话写卡用「你自己」，不写 QQ 昵称、重要度不蹭「直接对你说的」', () => {
@@ -1090,4 +1096,257 @@ test('P1 迁移：旧热卡+全量归档改成「你自己」；备份、不删�
   // 全量归档迁移函数本身也幂等
   const againFull = migrateFullArchiveSelfSpeaker(paths, NOW + 180_000);
   assert.equal(againFull.changed, 0);
+});
+
+// ── 2026-12-14（task-9）：私聊回顾配额 + null/空行 + 主题层回顾过滤 ─────────────
+
+test('task-9：私聊回顾配额先排除群来源回顾 + 过滤 null/空行；私聊 ≥6 条回顾/7 板块，群视图不受影响', () => {
+  const cfg = normalizeMemoryCardConfig({
+    maxChars: 0, warnChars: 350000, injectMaxChars: { qq: 3100, bili: 1000 }, attributionMode: 'enforce',
+  });
+  const card = createEmptyCard(NOW);
+  // 锚点（群来源带 speaker，私聊视图可渲染）
+  addMemoryRecord(card, {
+    source: 'qq-group', text: '永远不忘的锚点事件', speaker: '甲方', conversationKey: 'group:1000000002',
+    pinned: true, importance: 90, createdAt: NOW - 10 * DAY_MS, lastSeenAt: NOW,
+  }, cfg, NOW);
+  // 最初（isInitial owner）
+  const initial = addMemoryRecord(card, {
+    source: 'qq-owner', text: '最初和主人的记忆', isOwner: true, private: true, direct: true,
+    conversationKey: 'private:1000000001', createdAt: NOW - 20 * DAY_MS, lastSeenAt: NOW - 20 * DAY_MS,
+  }, cfg, NOW).record;
+  initial.isInitial = true;
+  // 和主人（非 initial owner）
+  for (let i = 0; i < 2; i += 1) {
+    addMemoryRecord(card, {
+      source: 'qq-owner', text: `和主人的近期记忆第 ${i} 条`, isOwner: true, private: true, direct: true,
+      conversationKey: 'private:1000000001', createdAt: NOW - (2 + i) * DAY_MS, lastSeenAt: NOW - (2 + i) * DAY_MS,
+    }, cfg, NOW);
+  }
+  // 最近记得的（群来源带 speaker；另加 3 条缺 speaker 的群记录专门制造 null 行）
+  for (let i = 0; i < 8; i += 1) {
+    addMemoryRecord(card, {
+      source: 'qq-group', text: `群里的近期普通记忆第 ${i} 条`, speaker: `群友${i}`, conversationKey: 'group:1000000002',
+      createdAt: NOW - 1 * DAY_MS - i * 60_000, lastSeenAt: NOW - 1 * DAY_MS - i * 60_000,
+    }, cfg, NOW);
+  }
+  for (let i = 0; i < 3; i += 1) {
+    addMemoryRecord(card, {
+      source: 'qq-group', text: `无speaker群记录第 ${i} 条`, speaker: '', conversationKey: 'group:1000000002',
+      createdAt: NOW + 30_000 + i * 1000, lastSeenAt: NOW + 30_000 + i * 1000,
+    }, cfg, NOW);
+  }
+  // 正在模糊的事（老记录，不进 recent）
+  for (let i = 0; i < 2; i += 1) {
+    const r = addMemoryRecord(card, {
+      source: 'qq-group', text: `已经模糊的旧事第 ${i} 条`, speaker: `群友f${i}`, conversationKey: 'group:1000000002',
+      createdAt: NOW - 10 * DAY_MS - i * 60_000, lastSeenAt: NOW - 10 * DAY_MS - i * 60_000,
+      importance: 20,
+    }, cfg, NOW).record;
+    r.clarity = 'fuzzy';
+  }
+  // 7 条私聊回顾 + 5 条群回顾；群回顾 createdAt 更新，若先占配额就会把私聊回顾挤到只剩 3 条。
+  for (let i = 0; i < 7; i += 1) {
+    addMemoryRecord(card, {
+      source: 'manual', text: `私聊回顾内容第 ${i} 条，普通事件`, title: '最近回顾 · 私聊',
+      tags: ['manual', '回顾', '事件'], originKind: 'private', conversationKey: 'private:1000000001',
+      manualImportance: 60, createdAt: NOW - i * 60_000, lastSeenAt: NOW - i * 60_000,
+    }, cfg, NOW);
+  }
+  for (let i = 0; i < 5; i += 1) {
+    addMemoryRecord(card, {
+      source: 'manual', text: `群回顾内容第 ${i} 条，普通事件`, title: '最近回顾 · 群 1000000002',
+      tags: ['manual', '回顾', '事件'], originKind: 'group', conversationKey: 'group:1000000002',
+      manualImportance: 60, createdAt: NOW + 5000 + i * 1000, lastSeenAt: NOW + 5000 + i * 1000,
+    }, cfg, NOW);
+  }
+
+  const priv = renderMemoryCard(card, { config: cfg, platform: 'qq', maxChars: 3100, now: NOW, attributionMode: 'enforce' });
+  const privRecap = (priv.match(/私聊回顾内容第 \d+ 条/g) || []).length;
+  assert.ok(privRecap >= 6, `私聊视图应保留 ≥6 条私聊回顾，实际 ${privRecap}`);
+  assert.doesNotMatch(priv, /群回顾内容第/, '私聊回顾配额不应被群来源回顾占用/混入');
+  const privSections = (priv.match(/^## /gm) || []).length;
+  assert.ok(privSections >= 7, `私聊视图应 ≥7 个板块，实际 ${privSections}`);
+  assert.doesNotMatch(priv, /\n\n\n- /, 'null 行不应被渲染成连续空行');
+  assert.doesNotMatch(priv, /^## .+\n\s*\n## /m, '不应出现只有标题的空板块');
+  assert.doesNotMatch(priv, /无speaker群记录/, '缺 speaker 的群来源记录在私聊 enforce 下仍应被跳过');
+
+  const grp = renderMemoryCard(card, { config: cfg, platform: 'qq', maxChars: 3100, now: NOW, perspective: 'group' });
+  assert.match(grp, /群回顾内容第 0 条/, '群视图仍应展示群来源回顾');
+  assert.doesNotMatch(grp, /私聊回顾内容第/, '群视图不应出现私聊回顾');
+
+  // 只有群来源回顾时：私聊视图不应留下一个空的「最近回顾」标题。
+  const card2 = createEmptyCard(NOW);
+  addMemoryRecord(card2, {
+    source: 'manual', text: '只有群回顾，没有私聊回顾', title: '最近回顾 · 群 1000000002',
+    tags: ['manual', '回顾', '事件'], originKind: 'group', conversationKey: 'group:1000000002',
+    manualImportance: 60, createdAt: NOW, lastSeenAt: NOW,
+  }, cfg, NOW);
+  const priv2 = renderMemoryCard(card2, { config: cfg, platform: 'qq', maxChars: 3100, now: NOW, attributionMode: 'enforce' });
+  assert.doesNotMatch(priv2, /## 最近回顾/, '私聊视图不应为纯群回顾渲染空标题');
+});
+
+test('task-9：rebuildTopics 跳过回顾笔记、剔除旧回顾行；群视角读/搜过滤私聊事实；群目录不列仅私聊主题', () => {
+  const dir = tempDir();
+  const paths = resolveTopicPaths(dir);
+  fs.mkdirSync(paths.dir, { recursive: true });
+  // 旧主题页：带私聊摘要 + 旧回顾行（应被剔除）+ 旧事实（应保留）
+  fs.writeFileSync(path.join(paths.dir, '群里的规矩.md'), [
+    '# 群里的规矩',
+    '',
+    '## 摘要',
+    '- 群里的规矩摘要（群可读）',
+    '',
+    '- 2026-12-13 2026-12-13~2026-12-14 私聊：管理员说「旧回顾秘密二」',
+    '- 2026-12-01 旧主题事实保留',
+    '',
+  ].join('\n'), 'utf8');
+  fs.writeFileSync(path.join(paths.dir, '这台机器.md'), [
+    '# 这台机器',
+    '',
+    '## 摘要',
+    '- 私聊专属机器摘要',
+    '',
+  ].join('\n'), 'utf8');
+
+  const cfg = normalizeMemoryCardConfig({ maxChars: 4000, injectMaxChars: { qq: 900, bili: 700 } });
+  const card = createEmptyCard(NOW - 10 * DAY_MS);
+  // 私聊事实 / 群事实（都落「群里的规矩」主题）
+  addMemoryRecord(card, {
+    source: 'qq-owner', text: '私聊暗号：蓝发那张只告诉管理员', isOwner: true, private: true, direct: true,
+    conversationKey: 'private:1000000001', importance: 90, createdAt: NOW - 3 * DAY_MS, lastSeenAt: NOW - 3 * DAY_MS,
+  }, cfg, NOW);
+  addMemoryRecord(card, {
+    source: 'qq-group', text: '群里的规矩：不要转述私聊', speaker: '群友甲', conversationKey: 'group:1000000002',
+    importance: 80, createdAt: NOW - 2 * DAY_MS, lastSeenAt: NOW - 2 * DAY_MS,
+  }, cfg, NOW);
+  // 只有私聊事实的主题（「这台机器」），群目录不应列它（避免「私聊」命中「群里的规矩」）
+  addMemoryRecord(card, {
+    source: 'qq-owner', text: 'token 额度不太够，DSH 桥接报错', isOwner: true, private: true, direct: true,
+    conversationKey: 'private:1000000001', importance: 80, createdAt: NOW - 3 * DAY_MS, lastSeenAt: NOW - 3 * DAY_MS,
+  }, cfg, NOW);
+  // 回顾笔记（source=manual + 回顾标签；旧代码只跳过 source=digest，会混进主题）
+  addMemoryRecord(card, {
+    source: 'manual', text: '2026-12-13~2026-12-14 私聊：管理员说「新旧回顾秘密」', title: '最近回顾 · 私聊',
+    tags: ['manual', '回顾', '事件'], originKind: 'private', conversationKey: 'private:1000000001',
+    manualImportance: 60, createdAt: NOW, lastSeenAt: NOW,
+  }, cfg, NOW);
+  addMemoryRecord(card, {
+    source: 'manual', text: '2026-12-13~2026-12-14 群 1000000002：管理员说「群回顾公开内容」', title: '最近回顾 · 群 1000000002',
+    tags: ['manual', '回顾', '事件'], originKind: 'group', conversationKey: 'group:1000000002',
+    manualImportance: 60, createdAt: NOW, lastSeenAt: NOW,
+  }, cfg, NOW);
+  // qq-action「她做过：画了一张图」不是回顾笔记，应继续进「画画」主题
+  addMemoryRecord(card, {
+    source: 'qq-action', text: '画了一张图，Q版测试', title: '她做过：画了一张图', isSelf: true,
+    speaker: SELF_SPEAKER_LABEL, conversationKey: 'group:1000000002', tags: ['qq', 'self', 'action'],
+    manualImportance: 45, createdAt: NOW - 1 * DAY_MS, lastSeenAt: NOW - 1 * DAY_MS,
+  }, cfg, NOW);
+
+  assert.equal(isRecapRecord(card.records.find((r) => r.title === '最近回顾 · 私聊')), true);
+  assert.equal(isRecapRecord(card.records.find((r) => r.source === 'qq-action')), false, 'qq-action 不是回顾笔记');
+
+  // 群视角读/搜会用热卡补 originKind（和线上 readTopic/searchTopics 同一契约），先把卡落盘到测试临时目录。
+  fs.writeFileSync(resolveMemoryCardPaths(dir).json, `${JSON.stringify(card)}\n`);
+  rebuildTopics(card, dir, NOW);
+  const ruleBody = fs.readFileSync(path.join(paths.dir, '群里的规矩.md'), 'utf8');
+  assert.match(ruleBody, /群里的规矩：不要转述私聊/, '群事实应进主题');
+  assert.match(ruleBody, /私聊暗号：蓝发那张只告诉管理员/, '私聊事实仍保留在主题文件（私聊视图可用）');
+  assert.match(ruleBody, /旧主题事实保留/, '旧主题事实应累积保留');
+  assert.doesNotMatch(ruleBody, /旧回顾秘密二|新旧回顾秘密|群回顾公开内容/, '旧/新回顾行都不应进主题事实');
+  const drawBody = fs.readFileSync(path.join(paths.dir, '画画.md'), 'utf8');
+  assert.match(drawBody, /画了一张图，Q版测试/, 'qq-action 行为事实不应被误杀');
+
+  // 群视角读：只留 group/public 事实，且不返回摘要/私聊事实
+  const groupTopic = readTopic(dir, '群里的规矩', { withMedia: false, view: 'group' });
+  assert.match(groupTopic, /群里的规矩：不要转述私聊/, '群视角应保留群事实');
+  assert.doesNotMatch(groupTopic, /私聊暗号|群里的规矩摘要|旧主题事实保留/, '群视角不能出现私聊事实/摘要/未知来源旧事实');
+  const privateTopic = readTopic(dir, '群里的规矩', { withMedia: false, view: 'private' });
+  assert.match(privateTopic, /私聊暗号：蓝发那张只告诉管理员/);
+  assert.match(privateTopic, /群里的规矩摘要（群可读）/);
+  assert.equal(readTopic(dir, '这台机器', { withMedia: false, view: 'group' }), '', '只有私聊事实的主题，群视角应返回空');
+
+  // 群视角搜：不命中私聊事实；群事实可命中
+  assert.deepEqual(searchTopics(dir, '私聊暗号', 12, { withMedia: false, view: 'group' }), []);
+  assert.equal(searchTopics(dir, '私聊暗号', 12, { withMedia: false, view: 'private' }).length, 1);
+  assert.equal(searchTopics(dir, '不要转述私聊', 12, { withMedia: false, view: 'group' }).length, 1);
+
+  // 群目录：只有私聊样本的主题不列（保留人工摘要主题的策展结论）
+  const groupIndex = readTopicIndex(dir, 2000, { view: 'group' });
+  const privateIndex = readTopicIndex(dir, 2000, { view: 'private' });
+  assert.match(privateIndex, /群里的规矩摘要（群可读）/, '私聊目录仍可用摘要');
+  assert.match(privateIndex, /这台机器/, '私聊目录应列私聊主题');
+  assert.doesNotMatch(groupIndex, /私聊专属机器摘要/, '群目录不能用仅有私聊样本的摘要');
+  assert.doesNotMatch(groupIndex, /这台机器/, '没有 group 事实的主题不应进群目录');
+  assert.match(groupIndex, /群里的规矩/, '有 group 事实的主题应进群目录');
+});
+
+test('task-9：插件维护只在 daily decay 到期时备份（卡+full-stats 同步），00:00~04:00 不再反复备份', () => {
+  const home = tempDir();
+  const pluginPath = fileURLToPath(new URL('../plugins/surfcore/lib/memory-card.js', import.meta.url));
+  const memDir = path.join(home, 'surfcore', 'memory');
+  fs.mkdirSync(memDir, { recursive: true });
+  const oldDay = new Date(2026, 11, 13, 20, 0, 0).getTime();
+  const card = {
+    version: 1, createdAt: new Date(oldDay).toISOString(), updatedAt: new Date(oldDay).toISOString(),
+    lastMaintenanceAt: '', lastDecayDate: '2026-12-13',
+    meta: { crossViewMigrationAt: new Date(oldDay).toISOString(), selfSpeakerMigrationAt: new Date(oldDay).toISOString() },
+    alerts: { level: 0, at: null, acknowledgedLevel: 0, acknowledgedAt: null, lastNotified: {} },
+    stats: {}, records: [],
+  };
+  fs.writeFileSync(path.join(memDir, 'memory-card.json'), `${JSON.stringify(card)}\n`);
+  const fullStats = path.join(memDir, 'memory-card-full-stats.json');
+  fs.writeFileSync(fullStats, `${JSON.stringify({ version: 2, kind: 'full', records: 0, bytes: 0, chars: 0, counts: {}, updatedAt: new Date(oldDay).toISOString() })}\n`);
+  fs.utimesSync(fullStats, oldDay / 1000, oldDay / 1000);
+  fs.writeFileSync(path.join(memDir, 'memory-card-full.jsonl'), '');
+  const srcdir = path.join(home, 'surfcore', 'config.json');
+  fs.writeFileSync(srcdir, JSON.stringify({ backupPrune: { enabled: false } }));
+
+  const script = `
+    import fs from 'node:fs';
+    import path from 'node:path';
+    import { pathToFileURL } from 'node:url';
+    const home = process.env.TEST_HOME;
+    const plugin = await import(pathToFileURL(process.env.PLUGIN_PATH).href);
+    const cfg = { enabled: true, maxRecords: 5000, dailyHour: 4, maxChars: 0, warnChars: 350000, autoCompact: true, injectMaxChars: { qq: 3100, bili: 2000 } };
+    const nowAt = (h, m) => new Date(2026, 11, 14, h, m, 0).getTime();
+    const backupDir = path.join(home, 'surfcore', 'backups');
+    const count = () => {
+      try {
+        const names = fs.readdirSync(backupDir);
+        return {
+          card: names.filter((n) => n.startsWith('memory-card-') && n.endsWith('.json') && !n.startsWith('memory-card-full')).length,
+          fullStats: names.filter((n) => n.startsWith('memory-card-full-stats-')).length,
+        };
+      } catch { return { card: 0, fullStats: 0 }; }
+    };
+    const out = {};
+    await plugin.runMemoryCardMaintenance({ now: nowAt(0, 7), config: cfg }); out.after0007 = count();
+    await plugin.runMemoryCardMaintenance({ now: nowAt(0, 17), config: cfg }); out.after0017 = count();
+    await plugin.runMemoryCardMaintenance({ now: nowAt(4, 7), config: cfg }); out.after0407 = count();
+    await plugin.runMemoryCardMaintenance({ now: nowAt(4, 17), config: cfg }); out.after0417 = count();
+    await plugin.runMemoryCardMaintenance({ now: nowAt(4, 27), config: cfg, forceDecay: true }); out.afterForce = count();
+    out.lastDecayDate = JSON.parse(fs.readFileSync(path.join(home, 'surfcore', 'memory', 'memory-card.json'), 'utf8')).lastDecayDate;
+    console.log(JSON.stringify(out));
+  `;
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    encoding: 'utf8',
+    timeout: 60 * 1000,
+    env: {
+      ...process.env,
+      DSH_HOME: home,
+      HOME: home,
+      USERPROFILE: home,
+      TEST_HOME: home,
+      PLUGIN_PATH: pluginPath,
+    },
+  });
+  assert.equal(res.status, 0, `插件维护子进程失败：${res.stderr || res.stdout}`);
+  const out = JSON.parse(String(res.stdout || '').trim().split('\n').pop());
+  assert.deepEqual(out.after0007, { card: 0, fullStats: 0 }, '00:07 未到 dailyHour，不应备份');
+  assert.deepEqual(out.after0017, { card: 0, fullStats: 0 }, '00:17 未到 dailyHour，不应备份');
+  assert.deepEqual(out.after0407, { card: 1, fullStats: 1 }, '04:07 daily decay 到期：卡与 full-stats 各备份一次');
+  assert.deepEqual(out.after0417, { card: 1, fullStats: 1 }, '当天已衰减过，不应再备份');
+  assert.deepEqual(out.afterForce, { card: 2, fullStats: 2 }, '显式 forceDecay 仍应各备份一次');
+  assert.equal(out.lastDecayDate, '2026-12-14', 'daily decay 应已执行并更新 lastDecayDate');
 });

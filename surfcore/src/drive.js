@@ -36,7 +36,7 @@ export function computeDrive({ dims, lastContactAt = 0, now = Date.now(), asleep
   // 精力是闸门：太累就不想说话；精力高时才让驱力起作用
   const gate = Math.max(0, Math.min(1, (energy - 0.15) / 0.35));
 
-  // 话题兴趣：群里正在聊她感兴趣的东西（尤其招牌词）时，「要不要插一句」的门槛会明显 lowering。
+  // 话题兴趣：群里正在聊她感兴趣的东西时，「要不要插一句」的门槛会明显 lowering。
   // 不是加进求和里（那会打乱权重），而是当乘数——兴趣是放大器，不是新的缺口。
   const interestPull = Math.max(0, Math.min(1, Number(interest) || 0));
   // 1.08 的底数：即使没聊到她感兴趣的东西，群里有人说话时也有一点被带动的可能

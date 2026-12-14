@@ -78,6 +78,9 @@ const LOCAL_EXECUTION_TOOLS = [
   'spawn_teammate', 'team_task_create', 'team_task_get', 'team_task_list', 'team_task_update',
   'plugin_manager',
   'schedule_create', 'schedule_list', 'schedule_update', 'schedule_delete',
+  // 1214 / CUA：DSH 可选 bundle dsh-cua-bundle 的桌面控制工具（当前 profile 未启用）。
+  // 它注册在全局层；启用后 QQ 仿真会话会继承 ⇒ 按本地执行工具对待。
+  'cua',
 ];
 
 /**
@@ -106,6 +109,17 @@ function collectDshToolNames() {
 }
 /** 允许出现在名单里、但不属于"本地执行"语义的名字（开发/注入器）。 */
 const DEV_TOOL_PREFIX = /^dev_/;
+
+/**
+ * 真实存在、但 DSH 工具名抽取器扫不到、也不在本仓库 node_modules 的工具。
+ *
+ *  - `cua`：DSH 可选 bundle `dsh-cua-bundle`（`@deepseek-ai/dsh-cua/lib/index.js`）注册的
+ *    桌面控制工具。注册形状是 `scope.tools.register({ name: 'cua', ... })`，**不是**
+ *    `defineTool({ name: ... })`，且它随 DSH 安装包分发、不在本仓库 `node_modules/@deepseek-ai`
+ *    ⇒ 抽取器永远找不到它。这里显式认可，避免「真名字被当假名」；等 CUA 包进本地依赖、
+ *    抽取器支持这种注册形状后，应从本白名单移除并靠真实扫描对账。
+ */
+const KNOWN_RAW_TOOLS = new Set(['cua']);
 
 /** 允许出现的 MCP 命名空间前缀（QQ 动作面）。 */
 const EXPECTED_SAFE_PREFIXES = [
@@ -214,11 +228,21 @@ test('守卫名单里的每个名字都是 DSH 真实注册的工具（防拼错
     console.log('  ⏭  跳过：未找到 DSH 工具包（设 DSH_TOOL_PACKAGES 指向 @deepseek-ai 目录即可启用）');
     return;
   }
+  // 本仓库 node_modules 可能只装了部分 @deepseek-ai 包（pnpm 静默超时/裁剪安装，见 RISK R11），
+  // 此时拿它做「假名对账」会把真实存在的本地工具大片误判成假名（本机实测 46 个）——
+  // 误判会逼人删掉真名字，方向危险。先用几个必定属于核心工具面的名字探覆盖率；
+  // 不完整就跳过并给出开启方式，等完整包集（或 DSH_TOOL_PACKAGES）再对账。
+  const coverageProbes = ['read', 'bash', 'pwsh'];
+  const missingProbe = coverageProbes.filter((n) => !dshNames.has(n));
+  if (missingProbe.length) {
+    console.log(`  ⏭  跳过：本地 @deepseek-ai 包不完整（扫不到 ${missingProbe.join(', ')}；设 DSH_TOOL_PACKAGES 指向完整 DSH 包目录后重跑）`);
+    return;
+  }
   for (const id of SIMULATION_PRESETS) {
     const { dir } = readPreset(id);
     const mod = await import(pathToFileURL(path.join(dir, 'qq-tool-restrict.mjs')).href);
     const fabricated = mod.RESTRICTED_TOOL_NAMES
-      .filter((n) => !DEV_TOOL_PREFIX.test(n) && !dshNames.has(n));
+      .filter((n) => !DEV_TOOL_PREFIX.test(n) && !KNOWN_RAW_TOOLS.has(n) && !dshNames.has(n));
     assert.deepEqual(fabricated, [],
       `${id}: 以下名字在 DSH 已安装的工具包里找不到 ⇒ restrict 会抛错并被吞掉，`
       + `限制静默失效：${fabricated.join(', ')}`);

@@ -96,7 +96,10 @@ export function createPendingRules({ stateDir, log = () => {} }) {
     /** 取最多 n 条没展示过的，供 prompt 注入。 */
     take(n = 2) {
       const d = load();
-      const picked = d.items.slice().sort((a, b) => Number(a.seen || 0) - Number(b.seen || 0) || a.at - b.at).slice(0, n);
+      // 2026-12-02（PM3）：只注入已完成分诊且判定为「需要她认」的候选；
+      // 未分诊的群聊碎片（实测每天几十条）不摆到她的日记里。
+      const eligible = d.items.filter((x) => x && x.triage && x.triage.kind === 'needs_her_input');
+      const picked = eligible.sort((a, b) => Number(a.seen || 0) - Number(b.seen || 0) || a.at - b.at).slice(0, n);
       for (const p of picked) p.seen = Number(p.seen || 0) + 1;
       save(d);
       return picked;

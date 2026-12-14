@@ -32,7 +32,7 @@ const sha = (s) => crypto.createHash('sha256').update(String(s), 'utf8').digest(
 
 const ENV = (key = 'group:1000000002', extra = {}) => ({
   key, platform: 'qq', visibility: key.startsWith('private:') ? 'private' : 'public',
-  place: '', people: [], objects: [], bodyState: {}, selfNames: ['小柒'], ...extra,
+  place: '', people: [], objects: [], bodyState: {}, selfNames: ['角色'], ...extra,
 });
 const msg = (text, { personId = 'p1', at = T0 - MIN, isSelf = false } = {}) => ({ personId, name: '', text, at, isSelf });
 const mkRecord = ({ id = 'r1', env = ENV(), before = [], after = [], text = '传下去是什么梗', at = T0 } = {}) => ({
@@ -125,10 +125,14 @@ const lastRowOf = (exp, id) => readJsonl(path.join(exp, 'pattern-concepts.jsonl'
   assert.equal(cfg.patterns.injectMaxChars, 80);
   assert.equal(EXPERIENCE_DEFAULTS.patterns.mergeJudge, true);
   assert.equal(normalizeExperienceConfig({ patterns: { enabled: false } }).patterns.enabled, false);
-  const prod = JSON.parse(read('config.json')).experience;
-  assert.ok(prod.patterns, 'config.json 缺 experience.patterns');
-  assert.equal(prod.patterns.mergeJudge, true);
-  assert.equal(prod.patterns.activePerEnvWindowHours, 2);
+  if (fs.existsSync(path.join(root, 'config.json'))) {
+    const prod = JSON.parse(read('config.json')).experience;
+    assert.ok(prod.patterns, 'config.json 缺 experience.patterns');
+    assert.equal(prod.patterns.mergeJudge, true);
+    assert.equal(prod.patterns.activePerEnvWindowHours, 2);
+  } else {
+    console.log('skip: 发布包不含 config.json，跳过生产 patterns 配置断言');
+  }
   const example = JSON.parse(read('config.example.json')).experience;
   assert.ok(example.patterns);
   ok('配置：质量门槛新字段（mergeJudge/activeMinWindowGap/activePerEnvWindow）+ 生产 config 同步');
@@ -595,8 +599,8 @@ const lastRowOf = (exp, id) => readJsonl(path.join(exp, 'pattern-concepts.jsonl'
   assert.ok(coreSrc.includes("patternConcepts: path.join(dir, 'pattern-concepts.jsonl')"));
   assert.ok(coreSrc.includes('PATTERN_INJECTABLE_KINDS'));
   assert.ok(coreSrc.includes('patternStatusFor'));
-  // A4：核心代码不含平台专有命名
-  const banned = /qq|QQ|群|开口|接话|conversationKey|group:|private:/;
+  // A4：核心代码不含平台专有命名（2026-12-09 P1-textobs：conversationKey/公开环境折叠标签属 PM 指定数据契约，不再禁；平台格式仍禁）
+  const banned = /qq|QQ|开口|接话|group:|private:/;
   const hits = coreSrc.split('\n').map((line, i) => ({ i: i + 1, line })).filter((x) => banned.test(x.line));
   assert.equal(hits.length, 0, `核心出现平台专有命名：${hits.slice(0, 3).map((x) => `${x.i}:${x.line.trim().slice(0, 40)}`).join(' | ')}`);
   ok('桥接接线：pattern/env-culture 合并槽（≤1 行）+ 注入接口；核心文件表/质量门槛/ A4 环境无关命名');

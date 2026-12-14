@@ -23,11 +23,14 @@ assert.match(bridge, /recordMemoryInboxEvent\(\{ key, kind, event, plainContent,
 assert.match(bridge, /recordSelfMemoryEvent\(key, sent\.join\('\\n'\)\)/, 'v2 发送没有记录她自己的发言');
 assert.match(bridge, /recordSelfMemoryEvent\(key, text\)/, 'v1 发送没有记录她自己的发言');
 assert.match(bridge, /isSelf: true/, '桥接 inbox 自发言没有 isSelf 标记');
-assert.match(bridge, /const memoryBlock = memoryCardPromptBlock\(\)/, 'v1/chat 角色提示没有注入记忆卡');
+// 2026-12-14（task-8）：角色提示 / qq_get_prompt 的记忆卡按会话 key 取视图（群→群版、私聊→私聊版），
+// 断言允许带 key（group/private 视图隔离由 test-issue-regressions 的 HTTP 用例钉住）。
+assert.match(bridge, /const memoryBlock = memoryCardPromptBlock\((?:key)?\)/, 'v1/chat 角色提示没有注入记忆卡');
 // 2026-11-08：桥接 11-06 起按会话传 key（群聊视角要换 promptQqGroup 文件），断言允许带参。
 assert.match(bridge, /const memoryCardText = memoryCardPromptBlock\((?:key)?\)/, 'v2 唤醒提示没有注入记忆卡');
 assert.match(bridge, /\/api\/memory-card\/notify/, '桥接缺少记忆卡容量告警端点');
-assert.match(bridge, /memoryCard: memoryCardPromptBlock\(\)/, 'qq_get_prompt 没有返回记忆卡');
+// 2026-12-14（task-8）：一代/控制台调用保留顶层 memoryCard 字段（按 key 取视图）；二代不再重复返回该字段。
+assert.match(bridge, /memoryCard: memoryCardPromptBlock\((?:key)?\)/, 'qq_get_prompt 没有返回记忆卡（一代/控制台保留字段）');
 
 // 2) B站 调度器：每次醒来的统一上下文里有记忆卡（仅 B站 公开 scope）。
 assert.match(scheduler, /memoryCardPromptBlock\('bili'\)/, 'B站调度器没有注入记忆卡');

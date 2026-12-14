@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 // 2026-11-08（task-12）：主题索引也要分视图——群聊注入只列「群里能说」的样本，
 // 私聊样本只在私聊视图的 _index.md 里。来源判断复用 memory-card 的 originKindOf。
-import { canEnterGroupView, isPureMediaPlaceholderText, originKindOf, resolveMemoryCardPaths } from './memory-card.js';
+import { canEnterGroupView, isNoteRecord, isPureMediaPlaceholderText, originKindOf, resolveMemoryCardPaths } from './memory-card.js';
 // 2026-11-22：主题事实行要能标出「这条记忆带图」——指针落回相册路径的逻辑在 memory-media。
 import { DEFAULT_ALBUM_DIR, formatMediaMarker, projectMediaList } from './memory-media.js';
 // 2026-11-29（P1 记忆卡 self 标注）：主题行也要标「谁说的/谁发的」，她自己的记录一律「你自己」——
@@ -148,6 +148,31 @@ function stripMarkers(text) {
     .trim();
 }
 
+// ── 2026-12-14（task-9）：回顾笔记不进主题层 ────────────────────────────────
+// 起因（审查 B）：桥接 digest 写的回顾是 source='manual' + tag 回顾，不是 source='digest'；
+// rebuildTopics 只跳过 source==='digest'，于是 137 条回顾摘要被当事实累积进主题页
+// （群里的规矩.md 里混入 24 条私聊回顾），group prompt 的 topic 目录和 qq_memory_topic 都被污染。
+// 这里用「回顾」本身的口径（digest 源 / 回顾标签 / 回顾标题 / 回顾正文格式）识别，避免误伤
+// source='manual' 的正常手动记忆、以及 qq-action 的「她做过：画了一张图」这类主题事实。
+const RECAP_TITLE_RE = /^(?:最近回顾|昨天你们聊过|每日回顾)/;
+const RECAP_FACT_RE = /^(?:\d{4}-\d{2}-\d{2}[~～]\d{4}-\d{2}-\d{2}\s*(?:私聊|群\s*\d*|桌宠)|昨天你们聊过|最近回顾|每日回顾)/;
+
+/** 一条卡记录是不是「回顾笔记」（不是原始事实）。 */
+export function isRecapRecord(record) {
+  if (!record) return false;
+  if (String(record.source || '') === 'digest') return true;
+  const tags = Array.isArray(record.tags) ? record.tags : [];
+  if (tags.includes('回顾')) return true;
+  if (RECAP_TITLE_RE.test(String(record.title || ''))) return true;
+  return isNoteRecord(record) && RECAP_FACT_RE.test(String(record.text || '').trim());
+}
+
+/** 一行主题事实（不含 `- 日期 ` 前缀）是不是旧回顾摘要。 */
+export function isRecapFactText(text) {
+  const t = stripMarkers(text);
+  return RECAP_FACT_RE.test(t);
+}
+
 function normFactKey(text) {
   return stripMarkers(text).replace(/\s+/g, '').slice(0, 40);
 }
@@ -262,7 +287,8 @@ export function rebuildTopics(card, memoryDir, now = Date.now()) {
   const NOISE = /(里聊到|你自己说了|没干啥|规则退成印象|体检跑完|记忆整理|助手指令|\[助手\])/;
   const buckets = new Map(REBUILD_TOPICS.map((t) => [t.name, []]));
   for (const record of card?.records || []) {
-    if (String(record?.source || '') === 'digest') continue;
+    // 2026-12-14（task-9）：回顾摘要不是主题事实；跳过回顾笔记，避免私聊回顾混进主题页/群目录。
+    if (isRecapRecord(record)) continue;
     const body = `${record?.title || ''} ${record?.text || ''}`;
     if (NOISE.test(body)) continue;
     const name = classifyRecord(record);
@@ -301,7 +327,10 @@ export function rebuildTopics(card, memoryDir, now = Date.now()) {
     let old = '';
     try { old = fs.readFileSync(file, 'utf8'); } catch {}
     const preserved = readPreservedSections(old);
-    const existingFacts = old.split('\n').filter((l) => l.startsWith('- ')).map(parseFactLine).filter(Boolean);
+    // 2026-12-14（task-9）：累积模式会把旧文件里的行一直保留——旧版本写进来的回顾摘要
+    // 也要在重建时一并剔除，否则“跳过新回顾”只能止血、旧回顾仍永久留在主题页。
+    const existingFacts = old.split('\n').filter((l) => l.startsWith('- ')).map(parseFactLine).filter(Boolean)
+      .filter((f) => !isRecapFactText(f.text));
     const incoming = buckets.get(name) || [];
     const merged = mergeFacts(existingFacts, incoming);
     let facts = merged.facts;
@@ -372,12 +401,16 @@ export function rebuildTopics(card, memoryDir, now = Date.now()) {
     for (const stat of topicStats) {
       const groupFacts = groupFactsByTopic.get(stat.name) || [];
       if (group) {
+        // 2026-12-14（task-9）：没有 group/public 事实的主题不进群目录（旧实现有 ## 摘要 就列，
+        // 哪怕样本全是私聊）。有 group 事实且有人工摘要时保留摘要（它是主题级策展结论；
+        // 全量/群正文已由 readTopic/searchTopics 的 view 过滤，摘要本身如需严格按来源拆分，
+        // 需要单独的群摘要字段，本任务不改文件格式，已列给 root）。
+        if (!groupFacts.length) continue;
         if (stat.hasSummary) {
-          lines.push(indexLineFor(stat.name, groupFacts.length ? groupFacts : [{ date: stat.latest }], stat.conclusion));
+          lines.push(indexLineFor(stat.name, groupFacts, stat.conclusion));
           topics += 1;
           continue;
         }
-        if (!groupFacts.length) continue;
         const gConc = pickConclusion(groupFacts, { stateTopic: STATE_TOPICS.has(stat.name) });
         lines.push(indexLineFor(stat.name, groupFacts, gConc.text));
         topics += 1;
@@ -559,8 +592,87 @@ function mediaForFactText(text, index) {
   return projectMediaList(raw, { albumDir: index.albumDir });
 }
 
-/** 读一个主题的正文。withMedia=true 时在带图的事实行尾加 ` 📎` 标记（只加在内存里，不改文件）。 */
-export function readTopic(memoryDir, name, { withMedia = true, albumDir = DEFAULT_ALBUM_DIR } = {}) {
+// ── 2026-12-14（task-9）：主题正文的群视角过滤（纯 memory-topics 内实现）────────────
+// 主题正文把私聊/群事实混在同一个文件里；review P0-3 只修了 memory-search，qq_memory_topic
+// 仍会把整页（含私聊事实）返回给群会话。这里按「日期+正文」回查热卡补 originKind，
+// 群视角只放行 group/public 事实，并跳过没有来源依据的「摘要 / 手写」段（可能含私聊结论）。
+// 注意：bridge 的 /api/socialV2/memory-topic 还需把 view 传进来（本任务不改 bridge，已列给 root）。
+const RECALL_ORIGIN_INDEX_CACHE = new Map(); // cardPath -> { mtimeMs,size,ino,ctimeMs,map }
+
+function buildRecallOriginIndex(memoryDir) {
+  const cardPath = resolveMemoryCardPaths(memoryDir).json;
+  let stat = null;
+  try { stat = fs.statSync(cardPath); } catch { return null; }
+  const cached = RECALL_ORIGIN_INDEX_CACHE.get(cardPath);
+  if (cached
+    && cached.mtimeMs === stat.mtimeMs
+    && cached.size === stat.size
+    && cached.ino === stat.ino
+    && cached.ctimeMs === stat.ctimeMs) return cached.map;
+  const map = new Map();
+  try {
+    const raw = JSON.parse(fs.readFileSync(cardPath, 'utf8'));
+    for (const record of Array.isArray(raw?.records) ? raw.records : []) {
+      const day = String(record?.createdAt || '').slice(0, 10);
+      const text = factTextOf(record);
+      if (!day || !text) continue;
+      const key = `${day}|${mediaKeyText(text)}`;
+      const kind = originKindOf(record);
+      const set = map.get(key);
+      if (set) set.add(kind);
+      else map.set(key, new Set([kind]));
+    }
+  } catch {
+    return null;
+  }
+  RECALL_ORIGIN_INDEX_CACHE.set(cardPath, { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, ctimeMs: stat.ctimeMs, map });
+  return map;
+}
+
+function isGroupVisibleFactText(text, originIndex) {
+  if (!originIndex) return false;
+  const m = String(text || '').match(/^(\d{4}-\d{2}-\d{2}) (?:\[[a-z]+\] )?(.+)$/);
+  if (!m) return false;
+  const kinds = originIndex.get(`${m[1]}|${mediaKeyText(m[2])}`);
+  return Boolean(kinds && (kinds.has('group') || kinds.has('public')));
+}
+
+/** 群视角：只留 group/public 事实行；摘要/手写段无来源依据，一并跳过。没有可展示事实则返回 ''。 */
+function filterTopicTextForView(text, memoryDir, view) {
+  if (view !== 'group') return text;
+  const originIndex = buildRecallOriginIndex(memoryDir);
+  if (!originIndex) return '';
+  const preserved = readPreservedSections(text);
+  const summaryLine = preserved.summary ? `- ${preserved.summary}` : '';
+  let summaryDropped = false;
+  let inManual = false;
+  const out = [];
+  let keptFacts = 0;
+  for (const line of String(text || '').split('\n')) {
+    const heading = line.match(/^##\s+(.+?)\s*$/);
+    if (heading) {
+      const section = `## ${heading[1]}`;
+      inManual = section === '## 手写';
+      if (section === '## 摘要' || section === '## 手写') continue;
+      out.push(line);
+      continue;
+    }
+    if (inManual) continue;
+    if (!summaryDropped && summaryLine && line.trim() === summaryLine) { summaryDropped = true; continue; }
+    if (line.startsWith('- ')) {
+      if (!isGroupVisibleFactText(line.slice(2), originIndex)) continue;
+      keptFacts += 1;
+    }
+    out.push(line);
+  }
+  return keptFacts ? out.join('\n') : '';
+}
+
+/**
+ * 读一个主题的正文。withMedia=true 时在带图的事实行尾加 ` 📎` 标记（只加在内存里，不改文件）。
+ * view='group'：只返回群/public 来源事实（供群会话调用；bridge 需传 view，见上方注释）。
+ */
+export function readTopic(memoryDir, name, { withMedia = true, albumDir = DEFAULT_ALBUM_DIR, view = 'private' } = {}) {
   const paths = resolveTopicPaths(memoryDir);
   const file = path.join(paths.dir, `${safeName(name)}.md`);
   let text = '';
@@ -568,6 +680,10 @@ export function readTopic(memoryDir, name, { withMedia = true, albumDir = DEFAUL
     text = fs.readFileSync(file, 'utf8');
   } catch {
     return '';
+  }
+  if (view === 'group') {
+    text = filterTopicTextForView(text, memoryDir, 'group');
+    if (!text.trim()) return '';
   }
   if (!withMedia) return text;
   const index = recallMediaIndex(memoryDir, albumDir);
@@ -588,8 +704,9 @@ export function readTopic(memoryDir, name, { withMedia = true, albumDir = DEFAUL
  * 在主题文件里搜关键词，返回 [{ topic, line, media? }]。
  * media 只在命中记录带图时出现（[{kind, albumId, messageId, desc, path}]），
  * 不带图的命中结构和以前完全一样。
+ * view='group'：只搜群/public 来源事实（跳过私聊/摘要/手写）。
  */
-export function searchTopics(memoryDir, query, limit = 12, { withMedia = true, albumDir = DEFAULT_ALBUM_DIR } = {}) {
+export function searchTopics(memoryDir, query, limit = 12, { withMedia = true, albumDir = DEFAULT_ALBUM_DIR, view = 'private' } = {}) {
   const q = String(query || '').trim();
   if (!q) return [];
   const paths = resolveTopicPaths(memoryDir);
@@ -605,12 +722,18 @@ export function searchTopics(memoryDir, query, limit = 12, { withMedia = true, a
     if (mediaIndex === undefined) mediaIndex = withMedia ? recallMediaIndex(memoryDir, albumDir) : null;
     return mediaIndex;
   };
+  let originIndex; // undefined=还没算; 仅 group 视角需要
+  const getOriginIndex = () => {
+    if (originIndex === undefined) originIndex = view === 'group' ? buildRecallOriginIndex(memoryDir) : null;
+    return originIndex;
+  };
   for (const f of files) {
     let body = '';
     try { body = fs.readFileSync(path.join(paths.dir, f), 'utf8'); } catch { continue; }
     for (const line of body.split('\n')) {
       if (!line.startsWith('- ')) continue;
       if (!line.includes(q)) continue;
+      if (view === 'group' && !isGroupVisibleFactText(line.slice(2), getOriginIndex())) continue;
       const hit = { topic: f.replace(/\.md$/, ''), line: line.slice(2, 140) };
       if (withMedia) {
         const media = mediaForFactText(hit.line, getMediaIndex());

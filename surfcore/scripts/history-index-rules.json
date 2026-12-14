@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "comment": "记忆Wiki 索引构建规则（可配置，改这里不用改 build-history-index.mjs）。结构判据优先、词表兜底：tool/result 的 isError=true 本身就是「被系统拒绝/纠正」的结构信号，reason 原文入库；markers 只在 structural.enabled=false 时当兜底词表用（保留旧行为）。",
+  "sessionLog": {
+    "correction": {
+      "structural": {
+        "enabled": true,
+        "recordWhen": "isError",
+        "excludeToolNames": []
+      },
+      "markers": [
+        "说话前检查",
+        "该私聊",
+        "先别发",
+        "别在群里"
+      ]
+    },
+    "timeline": {
+      "heading": "【环境时间线】",
+      "innerHeadings": ["【此刻】"],
+      "comment": "只解析【环境时间线】段内的「- N 小时/分钟/天前 群友|管理员|你 …」行；别的注入块（【你查到的东西】/【最近回顾】/【关于你自己】等）里的同形行一律不解析，防回灌伪造。"
+    }
+  },
+  "redaction": {
+    "comment": "脱敏词表之外的结构规则写死在脚本里（24+ 字母数字串、随机 token 形态、URL 编码 key、大写 SK- 等）；这里只补充需要精确替换的额外凭据文件路径（相对 repo 根）。",
+    "extraSecretFiles": [],
+    "exactSecretSources": [
+      "state/console-token",
+      "state/social-v2.json",
+      "config.json"
+    ]
+  }
+}

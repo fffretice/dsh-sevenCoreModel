@@ -19,6 +19,9 @@
 | 运行状态 | `surfcore/state/` | 情绪、驱力、因果、日志、会话快照 |
 | 经验核心状态 | `surfcore/state/experience/` | 经验记录（含上下文窗口）、shadow 预览、场景画像、素材登记——默认关闭 |
 | 感知缓存 | `surfcore/state/voice-transcripts.json`、`surfcore/state/album/` | 本地语音转写与图片相册（只在本机，不随包分发） |
+| 记忆 Wiki | `surfcore/state/history-index.sqlite`、`research-jobs/`、`retrieval-notes/`、`wiki-usage.jsonl` | 本地全文索引（会话日志+笔记）、深查作业/笔记（24h 过期）、使用计数；不随包分发 |
+| 撤回账本 | `surfcore/state/sent-message-ids.jsonl` | 她发出的消息 id、会话 key、时间、正文前 40 字；最多 500 条；不随包分发 |
+| 发送前检查 | `surfcore/state/answer-wake.jsonl`、`presend-check.jsonl`、`language-prefetch-log.jsonl` | shadow/live 判断行，草稿/证据截断、限量轮转；不随包分发 |
 | 控制台令牌 | `surfcore/state/console-token` | 本机控制台鉴权 |
 
 `state/` 里会有**原始聊天内容**（`social-v2.json` 的最近消息、`bridge.log` 的日志）。

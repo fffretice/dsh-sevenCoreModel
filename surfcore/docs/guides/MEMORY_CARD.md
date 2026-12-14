@@ -264,7 +264,7 @@ retention = importance
 
 QQ 桥接侧还有：
 
-- 角色提示 / 二代唤醒提示 / `qq_get_prompt` 的 `memoryCard` 字段都读同一份 `memory-card-prompt-qq.md`。
+- 角色提示 / 二代唤醒提示（v2 `qq_get_prompt` 已不再重复返回顶层 `memoryCard`，记忆卡随 `role.hint` 按会话 key 返回）/ 旧版 `memoryCard` 字段都读同一份 `memory-card-prompt-qq*.md`。
 - 全量卡没有对应的 prompt 文件，所以桥接/调度器**没有**加载全量卡的代码路径；以后要接「按需加载全量片段」，
   从 `/memory-card/full?q=` 或 `recallFullMemory()` 取，不要改成常驻注入。
 

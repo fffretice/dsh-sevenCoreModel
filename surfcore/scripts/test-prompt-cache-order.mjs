@@ -8,6 +8,10 @@
 //   C = 改动后 + enabled=true（新顺序）；
 //   B0 = 改动后 + config 里根本没有 promptCacheOrder（默认值）。
 //   · A/B/B0 必须**逐字节相等**（含换行、顺序）——killswitch 能完全回滚；
+//     基线快照是 2026-12-08（promptCacheOrder 实现前）。之后**与排序无关**的已批准文案变更
+//     登记在 POST_BASELINE_PROMPT_DELTAS（目前只有 12-14「最近做过的事」去处提示）：
+//     先把当前输出里的已知增量精确剥掉、并要求它恰好出现 1 次，再与基线逐字节比对。
+//     若以后改文案/回退改动，请同步更新这个清单（缺了或重复都会直接红）。
 //   · B/C 的块快照（id + text）必须完全一致：只换顺序，块内容一个都不丢；
 //   · C 的输出必须等于「按 L0→L1→L2→L3 重排块文本」——证明排序真的生效；
 //   · 同会话两次唤醒：C 的 L0+L1 段（稳定前缀）字节相同、hash 相同；A 的公共前缀极短；
@@ -94,11 +98,10 @@ async function render(rootDir, { config = BASE_CONFIG, nowMs = FIXED_NOW, seed =
 
 // ── 找改动前快照，拼一个只含 src/ + scripts/ 的临时基线仓库 ────────────────────
 function findBaseline() {
-  const hit = fs.readdirSync(path.join(root, 'src'))
+  return path.join(root, 'src', fs.readdirSync(path.join(root, 'src'))
     .filter((f) => /^bridge\.js\.bak-pre-promptcache-\d{8}-\d{6}$/.test(f))
     .sort()
-    .pop();
-  return hit ? path.join(root, 'src', hit) : '';
+    .pop() || '');
 }
 
 async function makeBaselineRepo(baselineFile) {
@@ -148,9 +151,30 @@ const DYNAMIC_MARKERS = [
   ['金额小数', /¥\d+\.\d+/],
 ];
 
+// 基线（2026-12-08）之后批准过的、与 prompt 排序无关的文案增量。
+// 2026-12-14：outcomesPromptLine 从「逐条行动/后果」改成一句去处提示；此前在测试夹具里
+// 旧版返回空串（causal 日志为空），所以基线 A 没有这一行，而当前 B/B0 恒有。
+// A/B 仍要求逐字节一致：精确剥掉已知增量（并断言恰好出现一次）后再比。
+const POST_BASELINE_PROMPT_DELTAS = [
+  {
+    id: '2026-12-14 去处提示（outcomesPromptLine）',
+    text: '\n【你最近自己做过的事】不逐条摆在这儿了；想回看就自己翻：房间笔记（qq_room_read）、记忆库（memory_db_quickSearch）。\n',
+  },
+];
+function alignToBaseline(prompt) {
+  let out = String(prompt);
+  for (const delta of POST_BASELINE_PROMPT_DELTAS) {
+    const first = out.indexOf(delta.text);
+    assert.ok(first >= 0, `当前 prompt 缺少已知 post-baseline 增量「${delta.id}」（改文案/回退时请同步更新 POST_BASELINE_PROMPT_DELTAS）`);
+    assert.equal(out.indexOf(delta.text, first + 1), -1, `已知 post-baseline 增量「${delta.id}」出现了多次，A/B 对齐不再可靠`);
+    out = out.slice(0, first) + out.slice(first + delta.text.length);
+  }
+  return out;
+}
+
 const baselineFile = findBaseline();
-if (!baselineFile || !fs.existsSync(baselineFile)) {
-  // 发布包不携带实现期 .bak 快照（隐私口径），A/B 部分按 skip 处理；其余断言照跑。
+if (!baselineFile || !fs.existsSync(baselineFile) || !fs.statSync(baselineFile).isFile()) {
+  // 发布包不携带实现期 .bak 快照（隐私口径），A/B 部分按 skip 处理。
   console.log('skip: 发布包不含改动前快照 src/bridge.js.bak-pre-promptcache-*（A/B 部分跳过）');
   process.exit(0);
 }
@@ -159,15 +183,15 @@ const baselineRoot = await makeBaselineRepo(baselineFile);
 try {
   console.log(`基线：${path.relative(root, baselineFile)}（${fs.statSync(baselineFile).size} 字节）`);
 
-  // ── 1) A/B 逐字节：killswitch 关闭时 = 改前 ────────────────────────────────
+  // ── 1) A/B 逐字节：killswitch 关闭时 = 改前（+ 已登记的 post-baseline 文案增量）────
   const A = await render(baselineRoot);
   const B = await render(root, { config: withOrder(false) });
   const B0 = await render(root); // 默认（config 里没有 promptCacheOrder）
   for (const id of Object.keys(A.prompts)) {
-    assert.equal(B.prompts[id], A.prompts[id], `A/B 不一致：${id}（开关关闭时应逐字节等于改前）`);
-    assert.equal(B0.prompts[id], A.prompts[id], `A/B0 不一致：${id}（配置缺省时应等于关闭）`);
+    assert.equal(alignToBaseline(B.prompts[id]), A.prompts[id], `A/B 不一致：${id}（开关关闭时应逐字节等于改前；已剥离 ${POST_BASELINE_PROMPT_DELTAS.length} 处已知 post-baseline 增量）`);
+    assert.equal(alignToBaseline(B0.prompts[id]), A.prompts[id], `A/B0 不一致：${id}（配置缺省时应等于关闭；已剥离已知增量）`);
   }
-  pass(`killswitch：改前 vs enabled=false / 缺省配置，${Object.keys(A.prompts).length} 条 prompt 逐字节相同`);
+  pass(`killswitch：改前 vs enabled=false / 缺省配置，${Object.keys(A.prompts).length} 条 prompt 剥离 ${POST_BASELINE_PROMPT_DELTAS.length} 处已知 post-baseline 增量后逐字节相同`);
 
   // ── 2) 内容集合一致 + 新顺序真的是分层拼接 ────────────────────────────────
   const C = await render(root, { config: withOrder(true), capture: true });

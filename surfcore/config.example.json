@@ -138,11 +138,6 @@
     "enabled": true,
     "maxReplyChars": 500,
     "mustReplyKeywords": [
-      "deepseek",
-      "群友A鱼",
-      "招牌词",
-      "招牌词",
-      "d指导",
       "在吗"
     ],
     "contextWindow": 20,
@@ -211,7 +206,14 @@
       "stickerNote": true,
       "collectSticker": true,
       "getSelfImage": true,
-      "sendVoice": false
+      "historySearch": true,
+      "historyResearch": true,
+      "sendVoice": false,
+      "recall": true
+    },
+    "recall": {
+      "enabled": true,
+      "windowMs": 120000
     },
     "wake": {
       "defaultMode": "diving",
@@ -223,24 +225,10 @@
       "recommendedSleepMinMs": 300000,
       "recommendedSleepMaxMs": 7200000,
       "recommendedProbability": 0.05,
-      "recommendedKeywords": [
-        "群友A鱼",
-        "DeepSeek",
-        "deepseek",
-        "DS",
-        "D老师",
-        "d老师",
-        "D指导",
-        "d指导",
-        "D师傅",
-        "d师傅",
-        "深度求索",
-        "招牌词",
-        "招牌词",
-        "DeepSeek V3",
-        "DeepSeek R1",
-        "R1"
-      ],
+      "answerWake": {
+        "enabled": "off"
+      },
+      "recommendedKeywords": [],
       "recommendedAtMention": true,
       "recommendedNameMention": true,
       "recommendedQuestion": true,
@@ -366,6 +354,18 @@
       "maxAgeMinutes": 720,
       "wake": true,
       "includePrivate": true
+    },
+    "historySearch": {
+      "enabled": true,
+      "perMinuteLimit": 30
+    },
+    "historyResearch": {
+      "enabled": true,
+      "perConvCooldownMs": 600000,
+      "dailyLimit": 30,
+      "maxQuestionChars": 500,
+      "maxNoteFiles": 2000,
+      "stallWarnMs": 600000
     },
     "initialPromptMaxChars": 2000,
     "media": {
@@ -658,6 +658,9 @@
         "max": 2000,
         "retentionDays": 60
       },
+      "textObservations": {
+        "enabled": false
+      },
       "concepts": {
         "enabled": true,
         "batchMax": 12,
@@ -766,6 +769,11 @@
       "presendTokenCap": 60000,
       "prefetchTotalTimeoutMs": 6000,
       "presendModel": "deepseek-flash",
+      "actionFit": {
+        "enabled": true,
+        "minConfidence": 0.75,
+        "timeoutMs": 1800
+      },
       "killSwitch": false,
       "preferredFacts": 3,
       "minFactChars": 8,
@@ -782,6 +790,12 @@
       "qualityGate": true,
       "presendGlobalScope": true,
       "presendCrossWindowSimilarity": 0.8
+    }
+  },
+  "languageCore": {
+    "presendLookup": {
+      "enabled": "off",
+      "sampleRate": 1
     }
   },
   "pendingTriage": {

@@ -33,6 +33,15 @@ export const STYLE_DEFAULTS = Object.freeze({
     maxRatio: 0.15,      // 最多 15% 的句子带惊叹（每 20 条最多 3 条）
     // 成簇策略写在 exclaimHint 里（连续 3 条才压），不单独配置
   },
+  // 2026-12-03：点评式接话——「看一眼 + 一句短评价」的模板，鱼味最重的一种。
+  // 只做结构统计，不拦消息；比例高时给她一条事实提示（她自己决定换不换动作）。
+  commenty: {
+    window: 12,
+    minSample: 8,
+    recentN: 8,          // 看最近 8 条文字消息
+    recentHits: 4,       // 其中 ≥4 条是这种短评价
+    minIntervalMs: 3 * 60 * 60 * 1000,
+  },
 });
 
 // 检测用词表（不是生成词表——只用来数「她有没有用」，生成交给模型自己选）
@@ -71,6 +80,8 @@ export function normalizeStyle(raw) {
       selfExclaims: Array.isArray(v.selfExclaims) ? v.selfExclaims.filter((x) => x && x.word).slice(-STYLE_DEFAULTS.exclaim.window) : [],
       // 2026-11-19：语气词提示的降频时间戳——normalizeStyle 是手建白名单，不加这行就会被丢掉
       lastExclaimHintAt: Number(v.lastExclaimHintAt) || 0,
+      recentCommentFlags: Array.isArray(v.recentCommentFlags) ? v.recentCommentFlags.map(Boolean).slice(-STYLE_DEFAULTS.commenty.window) : [],
+      lastCommentHintAt: Number(v.lastCommentHintAt) || 0,
       recentExclaimFlags: Array.isArray(v.recentExclaimFlags)
         ? v.recentExclaimFlags.map((x) => (typeof x === 'string' ? x : (x === true ? '(旧)' : null))).slice(-STYLE_DEFAULTS.exclaim.window)
         : [],
@@ -113,6 +124,25 @@ function detectExclaim(text) {
   return null;
 }
 
+/**
+ * 2026-12-03：点评式接话的结构判定（纯结构，不做语义/关键词判断）
+ * 「看一眼、一句短评价」：短（3–22 字）、无问号、无逗号、句尾「（」、开头或后半像评价。
+ * 只用于统计，不拦消息。
+ */
+export function isCommentyText(text = '') {
+  const body = q(text);
+  if (!body) return false;
+  if (/^\[(表情|图片|视频|语音|表情包|截图|文件|卡片)/.test(body)) return false;
+  const core = body.replace(/[（(]\s*$/, '').trim();
+  if (!core || core.length < 3 || core.length > 22) return false;
+  if (!/[（(]\s*$/.test(body)) return false;
+  if (/[？?]/.test(core)) return false;
+  if (/(吗|呢|嘛|吧)$/.test(core)) return false;
+  if (/[，,、]/.test(core)) return false;
+  return /^(这|那|整|真|确实|挺|太|够|好|有点|也是|都|不|可|能|该|看|听起来|感觉|是|帽子|全|光|上)/.test(core)
+    || /(挺|确实|太|够|倒|真|才|还|就|都|也|很|快|只能|算是|有点|正常|离谱|可爱|漂亮|土|坏|严重|绝)/.test(core);
+}
+
 export function recordSample(state, { key, self = false, text = '', at = Date.now() } = {}) {
   const st = normalizeStyle(state);
   if (!key) return st;
@@ -142,6 +172,11 @@ export function recordSample(state, { key, self = false, text = '', at = Date.no
     bucket.recentSemiFlags = Array.isArray(bucket.recentSemiFlags) ? bucket.recentSemiFlags : [];
     bucket.recentSemiFlags.push(_isSemi);
     bucket.recentSemiFlags = bucket.recentSemiFlags.slice(-STYLE_DEFAULTS.exclaim.window);
+    // 2026-12-03：点评式接话的结构判定（短、无问句、无逗号、句尾「（」、开头像评价）
+    const _isCommenty = isCommentyText(body);
+    bucket.recentCommentFlags = Array.isArray(bucket.recentCommentFlags) ? bucket.recentCommentFlags : [];
+    bucket.recentCommentFlags.push(_isCommenty);
+    bucket.recentCommentFlags = bucket.recentCommentFlags.slice(-STYLE_DEFAULTS.commenty.window);
     if (ex) {
       bucket.selfExclaims = Array.isArray(bucket.selfExclaims) ? bucket.selfExclaims : [];
       bucket.selfExclaims.push({ word: ex.word, level: ex.level, at });
@@ -170,10 +205,21 @@ export function styleLine(state, { key, at = Date.now(), opts = {} } = {}) {
   // 2026-11-04：从「每天一次」改成「非睡眠时段每 3 小时一次」。
   // 8:00 之前一律不说——半夜没人聊天，提醒她「话说长了」没有意义。
   const hour = new Date(at).getHours();
-  if (hour < Number(opts.dayStartHour ?? STYLE_DEFAULTS.dayStartHour)) return { state: st, line: '' };
   const minGap = Number(opts.minIntervalMs ?? STYLE_DEFAULTS.minIntervalMs);
-  if (Number(bucket.lastPromptAt) && at - Number(bucket.lastPromptAt) < minGap) return { state: st, line: '' };
   if (bucket.selfN < Number(opts.minSelf ?? STYLE_DEFAULTS.minSelf)) return { state: st, line: '' };
+  // 2026-12-03：点评式接话先算（它比「长句/列点」更容易在半夜出现，所以不受 8:00 门槛限制；
+  // 也不受别的风格提示 3 小时节流影响，否则长句提示占坑后它就永远轮不到）。
+  const cCfg = STYLE_DEFAULTS.commenty;
+  const cFlags = Array.isArray(bucket.recentCommentFlags) ? bucket.recentCommentFlags : [];
+  const cSampleN = cFlags.length;
+  const cRatio = cSampleN ? cFlags.filter(Boolean).length / cSampleN : 0;
+  const cRun = (() => { let n = 0; for (let i = cFlags.length - 1; i >= 0; i--) { if (cFlags[i]) n++; else break; } return n; })();
+  const cRecent = cFlags.slice(-Number(cCfg.recentN || 8));
+  const cRecentHits = cRecent.filter(Boolean).length;
+  const isCommenty = cSampleN >= cCfg.minSample && cRecentHits >= Number(cCfg.recentHits || 4)
+    && (!Number(bucket.lastCommentHintAt) || at - Number(bucket.lastCommentHintAt) >= cCfg.minIntervalMs);
+  if (hour < Number(opts.dayStartHour ?? STYLE_DEFAULTS.dayStartHour) && !isCommenty) return { state: st, line: '' };
+  if (!isCommenty && Number(bucket.lastPromptAt) && at - Number(bucket.lastPromptAt) < minGap) return { state: st, line: '' };
 
   const selfAvg = avg(bucket.selfLens);
   const otherAvg = avg(bucket.otherLens);
@@ -198,7 +244,7 @@ export function styleLine(state, { key, at = Date.now(), opts = {} } = {}) {
   const otherSemiRatio = bucket.otherN ? Number(bucket.otherSemi || 0) / bucket.otherN : 0;
   const isSemi = bucket.selfN >= 10 && semiSampleN >= 5 && selfSemiRatio >= 0.5;
   let line = '';
-  if (isLong || isSelfy || isListy || isQuiet || isSemi) {
+  if (isLong || isSelfy || isListy || isQuiet || isSemi || isCommenty) {
     // 2026-11-19（review-talk-normal）：原来写「你最近 2100 条」，但 selfN 是累计；
     // 而且用的是 avg 不是中位。改成「累计」+ 真中位（数组排序取中）。
     const med = (arr) => {
@@ -223,6 +269,12 @@ export function styleLine(state, { key, at = Date.now(), opts = {} } = {}) {
         + (run >= 3 ? `（最后 ${run} 条连着带）` : '')
         + `；群里 ${Math.round(otherSemiRatio * 100)}%\n`;
       line += `  · 「（」是你作为人的习惯，别一起戒——少说空话就行\n`;
+    }
+    if (isCommenty) {
+      // 只报事实，不写「别这样」：把判断权还给她（管理员 11-06 的要求）。
+      line += `- 最近 ${cRecent.length} 条文字里 ${cRecentHits} 条是「看一眼、一句短评价」（短句、不带问、句尾「（」）\n`;
+      line += `  · 可以接人的话、问一句，或者只发个图——不用每件事都评一句\n`;
+      bucket.lastCommentHintAt = at;
     }
   }
   if (!line || dailyLimit < 1) return { state: st, line: '' };

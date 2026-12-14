@@ -52,6 +52,13 @@ const WEBP_VP8X = (() => {
   return buf;
 })();
 
+// 大图夹具：保留合法 PNG 头（签名 + IHDR 1x1）后面补零；尺寸预算测试只关心字节数。
+function paddedPng(totalBytes) {
+  const buf = Buffer.alloc(totalBytes, 0);
+  PNG.copy(buf, 0);
+  return buf;
+}
+
 // ── 消息段 → 媒体元数据 ─────────────────────────────────────────────────────
 await test('extractMediaFromSegments 保留表情包字段（image / mface / face）', async () => {
   const h = await bridgeHarness();
@@ -149,16 +156,63 @@ await test('fetchOneBotImage 表情优先 CDN，普通图片优先 get_image', a
   } finally { await h.close(); }
 });
 
-await test('emojiCdnCandidates 只接受十六进制 id（防任意 URL 拼接）', async () => {
+await test('emojiCdnCandidates 只接受十六进制 id（raw300.gif 失败后回退 raw300.png；防任意 URL 拼接）', async () => {
   const h = await bridgeHarness();
   try {
     const valid = h.emojiCdnCandidates('f96bf2d2d93c3530d5eb148f55206fb1');
-    assert.equal(valid.length, 1);
+    assert.equal(valid.length, 2, '候选必须是 raw300.gif + raw300.png 两个');
     assert.equal(valid[0], 'https://gxh.vip.qq.com/club/item/parcel/item/f9/f96bf2d2d93c3530d5eb148f55206fb1/raw300.gif');
+    assert.equal(valid[1], 'https://gxh.vip.qq.com/club/item/parcel/item/f9/f96bf2d2d93c3530d5eb148f55206fb1/raw300.png');
     for (const bad of ['', 'abc', '../../etc/passwd', 'f96bf2d2d93c3530d5eb148f55206fb1/../../x', '中文', null]) {
       assert.equal(h.emojiCdnCandidates(bad).length, 0, `非法 emoji_id 不得拼 URL：${bad}`);
     }
   } finally { await h.close(); }
+});
+
+await test('旧/静态表情：raw300.gif 失败回退 raw300.png，失败 URL 记负缓存不反复重试', async () => {
+  const ID = 'f96bf2d2d93c3530d5eb148f55206fb1';
+  const GIF_URL = `https://gxh.vip.qq.com/club/item/parcel/item/f9/${ID}/raw300.gif`;
+  const PNG_URL = `https://gxh.vip.qq.com/club/item/parcel/item/f9/${ID}/raw300.png`;
+  const called = [];
+  const h = await bridgeHarness({
+    globals: {
+      safeFetchBuffer: async (url) => {
+        called.push(String(url));
+        if (String(url) === GIF_URL) throw new Error('图片抓取失败：HTTP 404');
+        if (String(url) === PNG_URL) return { buffer: PNG, mimeType: 'image/png' };
+        throw new Error('unexpected url');
+      }
+    }
+  });
+  try {
+    // 第一次：gif 404 → 自动追加并尝试 raw300.png 成功
+    const first = await h.fetchOneBotImage({ kind: 'sticker', emojiId: ID });
+    assert.ok(first?.buffer?.length, 'gif 失败后应回退拿到 png');
+    assert.deepEqual(called, [GIF_URL, PNG_URL], '必须先试 gif，失败后再试 png');
+
+    // 第二次：失败的 gif 命中负缓存直接跳过，只再取 png
+    const second = await h.fetchOneBotImage({ kind: 'sticker', emojiId: ID });
+    assert.ok(second?.buffer?.length);
+    assert.deepEqual(called, [GIF_URL, PNG_URL, PNG_URL], '已失败的 raw300.gif 不应反复重试');
+  } finally { await h.close(); }
+
+  // 两个候选都失败：都进负缓存；再次获取不再打网络（不发无谓请求）
+  const called2 = [];
+  const h2 = await bridgeHarness({
+    globals: {
+      safeFetchBuffer: async (url) => { called2.push(String(url)); throw new Error('图片抓取失败：HTTP 404'); }
+    }
+  });
+  try {
+    h2.bot.getImage = async () => { throw new Error('image not found in cache'); };
+    const a = await h2.fetchOneBotImage({ kind: 'sticker', emojiId: ID });
+    assert.match(String(a?.error), /获取失败|404|失败/, '全部失败应返回错误');
+    assert.equal(called2.length, 2, '首次应尝试 gif + png 两个候选');
+    const firstRound = called2.slice();
+    const b = await h2.fetchOneBotImage({ kind: 'sticker', emojiId: ID });
+    assert.ok(b?.error, '负缓存命中后仍应返回失败');
+    assert.equal(called2.length, firstRound.length, '两个候选都在负缓存里时不得再次打网络');
+  } finally { await h2.close(); }
 });
 
 await test('fetchMediaData 标注表情/图片，并保留 summary 与 emojiId', async () => {
@@ -186,6 +240,122 @@ await test('fetchMediaData 标注表情/图片，并保留 summary 与 emojiId',
     assert.equal(failed[0].kind, 'image');
     assert.match(String(failed[0].text), /图片获取失败/, '失败必须明确标注为图片');
   } finally { await h.close(); }
+});
+
+// ── MCP 图片信封预算（task-17）：MCP tool result 10MiB 硬上限 ─────────────────
+// 原图合计 ≤6.5MiB、base64 合计 ≤9MiB；超限省略并给 text 说明。
+async function withBridgeServer(h, run) {
+  const server = h.startConsoleServer();
+  if (!server.listening) await new Promise((resolve) => server.once('listening', resolve));
+  try { return await run(server.address().port); }
+  finally { await new Promise((resolve) => server.close(resolve)); }
+}
+async function callBridge(port, pathname, { method = 'GET', token, body } = {}) {
+  const headers = { 'x-console-token': 'fixture-console-token', 'content-type': 'application/json' };
+  if (token) headers['x-agent-token'] = token;
+  const res = await fetch(`http://127.0.0.1:${port}${pathname}`, {
+    method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  let json = null;
+  try { json = await res.json(); } catch {}
+  return { status: res.status, json };
+}
+
+await test('fetchMediaData 信封预算：5×1.6MiB 只返回 4 张（≤6.5MiB 原图 / ≤9MiB base64），第 5 张给 text 说明', async () => {
+  const big = paddedPng(Math.floor(1.6 * 1024 * 1024));
+  const h = await bridgeHarness({
+    globals: { safeFetchBuffer: async () => ({ buffer: big, mimeType: 'image/png' }) }
+  });
+  try {
+    const media = Array.from({ length: 5 }, (_, i) => ({ kind: 'image', url: `https://example.invalid/${i}.png` }));
+    const out = await h.fetchMediaData(media);
+    assert.equal(out.length, 5, '5 项都应出现在结果里（超限的以 text 说明）');
+    const kept = out.filter((x) => x.data);
+    const omitted = out.filter((x) => !x.data);
+    assert.equal(kept.length, 4, '5×1.6MiB 原图只能返回 4 张（原图合计 ≤6.5MiB）');
+    assert.equal(omitted.length, 1);
+    assert.match(String(omitted[0].text), /已省略/, '超限项必须给可读的省略说明');
+    const totalB64 = kept.reduce((n, x) => n + x.data.length, 0);
+    const totalRaw = kept.reduce((n, x) => n + Math.floor(x.data.length * 3 / 4), 0);
+    assert.ok(totalB64 <= 9 * 1024 * 1024, `base64 合计 ${totalB64} 必须 ≤9MiB`);
+    assert.ok(totalRaw <= Math.floor(6.5 * 1024 * 1024), `原图合计 ${totalRaw} 必须 ≤6.5MiB`);
+  } finally { await h.close(); }
+});
+
+await test('fetchMediaData 信封预算：单张 7MiB 原图超 6.5MiB 上限 → 不编码进响应，给 text 说明', async () => {
+  const big = paddedPng(7 * 1024 * 1024);
+  const h = await bridgeHarness({
+    globals: { safeFetchBuffer: async () => ({ buffer: big, mimeType: 'image/png' }) }
+  });
+  try {
+    const out = await h.fetchMediaData([{ kind: 'image', url: 'https://example.invalid/huge.png' }]);
+    assert.equal(out.length, 1);
+    assert.equal(out[0].data, undefined, '超限单图不得带 base64 数据');
+    assert.match(String(out[0].text), /6\.5MiB|已省略/, '必须说明单张超限被省略');
+  } finally { await h.close(); }
+});
+
+await test('桥接图片端点：forward-media / images/message 对 5×1.6MiB 截到 4 张 + 省略说明', async () => {
+  const big = paddedPng(Math.floor(1.6 * 1024 * 1024));
+  const h = await bridgeHarness({
+    config: { socialV2: { tokenGuard: { enabled: false }, sticker: { enabled: false } } },
+    globals: { safeFetchBuffer: async () => ({ buffer: big, mimeType: 'image/png' }) }
+  });
+  try {
+    h.setMode('reserved2');
+    const key = 'group:456';
+    const token = h.getSocialV2State(key).agentToken;
+    const media = Array.from({ length: 5 }, (_, i) => ({ kind: 'image', url: `https://example.invalid/${i}.png`, summary: `图${i}` }));
+    const fw = await withBridgeServer(h, (port) => callBridge(port, '/api/socialV2/forward-media', { method: 'POST', token, body: { key, media } }));
+    assert.equal(fw.status, 200, JSON.stringify(fw.json).slice(0, 200));
+    const fwKept = fw.json.images.filter((x) => x.data);
+    assert.equal(fwKept.length, 4, 'forward-media 返回 4 张图');
+    assert.equal(fw.json.images.filter((x) => !x.data && /已省略/.test(String(x.text))).length, 1);
+    assert.ok(fwKept.reduce((n, x) => n + x.data.length, 0) <= 9 * 1024 * 1024);
+
+    const st = h.getSocialV2State(key);
+    st.recentMessages.push({ messageId: 'msg-5', seq: 1, sender: 'x', text: '[图片]', time: Date.now(), isSelf: false, media });
+    const im = await withBridgeServer(h, (port) => callBridge(port, `/api/images/message?key=${encodeURIComponent(key)}&messageId=msg-5`, { token }));
+    assert.equal(im.status, 200, JSON.stringify(im.json).slice(0, 200));
+    const imKept = im.json.images.filter((x) => x.data);
+    assert.equal(imKept.length, 4, 'images/message 返回 4 张图');
+    assert.equal(im.json.images.filter((x) => !x.data && /已省略/.test(String(x.text))).length, 1);
+    assert.ok(imKept.reduce((n, x) => n + x.data.length, 0) <= 9 * 1024 * 1024);
+  } finally { await h.close(); }
+});
+
+await test('桥接图片端点：sticker-image / self-image 超 6.5MiB 单图拒绝并给文字说明；正常小图仍可用', async () => {
+  const big = paddedPng(7 * 1024 * 1024);
+  // ① 超限：sticker-image、self-image 都返回 413 + 文字说明
+  const hBig = await bridgeHarness({ globals: { safeFetchBuffer: async () => ({ buffer: big, mimeType: 'image/png' }) } });
+  try {
+    hBig.setMode('reserved2');
+    hBig.setSelfIdentity('角色', '1000000005');
+    const key = 'group:456';
+    const token = hBig.getSocialV2State(key).agentToken;
+    const stRes = await withBridgeServer(hBig, (port) => callBridge(port, `/api/socialV2/sticker-image?key=${encodeURIComponent(key)}&stickerId=fixture-sticker`, { token }));
+    assert.equal(stRes.status, 413, JSON.stringify(stRes.json).slice(0, 200));
+    assert.match(String(stRes.json.error), /返回大小预算|6\.5MiB|已省略/);
+    const selfRes = await withBridgeServer(hBig, (port) => callBridge(port, `/api/socialV2/self-image?key=${encodeURIComponent(key)}`, { token }));
+    assert.equal(selfRes.status, 413, JSON.stringify(selfRes.json).slice(0, 200));
+    assert.match(String(selfRes.json.error), /返回大小预算|6\.5MiB|已省略/);
+  } finally { await hBig.close(); }
+
+  // ② 正常小图：预算内仍原样返回
+  const small = paddedPng(2048);
+  const hSmall = await bridgeHarness({ globals: { safeFetchBuffer: async () => ({ buffer: small, mimeType: 'image/png' }) } });
+  try {
+    hSmall.setMode('reserved2');
+    hSmall.setSelfIdentity('角色', '1000000005');
+    const key = 'group:456';
+    const token = hSmall.getSocialV2State(key).agentToken;
+    const stRes = await withBridgeServer(hSmall, (port) => callBridge(port, `/api/socialV2/sticker-image?key=${encodeURIComponent(key)}&stickerId=fixture-sticker`, { token }));
+    assert.equal(stRes.status, 200, JSON.stringify(stRes.json).slice(0, 200));
+    assert.ok(stRes.json.image?.data?.length);
+    const selfRes = await withBridgeServer(hSmall, (port) => callBridge(port, `/api/socialV2/self-image?key=${encodeURIComponent(key)}`, { token }));
+    assert.equal(selfRes.status, 200, JSON.stringify(selfRes.json).slice(0, 200));
+    assert.ok(selfRes.json.image?.data?.length);
+  } finally { await hSmall.close(); }
 });
 
 await test('getImageDimensions / acceptImageBuffer 覆盖 GIF 与 WebP，并拦截非图片', async () => {
@@ -233,7 +403,7 @@ await test('resolveSearchApiKey 的优先级：config > env > DSH 凭据', async
     fs.writeFileSync(path.join(home, '.credentials.yaml'), [
       'version: 1',
       'refs:',
-      '  QQ_TEST_SEARCH_KEY: sk-example-dsh-credentials',
+      '  QQ_TEST_SEARCH_KEY: sk-from-dsh-credentials',  // release-audit: allow（测试夹具里的假密钥/假令牌，非真实凭据）
       'records: {}',
       ''
     ].join('\n'));
@@ -241,10 +411,10 @@ await test('resolveSearchApiKey 的优先级：config > env > DSH 凭据', async
     delete process.env.QQ_TEST_SEARCH_KEY;
 
     assert.equal(resolveSearchApiKey({ apiKeyEnv: 'QQ_TEST_SEARCH_KEY' }).source, 'dsh-credentials');
-    assert.equal(readDshCredential('QQ_TEST_SEARCH_KEY'), 'sk-test');
+    assert.equal(readDshCredential('QQ_TEST_SEARCH_KEY'), 'sk-from-dsh-credentials');  // release-audit: allow（测试夹具里的假密钥/假令牌，非真实凭据）
 
-    process.env.QQ_TEST_SEARCH_KEY = 'sk-env';
-    assert.deepEqual(resolveSearchApiKey({ apiKeyEnv: 'QQ_TEST_SEARCH_KEY' }), { key: 'sk-env', source: 'env' });
+    process.env.QQ_TEST_SEARCH_KEY = 'sk-from-env';  // release-audit: allow（测试夹具里的假密钥/假令牌，非真实凭据）
+    assert.deepEqual(resolveSearchApiKey({ apiKeyEnv: 'QQ_TEST_SEARCH_KEY' }), { key: 'sk-from-env', source: 'env' });  // release-audit: allow（测试夹具里的假密钥/假令牌，非真实凭据）
 
     assert.deepEqual(
       resolveSearchApiKey({ apiKey: 'sk-from-config', apiKeyEnv: 'QQ_TEST_SEARCH_KEY' }),

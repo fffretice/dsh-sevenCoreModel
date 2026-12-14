@@ -66,6 +66,12 @@ const tests = [
   // B站 会话权限：workspace-write 在 C:\Users\<user> 起不了命令 → 自动切 danger-full-access。
   'test-scheduler-permission.mjs',
   'test-token-economy.mjs', 'test-qq-model-view.mjs', 'test-qq-preset-contract.mjs',
+  // 2026-12-09（唤醒/检索链路修复 A/B/C）：close 保留提问后的回复检查、inbox 里
+  // 「别人在回答她」的 LLM 判断（默认 shadow）、发送前「不认得的名字/旧事 → 查长期记忆」
+  // （默认 shadow）。VM 夹具 + 注入式假判定，不联网、不发真 QQ。
+  'test-answer-wake.mjs', 'test-identity-hardcodes.mjs',
+  // 2026-12-09 文本观察（提问→回答）的离线回归。
+  'test-text-observations.mjs',
   'test-reply-wait.mjs', 'test-preset-prompt.mjs', 'test-role-card.mjs',
   // 管理员身份（QQ ⇄ B站 同一个人）+「对管理员温柔 / 绝不回嘴」提示词：
   // 号码规范化、旧字段推导、保存冲突、QQ/B站 两份提示词（B站 不得带 QQ 号）；
@@ -82,6 +88,9 @@ const tests = [
   // wake triggers 白名单、memory-update 边界、wait 租约归一化、md/黑话/表情/账本；
   // 本轮新增：/api/send/* 失败路径的作用域错误（R15）、reserved2 落库丢表情识别字段（R16）。
   'test-audit-regressions.mjs',
+  // 撤回自己刚发出的消息（2026-12-08 管理员需求）：发送链路登记 message_id / 只撤自己（跨 key 拒绝）/
+  // 时间窗 / 未知 id / OneBot 失败 / recalledAt / 无 token 拒绝 / MCP 静态注册（VM 夹具 + 假 OneBot HTTP，不发真 QQ）。
+  'test-recall-message.mjs',
   // 表情语义层：编号分配、情绪识别、本地注意力编码、语境匹配、注入文本；
   // 以及表情库/工具面接线（编号可当 stickerId、收藏时带 emotion/content）。
   'test-sticker-semantics.mjs', 'test-stickers.mjs',

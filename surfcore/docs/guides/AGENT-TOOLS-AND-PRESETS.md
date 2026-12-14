@@ -48,7 +48,7 @@
 | `qq_get_group_members` | 群成员列表（号/昵称/群名片） | — |
 | `qq_get_group_history` | 群最近消息历史（可按 messageSeq 往前翻） | — |
 | `qq_get_active_members` | 最近活跃成员（判断话题参与者） | `getActiveMembers` |
-| `qq_get_self_image` | 看自己的 Q 版形象（DeepSeek 群友A鱼） | `getSelfImage` |
+| `qq_get_self_image` | 看自己的 Q 版形象（DeepSeek 招牌词） | `getSelfImage` |
 | `qq_list_voices` | 语音库清单（名字/时长/大小） | `sendVoice` |
 | `qq_list_stickers` | 收藏表情清单（编号/情绪/内容/关键词） | `listStickers` |
 
@@ -77,6 +77,7 @@
 | `qq_send_poke` | 拍一拍（群聊需 targetUserId） | `sendPoke` | 频率限制 |
 | `qq_send_sticker` | 发一张收藏表情（一条只能一张，不能带文字） | `sendSticker` | 同上 |
 | `qq_send_voice` | 发语音：`text` 现场合成 / `voice` 用语音库现成文件 | `sendVoice`（默认**关**） | 需引擎；120 字；2/分钟 |
+| `qq_recall_message` | **撤回自己刚发出的一条消息**（说错话/发错群补救；按 message id、只能自己的） | `recall` | 必须命中 `state/sent-message-ids.jsonl`；跨会话令牌直接拒绝；默认 120 秒窗口 |
 
 ### 2.4 等待与状态机
 

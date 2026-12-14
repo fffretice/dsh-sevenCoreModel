@@ -28,7 +28,11 @@ export const CAUSAL_VERSION = 2;   // 2026-11-19：口径变更（分母只算�
 // 「被识破」的强信号：这些词本身就说明群友觉得她像 AI / 像程序，不用看语境。
 // 2026-11-03：裸的「生成的」会被「anima生成的比较有特色」这种群友闲聊触发（实测误报过一次）。
 // 改成必须指向她或者 AI 才认——「你这生成的」「AI 生成的」「机器生成的」。
-export const CALLED_OUT_RE = /八股|像\s*AI|像\s*ai|AI\s*味|ai\s*味|机器人|程序写|你[这那]?\s*生成|AI\s*生成|机器\s*生成|不像人|太假|演的/i;
+// 2026-12-14（审查整改 F）：去掉裸「机器人」——实测 9 条 called_out 里 8 条是「恐怖机器人 /
+// 机器人士兵 / 智能体」这类游戏/普通聊天误报（包括管理员说「除了机器人…交给智能体」）。
+// 现在「机器人」必须是对她的自我指认（你/您的回复像机器人、机器人味、像机器人一样…），
+// 且避开「你这是机器人模型」「这不是机器人吗」这类在聊物件的说法。
+export const CALLED_OUT_RE = /八股|像\s*AI|像\s*ai|AI\s*味|ai\s*味|程序写|你[这那]?\s*生成|AI\s*生成|机器\s*生成|不像人|太假|演的|(?:你|您|她|回复|回得|回答|说话|语气|口吻|这段|这句)[^，。！？!?]{0,10}(?:(?<!不)是|就是|是不是|像不像|像|成了|变成|太像|真像|太|有点像个?|像个?|一个)\s*(?:个|一个|台|只)?\s*机器人(?=$|[，。！？!?…\s]|吧|吗|啊|嘛|呢|了|似的|一样)|(?:你|您)这(?:个|只|台)?\s*机器人(?=$|[，。！？!?…\s]|吧|吗|啊|嘛|呢|了|似的|一样)|机器人(?:味|感|式回复|式发言|回复|发言)|像\s*(?:个|一个|台)?\s*机器人(?:一样|似的)/i;
 
 // 弱信号：「谁教的」「设定」单独出现时，在群里更常见的是惊讶和夸
 // （「谁教你这么厉害的」），或者单纯在聊游戏设定。必须再看到语境才算。
@@ -48,6 +52,24 @@ export function detectCalledOut(text) {
   if (!CALLED_OUT_WEAK_RE.test(t)) return false;
   if (CALLED_OUT_PRAISE_RE.test(t)) return false;
   return CALLED_OUT_CONTEXT_RE.test(t);
+}
+
+// 「认错人/认错对象」类纠正（2026-12-14，审查整改 F）。
+// 原来桥接侧用「不是你|不是这个|认错|…」一锅端，20 条 guessMisses 里至少 12 条不是认错
+// （「不是这个意思」「是不是这个角色up中」「不是这个黑皮」…）；最近一条 12/11 23:05 管理员说
+// 「不是这个」其实是在聊导弹，却被记成身份认错，并会经 evidence 块注入成「你说『不是这个』被纠正了」。
+// 现在 causal-core 自己再判一次：只收明确的认错/身份纠正原话，泛泛的「不是这个/是不是你」不收。
+const IDENTITY_CORRECTION_RE = /认错(?:了|人|鱼|成|角色|头像|我|她|他)|这是[^，。！？!?]{1,10}不是(?:你|她|他)|(?:这|那|就|确实|真)不是(?:你|她|他)(?=$|[（(，,。！!？?…\s])|(?:^|[，。！？!?（(])不是(?:你|我|她|他)(?=$|[（(，,。！!？?…\s])/;
+// 反例：假设/劝阻/否认（「你可别认错」「认错的时候是鱼」「到时候别笑我认错人」「没认错人」）。
+// 「以后别老是认错成自己了」含「别老是认错」，保留为真纠正。
+const IDENTITY_CORRECTION_REJECT_RE = /认错的时候|可别认错|别认错|不要认错|别笑我认错|到时候[^，。！？!?]{0,10}认错|没(?:有)?认错/;
+
+/** 这段消息是不是在纠正她「认错人/认错对象」？只认原话里的明确认错/身份纠正。 */
+export function isIdentityCorrection(text) {
+  const s = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!s) return false;
+  if (IDENTITY_CORRECTION_REJECT_RE.test(s)) return false;
+  return IDENTITY_CORRECTION_RE.test(s);
 }
 
 export const CAUSAL_DEFAULTS = Object.freeze({
@@ -119,8 +141,24 @@ export function normalizeState(raw) {
     ? raw.sceneMisses.filter((x) => x && Number(x.at) && String(x.mine || '').trim()).slice(-20)
     : [];
   // 2026-11-06：认错人/认错东西被纠正。只记事实，不评分。
+  // 2026-12-14（整改 F）：旧数据里的泛泛误报（「不是这个」「不是这个意思」等）在归一化时清掉；
+  // 只保留通过 isIdentityCorrection 的原话；detail 留原话（≤120），mine 可选（她原本那句）。
   const guessMisses = Array.isArray(raw.guessMisses)
-    ? raw.guessMisses.filter((x) => x && Number(x.at) && String(x.detail || '').trim()).slice(-20)
+    ? raw.guessMisses
+      .filter((x) => x && Number(x.at) && String(x.detail || '').trim())
+      .map((x) => {
+        const row = {
+          at: Number(x.at),
+          key: String(x.key || '').slice(0, 80),
+          detail: String(x.detail || '').replace(/\s+/g, ' ').trim().slice(0, 120),
+          scene: String(x.scene || '').slice(0, 40),
+        };
+        const mine = String(x.mine || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+        if (mine) row.mine = mine;
+        return row;
+      })
+      .filter((x) => isIdentityCorrection(x.detail))
+      .slice(-20)
     : [];
   return {
     version: CAUSAL_VERSION,
@@ -237,6 +275,11 @@ export function noteAction(state, { key, source = 'drive', detail = '', at = Dat
  */
 export function noteCalledOut(state, { key, at = Date.now(), text = '' } = {}) {
   const st = normalizeState(state);
+  const t = String(text || '');
+  // 2026-12-14（整改 F）：调用方已用 detectCalledOut 过滤；这里再兜一层——带 text 调用时，
+  // 非自我指认的「机器人」闲聊（如「恐怖机器人小火车」「除了机器人…智能体」）不得结算 pending、
+  // 也不得写 called_out 日志。text 为空时保留旧接口语义（调用方自行确认是 called_out）。
+  if (t && !detectCalledOut(t)) return { state: st, events: [] };
   const events = [];
   const keep = [];
   let settled = false;
@@ -259,7 +302,16 @@ export function noteCalledOut(state, { key, at = Date.now(), text = '' } = {}) {
   return { state: st, events };
 }
 
-/** 她真的开口了（发送成功）。找到该会话最近一条 pending 标记。 */
+/**
+ * 她真的开口了（发送成功）。只标记「该会话最新一条 pending」，且必须同时满足：
+ *   · 这条 pending 还没开口（p.spoke !== true）——已开口的绝不重写 spokeAt/spokeText，
+ *     否则后续每一次发言都会覆盖首次结果、把 45 分钟窗口一路往后拖；
+ *   · at - p.at <= windowMs（45 分钟）——超过行动窗口的旧 pending 不再算到这句头上，
+ *     不再允许旧代码的 windowMs*2（90 分钟）。
+ * 两者都不满足时什么都不做：第二句/无关发言不会冒领旧行动，也不能回头认领更旧的 pending。
+ * （2026-12-14 审查整改 F：实测 pending cmxn7v8x193c5 19:56 的首次回复被 20:25 的发言覆盖，
+ *  log 中 5 条 spokeAt-at>45min、最长 85min。）
+ */
 /**
  * 她开口前自己猜了一句「这话会不会有人接」（2026-11-02）。
  * 格式：正文末尾 `[[接住:会]]` / `[[接住:不会]]`。发送前会剥掉，群友看不到。
@@ -310,10 +362,12 @@ export function noteSpoke(state, { key, at = Date.now(), text = '', echo = false
   const predict = parsePredict(t);
   // 2026-11-02：发图也是一次「开口」。之前只记文字，所以她发图的后果永远不回流，
   // 也就没法知道「发图」和「只打字」哪个更容易被人接。
+  // 2026-12-14（整改 F）：只认该会话最新一条 pending；已开口的不覆盖，超 45 分钟的不认领。
   for (let i = st.pending.length - 1; i >= 0; i -= 1) {
     const p = st.pending[i];
     if (p.key !== key) continue;
-    if (at - Number(p.at) > CAUSAL_DEFAULTS.windowMs * 2) continue;
+    if (p.spoke) break;                                   // 最新一条已经开口 → 不重写、也不回头认领更旧的
+    if (at - Number(p.at) > CAUSAL_DEFAULTS.windowMs) break; // 超行动窗口 → 不算这句头上
     p.spoke = true;
     p.spokeAt = at;
     p.spokeText = String(t).slice(0, 120);
@@ -480,25 +534,48 @@ export function expirePending(state, { at = Date.now() } = {}) {
 }
 
 /** 这条结算值不值得给一次「被冷落」的情绪反馈。 */
-/** 认错人 / 认错东西，被群里纠正了一次。只记事实。 */
-export function noteGuessMiss(state, { key = '', at = Date.now(), detail = '', scene = '' } = {}) {
+/**
+ * 认错人 / 认错东西，被群里纠正了一次。只记事实、不评分。
+ * 2026-12-14（整改 F）：
+ *   · 只收身份/认错类纠正原话（isIdentityCorrection），泛泛的「不是这个」不进；
+ *   · detail 记原话（≤120；旧代码只留 60 且渲染时把对方的话当成「你说」）；mine 可选（她原本那句）；
+ *   · 按 key 归属会话，供 guessMissLine 做同会话过滤。
+ */
+export function noteGuessMiss(state, { key = '', at = Date.now(), detail = '', mine = '', scene = '' } = {}) {
   const st = normalizeState(state);
-  st.guessMisses.push({ at, key: String(key || ''), detail: String(detail || '').slice(0, 60), scene: String(scene || '').slice(0, 40) });
+  const raw = String(detail || '').replace(/\s+/g, ' ').trim();
+  if (!raw || !isIdentityCorrection(raw)) return st;
+  const row = { at, key: String(key || '').slice(0, 80), detail: raw.slice(0, 120), scene: String(scene || '').slice(0, 40) };
+  const mineText = String(mine || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+  if (mineText) row.mine = mineText;
+  st.guessMisses.push(row);
   if (st.guessMisses.length > 20) st.guessMisses = st.guessMisses.slice(-20);
   return st;
 }
 
-/** 最近这类判断出过几次错——只陈述，不建议她说什么。 */
-export function guessMissLine(state, { at = Date.now(), scene = '' } = {}) {
+/**
+ * 最近这类判断出过几次错——只陈述，不建议她说什么。
+ * 2026-12-14（整改 F）：必须传 key，只取同一会话的纠正，避免把 A 群的认错带到 B 群/私聊；
+ * 没有 key（旧调用）时宁可不提示。旧数据里不认错类的误报由 normalizeState 清掉。
+ * 渲染时不再把「对方纠正的原话」说成「你说」；有 mine 时两者都摆出来。
+ */
+export function guessMissLine(state, { at = Date.now(), scene = '', key = '' } = {}) {
   const st = normalizeState(state);
+  const wantKey = String(key || '').trim();
+  if (!wantKey) return '';
   const week = 7 * 24 * 3600 * 1000;
-  const recent = st.guessMisses.filter((x) => at - Number(x.at) < week);
+  const recent = st.guessMisses.filter((x) => at - Number(x.at) < week && String(x.key || '') === wantKey && isIdentityCorrection(x.detail));
   if (!recent.length) return '';
   const same = scene ? recent.filter((x) => x.scene === scene) : [];
   const pick = same.length ? same : recent;
   const last = pick[pick.length - 1];
   const when = new Date(Number(last.at)).toLocaleString('zh-CN', { hour12: false, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-  return `- 最近这种判断你出过错：${when} 你说「${String(last.detail || '').slice(0, 40)}」，被纠正了${pick.length > 1 ? `（同类共 ${pick.length} 次）` : ''}`;
+  const his = String(last.detail || '').slice(0, 60);
+  const mine = String(last.mine || '').slice(0, 40);
+  const what = mine
+    ? `你说「${mine}」，被纠正了（对方说「${his}」）`
+    : `对方纠正你：「${his}」`;
+  return `- 最近这种判断你出过错：${when} ${what}${pick.length > 1 ? `（同类共 ${pick.length} 次）` : ''}`;
 }
 
 export function shouldFeelIgnored(state, event, { at = Date.now() } = {}) {
@@ -813,4 +890,4 @@ export function outcomeBrief(state, { hours = 24, limit = 8, at = Date.now() } =
   return `\n【你最近自己做过的事，后来怎样了】\n${lines.join('\n')}\n`;
 }
 
-export const __test = { emptyState, normalizeState, expectedRate, noteAction, noteSpoke, settleIncoming, expirePending, promptLine, shouldFeelIgnored, outcomeBrief, timeStatLine };
+export const __test = { emptyState, normalizeState, expectedRate, noteAction, noteSpoke, settleIncoming, expirePending, promptLine, shouldFeelIgnored, outcomeBrief, timeStatLine, detectCalledOut, noteCalledOut, isIdentityCorrection, noteGuessMiss, guessMissLine };

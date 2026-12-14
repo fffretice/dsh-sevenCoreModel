@@ -17,6 +17,9 @@ All local. No cloud account, no remote database:
 | Runtime state | `surfcore/state/` | emotion, drive, causal log, logs, conversation snapshots |
 | Experience state | `surfcore/state/experience/` | experience records (context windows), shadow preview, scene profiles, source registry — off by default |
 | Perception caches | `surfcore/state/voice-transcripts.json`, `surfcore/state/album/` | local voice transcripts and image album (media only, never shipped) |
+| Memory wiki | `surfcore/state/history-index.sqlite`, `research-jobs/`, `retrieval-notes/`, `wiki-usage.jsonl` | local full-text index of her session logs and notes, deep-research jobs/notes (24h TTL), usage counters; never shipped |
+| Recall ledger | `surfcore/state/sent-message-ids.jsonl` | message ids she sent, conversation key, time, first 40 chars of text; last 500 entries; never shipped |
+| Send-time checks | `surfcore/state/answer-wake.jsonl`, `presend-check.jsonl`, `language-prefetch-log.jsonl` | shadow/live judge rows with clipped drafts/evidence; capped and rotated; never shipped |
 | Console token | `surfcore/state/console-token` | local console auth |
 
 `state/` contains **raw conversation content** (recent messages in `social-v2.json`, lines in `bridge.log`).

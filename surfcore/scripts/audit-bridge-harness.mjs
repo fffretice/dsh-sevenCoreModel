@@ -206,6 +206,20 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     fishGuardOwnerUnread: typeof fishGuardOwnerUnread === 'function' ? fishGuardOwnerUnread : null,
     // 2026-11-29（P1-wakeguard）：睡眠保护/日记上限回归用
     scheduleWakeV2: typeof scheduleWakeV2 === 'function' ? scheduleWakeV2 : null,
+    // 2026-12-09（唤醒/检索链路修复 A/B/C）：测试入口（旧 bridge 没有 → null，A/B 对拍不挂）
+    scheduleReplyCheckV2: typeof scheduleReplyCheckV2 === 'function' ? scheduleReplyCheckV2 : null,
+    replyCheckSurvivesClose: typeof replyCheckSurvivesClose === 'function' ? replyCheckSurvivesClose : null,
+    maybeAnswerWake: typeof maybeAnswerWake === 'function' ? maybeAnswerWake : null,
+    flushAnswerWake: typeof flushAnswerWake === 'function' ? flushAnswerWake : null,
+    answerWakeConfig: typeof answerWakeConfig === 'function' ? answerWakeConfig : null,
+    presendLookupCheck: typeof presendLookupCheck === 'function' ? presendLookupCheck : null,
+    flushPresendLookup: typeof flushPresendLookup === 'function' ? flushPresendLookup : null,
+    presendLookupConfig: typeof presendLookupConfig === 'function' ? presendLookupConfig : null,
+    // 测试注入「深度判断」假结果，不联网、不花 token（生产没有这个入口）
+    setDeepJudgeForTest: (fn) => { deepJudgeRunner = typeof fn === 'function' ? fn : null; },
+    // 2026-12-05（记忆Wiki P1）：研究完成巡检/笔记注入回归用（只读入口；旧版 bridge 没有 → null）
+    sweepResearchNotes: typeof sweepResearchNotes === 'function' ? sweepResearchNotes : null,
+    researchNoteLineForWake: typeof researchNoteLineForWake === 'function' ? researchNoteLineForWake : null,
     autonomousWakeBlockedBySleep: typeof autonomousWakeBlockedBySleep === 'function' ? autonomousWakeBlockedBySleep : null,
     sleepUntilDeadline: typeof sleepUntilDeadline === 'function' ? sleepUntilDeadline : null,
     maybeDailyDiary: typeof maybeDailyDiary === 'function' ? maybeDailyDiary : null,

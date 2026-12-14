@@ -20,6 +20,13 @@ test('reserved2 YAML resolves to the expected persona and template variables', (
   assert.equal(Object.hasOwn(persona.config, 'text'), false);
 });
 
+test('preset 不再泄漏 ownerQQ 占位符，管理员指代清晰', () => {
+  assert.ok(!prefix.includes('ownerQQ'), 'preset 不应出现未替换的 ownerQQ 占位符');
+  assert.ok(!prefix.includes('控制台可设置'), 'preset 不应把设置页说明当称呼');
+  assert.ok(prefix.includes('管理员在管理端操作'), '应提示「管理员在管理端操作」');
+  assert.ok(prefix.includes('只有管理员能设置'), '应说明「只有管理员能设置」');
+});
+
 test('local/admin tool restrictions and existing compaction budgets stay intact', () => {
   assert.deepEqual(preset.map((row) => row.id), [
     'persona', 'tool-web', 'tool-ask-user', 'tool-todo', 'qq-tool-restrict', 'compaction',
@@ -84,11 +91,18 @@ test('social autonomy and visual, forwarding, sticker and web capabilities remai
     'qq_collect_sticker', 'qq_sticker_note', 'qq_get_self_image',
     'qq_set_sticker_remark', '只有管理端明确开启后才能用',
     'qq_list_voices', 'qq_send_voice', 'verified=true 才代表这条语音确实落地',
-    '语音**默认是关闭的**', '不要假装发了语音',
+    '【发语音（当前已开启）】', '语音功能已开启', '工具未启用', '不要假装发了语音',
     // text→本地 TTS：模型得知道能「说一句」并带语气标记，否则永远只发文字
     '传 text 把这句话**现场合成**成语音条', '语气标记', '[不耐烦]', '别每句都标',
     'mcp__web-search-safe__web_search', 'mcp__web-search-safe__web_fetch',
   ]) assert.ok(prefix.includes(text), `missing capability or voice rule: ${text}`);
+});
+
+test('语音说明按生产 config（enabled）改写，不再写死默认关闭', () => {
+  assert.ok(prefix.includes('语音功能已开启，可以正常发'), '应说明语音当前可用');
+  assert.ok(prefix.includes('如果工具返回「语音功能已关闭」或「工具未启用」'), '应保留工具临时不可用的兜底');
+  assert.ok(!prefix.includes('语音**默认是关闭的**'), '不应再写死「默认关闭」');
+  assert.ok(!prefix.includes('默认没开'), '不应再写死「默认没开」');
 });
 
 test('autonomy limits and the observation escape hatch stay described', () => {

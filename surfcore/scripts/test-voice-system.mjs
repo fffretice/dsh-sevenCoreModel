@@ -171,7 +171,9 @@ console.log('## qq-bridge 语音系统：控制台与 preset');
   ok(/api\/voice\/list/.test(html) && /api\/voice\/send/.test(html), '面板调用操作者端点');
   const preset = read(path.join('dsh', 'agent-presets', 'qq-chat-v2', 'agent.cordis.yml'));
   ok(preset.includes('qq_send_voice') && preset.includes('qq_list_voices'), 'qq-chat-v2 人设描述语音能力');
-  ok(/语音\*\*默认是关闭的\*\*/.test(preset), '人设说明默认关闭');
+  ok(/【发语音（当前已开启）】/.test(preset) && /语音功能已开启/.test(preset), '人设说明语音已开启（与生产 config 一致）');
+  ok(!/语音\*\*默认是关闭的\*\*/.test(preset), '人设不再写死「语音默认关闭」');
+  ok(/不要假装发了语音/.test(preset), '人设保留「不要假装发了语音」兜底');
   // DSH 0.1.7 起守卫的权威实现只有一份，在 surfcore bundle 里
   // （dsh/agent-presets/<preset>/qq-tool-restrict.mjs 只是 re-export 壳）。
   ok(read(path.join('plugins', 'surfcore', 'qq-tool-restrict.mjs')).includes("'mcp__snowluma__'"),

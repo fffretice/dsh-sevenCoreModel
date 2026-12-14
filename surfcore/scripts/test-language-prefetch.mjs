@@ -1,6 +1,6 @@
 // 语言核心：开口前记忆预取 + 发送前事实核对 离线单测。
 // 不读生产记忆、不发网络：记忆卡/全量卡/模型都换成夹具。
-// 验收点：
+// 验收点（对应 /tmp/pm3-fix9/p1-memory-prefetch.md）：
 //  · 关闭/超预算/没 key → 零调用、空块、pass（fail-open）
 //  · 隐私按 env descriptor：私聊来源不进群、A 群不串 B 群
 //  · 块 ≤maxFacts 条 / ≤maxChars 字、每条带日期
@@ -276,7 +276,7 @@ test('token 提取：咖啡机/同事这种实体会被切出来（Intl.Segmente
 
 test('预取：两次调用（查询构造+rerank）→ 带日期块 + 账本/日志落盘', async () => {
   const entries = [
-    makeRecord({ id: 's1', text: '助手把某品牌咖啡机刷了系统', conversationKey: 'private:999', private: true, originKind: 'private', createdAt: oldIso(15) }),
+    makeRecord({ id: 's1', text: '助手把小米的智能咖啡机刷了系统', conversationKey: 'private:999', private: true, originKind: 'private', createdAt: oldIso(15) }),
     makeRecord({ id: 's2', text: '但是助手已经操作咖啡机在各种说话了', conversationKey: 'private:999', private: true, originKind: 'private', createdAt: oldIso(15) }),
     makeRecord({ id: 's3', text: '咖啡机在家里了，但是过两天才有空搞', conversationKey: 'private:999', private: true, originKind: 'private', createdAt: oldIso(17) }),
   ];
@@ -296,7 +296,7 @@ test('预取：两次调用（查询构造+rerank）→ 带日期块 + 账本/�
   assert.match(r.block, /2026-11-/);
   assert.match(r.block, /咖啡机/);
   const ledger = JSON.parse(fs.readFileSync(path.join(stateDir, LANGUAGE_PREFETCH_FILES.ledger), 'utf8'));
-  assert.equal(ledger.day, DAY());
+  assert.equal(ledger.day, localDay(NOW));
   assert.equal(ledger.prefetch.calls, 2);
   assert.ok(ledger.tokens > 0);
   const logFile = path.join(stateDir, LANGUAGE_PREFETCH_FILES.log);
@@ -314,7 +314,7 @@ test('预取：关闭 / killswitch / 超预算 → 零模型调用、空块、�
   }
   const stateDir = tempDir();
   fs.writeFileSync(path.join(stateDir, LANGUAGE_PREFETCH_FILES.ledger), JSON.stringify({
-    v: 1, day: DAY(), tokens: 999999, prefetch: { calls: 9, tokens: 999999, skippedBudget: 0 }, presend: { calls: 0, tokens: 0, skippedBudget: 0 },
+    v: 1, day: localDay(NOW), tokens: 999999, prefetch: { calls: 9, tokens: 999999, skippedBudget: 0 }, presend: { calls: 0, tokens: 0, skippedBudget: 0 },
   }));
   const { lp, stub } = makeInstance({ stateDir, records: [makeRecord({ id: 'b1', text: '咖啡机已经接通而且能用', conversationKey: 'private:999', private: true, originKind: 'private', createdAt: oldIso(20) })] });
   const r = await lp.prefetchForPrompt({ key: 'private:999', reason: 'purpose', purpose: { evidence: '咖啡机' }, nowAt: NOW, force: true });
@@ -543,8 +543,8 @@ test('超时真 abort：不记 token、不留 block、不留 cooldown（无后�
 
 test('发送前全局核对：跨窗口重复问（私聊刚问过）→ revise，理由通用不泄露答案', async () => {
   const records = [
-    makeRecord({ id: 'ask', text: '快九点了，吃了吗（', isSelf: true, speaker: '你自己', conversationKey: 'private:999', private: true, originKind: 'private', createdAt: oldIso(1) }),
-    makeRecord({ id: 'ans', text: '刚忙完', conversationKey: 'private:999', private: true, originKind: 'private', createdAt: oldIso(1) }),
+    makeRecord({ id: 'ask', text: '七点多了，吃了没（', isSelf: true, speaker: '你自己', conversationKey: 'private:999', private: true, originKind: 'private', createdAt: new Date(NOW - 3600000).toISOString() }),
+    makeRecord({ id: 'ans', text: '吃过叻', conversationKey: 'private:999', private: true, originKind: 'private', createdAt: oldIso(1) }),
   ];
   const { lp } = makeInstance({
     records,
@@ -555,21 +555,21 @@ test('发送前全局核对：跨窗口重复问（私聊刚问过）→ revise�
   assert.equal(r.action, 'revise');
   assert.equal(r.crossScope, true);
   assert.match(String(r.reason), /别处|重复/);
-  assert.doesNotMatch(String(r.reason), /吃了吗|九点了/);
+  assert.doesNotMatch(String(r.reason), /吃过叻|七点多了/);
   assert.match(String(r.holdMessage), /别重复问/);
   assert.ok(r.evidence.some((e) => e.originEnv === 'private:999'));
 });
 
 test('发送前全局核对：主核对把问候当 chat 时，跨窗口专项判断仍强制 revise（通用理由）', async () => {
   const records = [
-    makeRecord({ id: 'ask', text: '快九点了，吃了吗（', isSelf: true, speaker: '你自己', conversationKey: 'private:999', private: true, originKind: 'private', createdAt: oldIso(1) }),
+    makeRecord({ id: 'ask', text: '七点多了，吃了没（', isSelf: true, speaker: '你自己', conversationKey: 'private:999', private: true, originKind: 'private', createdAt: new Date(NOW - 3600000).toISOString() }),
   ];
   const { lp } = makeInstance({
     records,
     cfg: { presendGlobalScope: true, presendMode: 'live' },
     model: {
       factVerdict: { action: 'pass', kind: 'chat', confidence: 0.9, reason: '问候式闲聊', evidence: [] },
-      crossJudge: { same: true, similarity: 0.92, reason: '同一件事' },
+      crossJudge: { same: true, repeat: true, candidate: 1, similarity: 0.92, reason: '同一件事' },
     },
   });
   const r = await lp.presendFactCheck({ key: 'group:111', messages: ['管理员，晚上吃了吗（'], nowAt: NOW });
@@ -582,7 +582,7 @@ test('发送前全局核对：主核对把问候当 chat 时，跨窗口专项�
 
 test('发送前全局核对：跨窗口专项判断 same=false → 新问题 pass', async () => {
   const records = [
-    makeRecord({ id: 'ask', text: '快九点了，吃了吗（', isSelf: true, conversationKey: 'private:999', private: true, originKind: 'private', createdAt: oldIso(1) }),
+    makeRecord({ id: 'ask', text: '七点多了，吃了没（', isSelf: true, conversationKey: 'private:999', private: true, originKind: 'private', createdAt: oldIso(1) }),
   ];
   const { lp } = makeInstance({
     records,
@@ -596,9 +596,26 @@ test('发送前全局核对：跨窗口专项判断 same=false → 新问题 pas
   assert.equal(r.action, 'pass');
 });
 
+test('发送前全局核对：crossWindow=true 但 evidence 空 / repeat=false → pass（不许 revise）', async () => {
+  const records = [
+    makeRecord({ id: 'ask', text: '七点多了，吃了没（', isSelf: true, speaker: '你自己', conversationKey: 'private:999', private: true, originKind: 'private', createdAt: new Date(NOW - 600000).toISOString() }),
+  ];
+  const { lp } = makeInstance({
+    records,
+    cfg: { presendGlobalScope: true, presendMode: 'live' },
+    model: {
+      factVerdict: { action: 'revise', kind: 'chat', confidence: 0.9, reason: 'cross', evidence: [], crossWindow: true, repeat: false },
+      crossJudge: { same: true, repeat: false, similarity: 0.9, candidate: null },
+    },
+  });
+  const r = await lp.presendFactCheck({ key: 'group:111', messages: ['那份周报模板你放哪了（'], nowAt: NOW });
+  assert.equal(r.action, 'pass');
+  assert.notEqual(r.crossScope, true);
+});
+
 test('发送前全局核对：全局关时旧行为（群看不到私聊）→ pass', async () => {
   const records = [
-    makeRecord({ id: 'ask', text: '快九点了，吃了吗（', isSelf: true, conversationKey: 'private:999', private: true, originKind: 'private', createdAt: oldIso(1) }),
+    makeRecord({ id: 'ask', text: '七点多了，吃了没（', isSelf: true, conversationKey: 'private:999', private: true, originKind: 'private', createdAt: oldIso(1) }),
   ];
   const { lp } = makeInstance({
     records,

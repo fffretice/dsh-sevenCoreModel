@@ -150,6 +150,24 @@ function lastWakePrompt(sessionId) {
 }
 
 /** 在 hay 里找 source 的开头，再逐字符算连续命中长度。 */
+// 2026-12-14：桥接读入时会把记忆卡「最近回顾」裁到 8 条（bridge.js trimRecapForPrompt）。
+// 审计也要按同一口径裁源文件，否则会拿未裁源去比已裁 prompt，误报「静默截断」。
+function trimRecapForPrompt(text, max = 8) {
+  const lines = String(text || '').split('\n');
+  const out = [];
+  let inRecap = false;
+  let kept = 0;
+  for (const line of lines) {
+    const t = line.trim();
+    if (/^##\s*最近回顾\s*$/.test(t)) { inRecap = true; kept = 0; out.push(line); continue; }
+    if (!inRecap) { out.push(line); continue; }
+    if (/^##\s/.test(t)) { inRecap = false; out.push(line); continue; }
+    if (/^-\s/.test(t)) { if (kept < max) { out.push(line); kept += 1; } continue; }
+    out.push(line);
+  }
+  return out.join('\n');
+}
+
 function matchInjected(source, hay) {
   const src = String(source ?? '');
   if (!src.trim() || !hay) return { found: false, matched: 0 };
@@ -289,7 +307,7 @@ function auditKey(key) {
   const memPaths = resolveMemoryCardPaths(memDir);
   const isGroup = key.startsWith('group:');
   const memFile = isGroup && fs.existsSync(memPaths.promptQqGroup) ? memPaths.promptQqGroup : memPaths.promptQq;
-  checkBlock({ key, block: `记忆卡${isGroup ? '(群版)' : '(私聊版)'}`, sourceFile: memFile, sourceText: readText(memFile), prompt, promptAt: wake.at });
+  checkBlock({ key, block: `记忆卡${isGroup ? '(群版)' : '(私聊版)'}`, sourceFile: memFile, sourceText: isGroup ? trimRecapForPrompt(readText(memFile), 8) : readText(memFile), prompt, promptAt: wake.at });
 
   // 4) B站记忆 brief（受 biliBridge.memory.enabled 控制）
   const charDir = path.dirname(memDir);

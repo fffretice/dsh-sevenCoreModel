@@ -963,6 +963,7 @@ F("sessionCwd", "会话工作目录", "留空用 surfcore 根目录", "text", { 
       markRead: "标记已读", closeConversation: "对话收尾", memory: "轻量记忆", slangQuery: "查黑话", slangSubmit: "提交黑话",      getImages: "看图", getForwardMsg: "看合并转发", sendPoke: "拍一拍", listStickers: "表情列表",
       getStickerImage: "表情图片", sendSticker: "发表情", setStickerRemark: "改表情备注",
       stickerNote: "表情笔记", collectSticker: "收藏表情", getSelfImage: "看自己形象", sendVoice: "发语音",
+      recall: "撤回自己消息",
     };
 
     // B站 → QQ 自动分享（写根 config.json 的 biliBridge；保存后重启桥接生效）。

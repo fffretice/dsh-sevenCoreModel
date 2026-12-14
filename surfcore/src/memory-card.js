@@ -324,6 +324,97 @@ export function isPureMediaPlaceholderText(text) {
   return PURE_MEDIA_PLACEHOLDER_RE.test(String(text ?? '').trim());
 }
 
+// ── 2026-12-02（PM3 fix9）：记忆卡「最近回顾」去自省循环 ───────────────────────
+// 背景（12-02 内容审计）：最近回顾里反复出现「她说「对不起/是我……以后……」」这类
+// 被批评后的自我检讨、道歉与保证。每轮注入 → 她照着演 → 又被记下来 → 再注入，
+// 是「鱼味」的直接燃料。这里用确定性规则只留「谁做了什么」的事实陈述：
+//   ① 丢掉她说的道歉/检讨/保证/「以后/下次一定」承诺段；管理员/群友/她做过 的事实保留；
+//   ② 一条里全是自省（去掉后没有别的事实）就整条不渲染；
+//   ③ 同一主题（道歉/翻记忆/看画面/认脸/鱼味/应太快）7 天内只留最近 1 条。
+// 只作用于注入视图（!full）；完整卡/管理端保留原始记录（和 superseded、统计句同口径）。
+export const RECAP_LOOP_RE = /(对不起|抱歉|我错了|是我不|是我没|我不该|我不应该|我没做到|没管住|顶得太硬|推得太硬|推得硬邦邦|应得太快|有求必应|翻脸不认|反思|检讨|长记性|记牢|脸没记住|名字天天见|鱼味|先想后果|考虑后果|下不为例|我会注意|我要注意)/;
+export const RECAP_PROMISE_RE = /(以后|下次|保证|一定|再也|不再)/;
+export const RECAP_THEMES = Object.freeze([
+  { key: '道歉/自我检讨', re: /(对不起|抱歉|我错了|是我不|反思|检讨)/ },
+  { key: '翻记忆', re: /(翻记忆|查记忆|查一下记忆|记忆里没有|问过我多少次|问过多少次|去查记忆)/ },
+  { key: '看画面', re: /(看画面|看视频|b站|B站|简介和评论|视频本身|只看文字)/ },
+  { key: '认脸/认图', re: /(名字天天见|脸没记住|认不出|认脸|蓝毛白花|见过无数次)/ },
+  { key: '鱼味', re: /(鱼味)/ },
+  { key: '应太快/推脱', re: /(应得太快|有求必应|推得太|翻脸不认|推脱|想后果|考虑一下后果)/ },
+]);
+
+/** 把「最近回顾」里她自己的自省/道歉/承诺段删掉，只留事实。没有可留的返回 ''。 */
+export function stripRecapSelfReview(text) {
+  const raw = String(text ?? '').trim();
+  if (!raw) return '';
+  const parts = raw.split(/[；;]/);
+  const kept = [];
+  let removedTotal = 0;
+  for (const part of parts) {
+    const t = part.trim();
+    if (!t) continue;
+    let out = t;
+    let removed = 0;
+    // 「她说「…」」可能不是段首（前面可能带「2026-12-01~… 私聊：」这类前缀），按出现位置删。
+    for (const m of t.matchAll(/她说「([\s\S]*?)」/g)) {
+      if (RECAP_LOOP_RE.test(m[1]) || RECAP_PROMISE_RE.test(m[1])) {
+        out = out.replace(m[0], '');
+        removed += 1;
+        removedTotal += 1;
+      }
+    }
+    out = out.replace(/[：:，,、。.；;\s]+$/g, '').replace(/\s{2,}/g, ' ').trim();
+    // 整段只有她的自省 → 去掉后只剩日期/「私聊：」前缀，整段丢掉。
+    if (removed && !out.includes('说「') && !out.includes('做过「')) {
+      const rest = out.replace(/^\d{4}-\d{2}-\d{2}[~～]\d{4}-\d{2}-\d{2}\s*/, '')
+        .replace(/^(私聊|群\s*\d+)[：:]?/, '').trim();
+      if (!rest) continue;
+    }
+    if (!out) continue;
+    kept.push(out);
+  }
+  if (!removedTotal) return raw;   // 没有自省段：原样返回，不碰标点
+  return kept.join('；');
+}
+
+/** 一条回顾命中的主题（用于 7 天去重）。 */
+export function recapThemesOf(text) {
+  const s = String(text ?? '');
+  return RECAP_THEMES.filter((theme) => theme.re.test(s)).map((theme) => theme.key);
+}
+
+/**
+ * 「最近回顾」注入视图过滤：先删自省段，再按主题 7 天去重（只留最近一条）。
+ * records 需按 createdAt 倒序（sectionize 里 digest 就是这么排的）。
+ * 返回新数组（不改入参），被过滤过的记录用浅拷贝替换 text。
+ */
+export function filterRecapDigest(records = [], { now = Date.now(), windowDays = 7 } = {}) {
+  const list = Array.isArray(records) ? records : [];
+  const latestByTheme = new Map();
+  const windowMs = Math.max(0, Number(windowDays) || 0) * DAY_MS;
+  const kept = [];
+  for (const record of list) {
+    const original = String(record?.text ?? '');
+    const text = stripRecapSelfReview(original);
+    if (!text.trim()) continue;
+    const themes = recapThemesOf(text);
+    const at = timeOf(record?.createdAt, now);
+    if (themes.length) {
+      const allSeen = themes.every((key) => {
+        const seenAt = latestByTheme.get(key);
+        return seenAt != null && Math.abs(seenAt - at) <= windowMs;
+      });
+      if (allSeen) continue;
+    }
+    kept.push(text === original ? record : { ...record, text });
+    for (const key of themes) {
+      const seenAt = latestByTheme.get(key);
+      if (seenAt == null || at > seenAt) latestByTheme.set(key, at);
+    }
+  }
+  return kept;
+}
+
 // ── 2026-11-09（task-9 B2）：记录状态（Anthropic 文章「笔记要能核对、会过期」）──────
 // checked：原始 transcript / 引文核对通过的笔记；unconfirmed：二手笔记，待核对；
 // superseded：被新事实替代（保留不删，不进注入视图；完整卡可查）。
@@ -502,7 +593,7 @@ export function normalizeCard(raw) {
 }
 
 // ── 2026-11-29（P1 记忆卡 self 标注）────────────────────────────────────────
-// 她自己的 QQ 发言以前记成 `QQ昵称：正文`。她的昵称（`aaa神秘鱼在线装傻·管理员`）带「管理员」，
+// 她自己的 QQ 发言以前记成 `QQ昵称：正文`。她的昵称（`角色在线装傻·管理员`）带「管理员」，
 // 卡里看起来就像「管理员对你说的话」，她读卡时把自己的话记成管理员说的（日记里写「管理员在那边说……」）。
 // 现在 qq-self 记录的 title/speaker 一律是「你自己」；self 记录的重要度理由里不再出现
 // 「直接对你说的」（她自己的话不是主人直接说的，不该蹭这个加分/理由）。
@@ -2170,7 +2261,10 @@ function recordLine(record, { platform = 'qq', full = false, view = 'private', a
   if (record.isSelf === true) body = `${SELF_SPEAKER_LABEL}：${body}`;
   if (record.botReply) {
     const reply = redactForMemory(record.botReply, { scope, maxChars: 160 });
-    body += ` → 她回：${short(reply, record.clarity === 'vivid' ? 160 : 100)}`;
+    // 2026-12-02（PM3 fix9）：她在被批评后的道歉/自我检讨不注入——每轮渲染等于每轮教她
+    // 「这样回」（鱼味的燃料）。完整卡/管理端保留原文，只拦注入视图。
+    const replyIsSelfReview = !full && RECAP_LOOP_RE.test(reply);
+    if (!replyIsSelfReview) body += ` → 她回：${short(reply, record.clarity === 'vivid' ? 160 : 100)}`;
   }
   // B2：只有「笔记类」加状态标记（原始记录 = checked，不加标记，控制注入字符）。
   let statusTag = '';
@@ -2250,8 +2344,15 @@ function sectionize(card, { platform = 'all', now = Date.now(), config = {}, lim
   for (const record of visible.filter((item) => item.pinned && !item.firstMet)) push(anchors, record, 'anchors');
   // 2026-11-08：digest 的「昨天你们聊过（私聊）」不能被 owner/recent 的配额挤掉。
   // 单独一节，最多 3 条，优先展示；不进其他节重复。
-  const digestPool = visible
-    .filter((item) => !item.pinned && Array.isArray(item.tags) && item.tags.includes('回顾') && !used.has(item.id))
+  // 2026-12-14（task-9）：私聊注入视图的回顾配额只给「私聊自己的回顾」。
+  // 群来源回顾在 private 视图里没有 speaker，attributionMode=enforce 时会被 recordLine 跳过；
+  // 旧实现先占满 digest 配额再跳过（旧上限 20 时挤到只剩 6 条私聊回顾，8 条上限时只剩 2 条）。
+  // 这里在 slice/配额之前排除群来源回顾，让私聊回顾拿到完整名额；群视图仍按群来源过滤。
+  const privateInjection = !full && platform === 'qq' && !groupView;
+  const recapRecords = visible
+    .filter((item) => !item.pinned && Array.isArray(item.tags) && item.tags.includes('回顾') && !used.has(item.id));
+  const digestPool = recapRecords
+    .filter((item) => !(privateInjection && isGroupSourced(item)))
     .sort((a, b) => {
       // 「昨天你们聊过（私聊）」优先，避免被同批的「最近回顾 · 群」挤出前 3 条。
       const pa = /昨天你们聊过/.test(String(a.title || '')) ? 1 : 0;
@@ -2259,6 +2360,9 @@ function sectionize(card, { platform = 'all', now = Date.now(), config = {}, lim
       return (pb - pa) || (timeOf(b.createdAt, now) - timeOf(a.createdAt, now));
     });
   for (const record of digestPool) push(digest, record, 'digest');
+  // 回顾笔记只属于「最近回顾」节：被配额截掉/在私聊视图被排除的也标记已用，
+  // 否则它们会掉进 recent/qq/fuzzy 占名额（群回顾还会因缺 speaker 渲染成 null 行）。
+  for (const record of recapRecords) used.add(record.id);
   for (const record of visible.filter((item) => !item.pinned && item.platform !== 'pet' && item.tags.includes('owner') && item.isInitial)) push(initial, record, 'initial');
   // 「和主人」先挑（重要、有叙事），剩下的近期记录再进「最近记得的」。
   for (const record of visible.filter((item) => !item.pinned && item.platform !== 'pet' && item.tags.includes('owner') && !item.isInitial)) push(owner, record, 'owner');
@@ -2317,7 +2421,7 @@ export function renderMemoryCard(card, options = {}) {
   const now = Number.isFinite(Number(options.now)) ? Number(options.now) : Date.now();
   const cfg = normalizeMemoryCardConfig(options.config ?? {});
   const maxChars = full ? 0 : clampInt(options.maxChars, 0, 0, 20000);
-  const limitsForSections = full ? null : (platform === 'bili' ? { firstMet: 0, anchors: 4, digest: 0, initial: 0, owner: 0, recent: 6, bili: 8, qq: 0, pet: 0, fuzzy: 3 } : { firstMet: 1, anchors: 5, digest: 20, initial: 4, owner: 6, recent: 8, bili: 2, qq: 6, pet: 2, fuzzy: 3 });
+  const limitsForSections = full ? null : (platform === 'bili' ? { firstMet: 0, anchors: 4, digest: 0, initial: 0, owner: 0, recent: 6, bili: 8, qq: 0, pet: 0, fuzzy: 3 } : { firstMet: 1, anchors: 5, digest: 8, initial: 4, owner: 6, recent: 8, bili: 2, qq: 6, pet: 2, fuzzy: 3 });
   // 2026-11-08（task-12）群聊视角：按结构化来源分视图，私聊来源在 sectionize 里就排除了，
   // 不再靠「（私聊里的，群里别提）」这种文本标签兜底。
   const groupView = !full && platform === 'qq' && options.perspective === 'group';
@@ -2326,24 +2430,33 @@ export function renderMemoryCard(card, options = {}) {
   const onWouldChange = typeof options.onWouldChange === 'function' ? options.onWouldChange : null;
   const sections = sectionize(card, { platform, full, now, config: cfg, limits: limitsForSections, groupView });
   const fmtLine = (record) => recordLine(record, { platform, full, view, attributionMode, onWouldChange });
+  // 2026-12-02：注入视图的「最近回顾」先去掉自省/承诺段、同主题 7 天去重；完整卡保留原文。
+  const digestRecords = full ? (sections.digest ?? []) : filterRecapDigest(sections.digest ?? [], { now });
   const limits = full
     ? { firstMet: 9999, anchors: 9999, digest: 9999, initial: 9999, owner: 9999, recent: 9999, bili: 9999, qq: 9999, pet: 9999, fuzzy: 9999 }
     : (platform === 'bili'
       ? { firstMet: 0, anchors: 4, digest: 0, initial: 0, owner: 0, recent: 6, bili: 8, qq: 0, pet: 0, fuzzy: 3 }
       : (groupView
-        ? { firstMet: 1, anchors: 5, digest: 20, initial: 4, owner: 6, recent: 8, bili: 2, qq: 6, pet: 2, fuzzy: 3 }
-        : { firstMet: 1, anchors: 5, digest: 20, initial: 4, owner: 6, recent: 6, bili: 2, qq: 4, pet: 2, fuzzy: 3 }));
+        ? { firstMet: 1, anchors: 5, digest: 8, initial: 4, owner: 6, recent: 8, bili: 2, qq: 6, pet: 2, fuzzy: 3 }
+        : { firstMet: 1, anchors: 5, digest: 8, initial: 4, owner: 6, recent: 6, bili: 2, qq: 4, pet: 2, fuzzy: 3 }));
+  // 2026-12-14（task-9）：attributionMode=enforce 时 recordLine() 会对「群来源但没 speaker」
+  // 的记录返回 null；以前 null 直接进 lines.join('\n')，在 prompt 里变成空行/空板块。
+  // 统一在这里过滤掉 null/空行，再让「空 section 不进 calls」的过滤生效。
+  const linesOf = (records, limit) => records
+    .slice(0, limit)
+    .map((record) => fmtLine(record))
+    .filter((line) => typeof line === 'string' && line.trim());
   const calls = [
-    { key: 'firstMet', title: '## 初次相遇（和主人）', priority: 120, lines: sections.firstMet.slice(0, limits.firstMet).map((record) => fmtLine(record)) },
-    { key: 'anchors', title: '## 永远不会忘的', priority: 100, lines: sections.anchors.slice(0, limits.anchors).map((record) => fmtLine(record)) },
-    { key: 'digest', title: '## 最近回顾', priority: 50, lines: (sections.digest ?? []).slice(0, limits.digest).map((record) => fmtLine(record)) },
-    { key: 'initial', title: '## 最初的日子（和主人）', priority: 45, lines: sections.initial.slice(0, limits.initial).map((record) => fmtLine(record)) },
-    { key: 'owner', title: '## 和主人（管理员）的记忆', priority: 40, lines: sections.owner.slice(0, limits.owner).map((record) => fmtLine(record)) },
-    { key: 'recent', title: '## 最近记得的', priority: 30, lines: sections.recent.slice(0, limits.recent).map((record) => fmtLine(record)) },
-    { key: 'pet', title: '## 桌宠（私下相处）', priority: 36, lines: (sections.petModule ?? []).slice(0, limits.pet).map((record) => fmtLine(record)) },
-    { key: 'bili', title: '## B站（冲浪）', priority: 22, lines: sections.biliModule.slice(0, limits.bili).map((record) => fmtLine(record)) },
-    { key: 'qq', title: '## QQ 与群里的记忆', priority: 20, lines: sections.qqModule.slice(0, limits.qq).map((record) => fmtLine(record)) },
-    { key: 'fuzzy', title: '## 正在模糊的事', priority: 10, lines: sections.fuzzy.slice(0, limits.fuzzy).map((record) => fmtLine(record)) },
+    { key: 'firstMet', title: '## 初次相遇（和主人）', priority: 120, lines: linesOf(sections.firstMet, limits.firstMet) },
+    { key: 'anchors', title: '## 永远不会忘的', priority: 100, lines: linesOf(sections.anchors, limits.anchors) },
+    { key: 'digest', title: '## 最近回顾', priority: 50, lines: linesOf(digestRecords, limits.digest) },
+    { key: 'initial', title: '## 最初的日子（和主人）', priority: 45, lines: linesOf(sections.initial, limits.initial) },
+    { key: 'owner', title: '## 和主人（管理员）的记忆', priority: 40, lines: linesOf(sections.owner, limits.owner) },
+    { key: 'recent', title: '## 最近记得的', priority: 30, lines: linesOf(sections.recent, limits.recent) },
+    { key: 'pet', title: '## 桌宠（私下相处）', priority: 36, lines: linesOf(sections.petModule ?? [], limits.pet) },
+    { key: 'bili', title: '## B站（冲浪）', priority: 22, lines: linesOf(sections.biliModule, limits.bili) },
+    { key: 'qq', title: '## QQ 与群里的记忆', priority: 20, lines: linesOf(sections.qqModule, limits.qq) },
+    { key: 'fuzzy', title: '## 正在模糊的事', priority: 10, lines: linesOf(sections.fuzzy, limits.fuzzy) },
   ].filter((section) => section.lines.length);
 
   const limitText = cfg.maxChars > 0

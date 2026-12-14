@@ -92,6 +92,13 @@ export const inject = ['tools']
  *      · `plugin_manager`（安装/卸载/启停插件，内部会 spawn pnpm）
  *   ④ 无人值守的自我调度（`dsh-schedule`，0.2.0 起是可选 bundle）：
  *      · `schedule_create` / `schedule_list` / `schedule_update` / `schedule_delete`
+ *   ⑤ 1214 / CUA 桌面控制（可选 bundle `dsh-cua-bundle`，当前 profile 未启用）：
+ *      · `cua` —— 读桌面状态、选中应用/窗口、截图、派发键鼠输入（`@deepseek-ai/dsh-cua`）。
+ *        一旦启用 CUA bundle，它注册在全局层，QQ 仿真会话会继承；因此按本地执行能力处理，
+ *        启用前必须在这里隐藏（注册期 restrict + 执行期 guard 双保险）。
+ *        它由 `scope.tools.register({ name: 'cua' })` 注册（不走 defineTool），且随 DSH 安装包
+ *        分发、不在本仓库 node_modules/@deepseek-ai —— 所以 test-preset-local-tools 的
+ *        「真实工具名对账」需要显式认可这个名字（见该测试的 KNOWN_RAW_TOOLS）。
  */
 const LOCAL_EXECUTION_TOOLS = [
   // shell / 进程
@@ -125,6 +132,8 @@ const LOCAL_EXECUTION_TOOLS = [
   'plugin_manager',
   //   ④ 无人值守的自我调度
   'schedule_create', 'schedule_list', 'schedule_update', 'schedule_delete',
+  //   ⑤ 1214 / CUA 桌面控制（可选 bundle dsh-cua-bundle；当前未启用，启用前先挡）
+  'cua',
   // 已装但当前未进 bundles 的插件（一旦加回就是新口子）
   'dev_mode_set', 'dev_mode_status', 'dev_mode_subagent',
 ]

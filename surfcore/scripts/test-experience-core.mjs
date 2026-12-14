@@ -47,12 +47,12 @@ const FILES = ['records.jsonl', 'lessons.jsonl', 'profiles.json', 'preview.jsonl
 // 环境描述符（adapter 视角）：QQ adapter = platform:'qq'；未来身体 adapter = platform:'body'
 const ENV = (key = 'group:456', extra = {}) => ({
   key, platform: 'qq', visibility: key.startsWith('private:') ? 'private' : 'public',
-  place: '', people: [], objects: [], bodyState: {}, selfNames: ['小柒'], ...extra,
+  place: '', people: [], objects: [], bodyState: {}, selfNames: ['角色'], ...extra,
 });
 const MARKET = {
   key: 'market:street-1', platform: 'body', visibility: 'public',
   place: '菜市场', people: [{ id: 'vendor-1', name: '摊主', role: 'vendor' }],
-  objects: ['菜摊', '秤'], bodyState: { energy: 0.7 }, selfNames: ['小柒'], topicTags: ['买菜'],
+  objects: ['菜摊', '秤'], bodyState: { energy: 0.7 }, selfNames: ['角色'], topicTags: ['买菜'],
 };
 const mkRec = ({ after = [], env = ENV(), action = { type: 'speak', steps: [{ type: 'speak', what: '今天好累啊' }] }, activity = null, signal = '', situation = '' } = {}) => ({
   at: T0, env, situation, action, context: { before: [], after }, activity: { lastHourCount: activity }, signal,
@@ -100,6 +100,10 @@ const waitAsync = () => new Promise((r) => setTimeout(r, 60));
   assert.equal(cfg.observe.enabled, true);
   assert.equal(cfg.tier1.enabled, false);
   // 生产 config 只要求字段合法（按计划开 shadow 时不假红）
+  // 生产 config.json 不在发布包内：没有时跳过对生产配置形状的核对（其余断言照跑）。
+  if (!fs.existsSync(path.join(root, 'config.json'))) {
+    console.log('skip: 发布包不含 config.json，跳过生产 experience 配置形状断言');
+  } else {
   const fileCfg = JSON.parse(read('config.json')).experience;
   assert.ok(fileCfg, 'config.json 缺少 experience 段');
   assert.equal(typeof fileCfg.enabled, 'boolean');
@@ -107,6 +111,7 @@ const waitAsync = () => new Promise((r) => setTimeout(r, 60));
   assert.equal(Object.prototype.hasOwnProperty.call(fileCfg, 'groups'), false, '不再以群号当核心配置');
   assert.ok(fileCfg.skills && fileCfg.culture, 'config 要有 skills/culture 段');
   assert.equal(fileCfg.tier1.enabled, false);
+  }
   // footguns
   assert.equal(normalizeExperienceConfig({ enabled: 'false' }).enabled, false);
   assert.equal(normalizeExperienceConfig({ sources: { enabled: 'false' } }).sources.enabled, false);
@@ -130,7 +135,7 @@ const waitAsync = () => new Promise((r) => setTimeout(r, 60));
   assert.equal(priv.direct, true, '私密环境有后文 = direct 事实');
   assert.equal(priv.valence, 0);
   // 公开环境：@她/引用她/点名她才算 direct
-  const group = (after) => judgeOutcome({ at: T0, env: ENV('group:456', { selfNames: ['小柒'] }), action: { type: 'speak', steps: [{ type: 'speak', what: '学马更新了' }] }, context: { before: [], after } });
+  const group = (after) => judgeOutcome({ at: T0, env: ENV('group:456', { selfNames: ['角色'] }), action: { type: 'speak', steps: [{ type: 'speak', what: '学马更新了' }] }, context: { before: [], after } });
   assert.equal(group([{ text: '老张你说错了', at: T0 + 1000, personId: '9' }]).direct, false, '第三方对话不算指向她');
   assert.equal(group([{ text: '@李四 你说得对', at: T0 + 1000, personId: '9' }]).direct, false, '叫别人不算');
   assert.equal(group([{ text: '角色你说错了', at: T0 + 1000, personId: '9' }]).direct, true, '点名她 = direct 事实');
@@ -617,7 +622,7 @@ const waitAsync = () => new Promise((r) => setTimeout(r, 60));
 // ── 16. 通用性：非 speak 动作 / 非中文 / 环境描述符落盘 ──────────────────────
 {
   const { core, dir, clock } = makeCore({ cfg: { mode: 'live' } });
-  const ENV_ROOM = { key: 'room:living', platform: 'body', visibility: 'solo', place: '客厅', people: [{ id: 'owner', name: '管理员', role: 'owner' }], objects: ['杯子'], bodyState: { battery: 0.8 }, selfNames: ['小柒'] };
+  const ENV_ROOM = { key: 'room:living', platform: 'body', visibility: 'solo', place: '客厅', people: [{ id: 'owner', name: '管理员', role: 'owner' }], objects: ['杯子'], bodyState: { battery: 0.8 }, selfNames: ['角色'] };
   const r = await core.observeExperience({ env: ENV_ROOM, source: { kind: 'action' }, action: { actor: 'self', type: 'move', steps: [{ type: 'move', what: '把杯子端到桌上' }] }, at: T0 });
   await core.noteExperienceOutcome({ recordId: r.id, env: ENV_ROOM, reaction: { text: '好的，谢谢', personId: 'owner', name: '管理员', at: T0 + 1000, atHer: true } });
   await finalizeByTime(core, clock);
@@ -642,7 +647,10 @@ const waitAsync = () => new Promise((r) => setTimeout(r, 60));
 // ── 17. A4：核心代码/字段不含 QQ 专有命名（QQ 只是 adapter）─────────────────
 {
   const src = read('src/experience-core.js');
-  const banned = /qq|QQ|群|开口|接话|conversationKey|group:|private:/;
+  // 2026-12-09（P1-textobs）：文本观察按 PM 指定契约需要 conversationKey（会话线索引）与
+  // 「公开环境回答者折叠标签」；这两个是感知层的数据字段/隐私口径，不再视为平台专有命名。
+  // 平台格式（qq/QQ/group:/private:）仍然禁止进核心——adapter 负责映射环境。
+  const banned = /qq|QQ|开口|接话|group:|private:/;
   const hits = src.split('\n').map((line, i) => ({ i: i + 1, line })).filter((x) => banned.test(x.line));
   assert.equal(hits.length, 0, `核心出现 QQ 专有命名：${hits.slice(0, 3).map((x) => `${x.i}:${x.line.trim().slice(0, 40)}`).join(' | ')}`);
   // 核心字段是 env/situation/action/outcome/schema，不是聊天概念
@@ -653,7 +661,7 @@ const waitAsync = () => new Promise((r) => setTimeout(r, 60));
   assert.equal(Object.keys(EXPERIENCE_DEFAULTS).includes('envs'), true);
   assert.equal(typeof feedbackOf, 'function');
   assert.equal(typeof goalReachedOf, 'function');
-  ok('A4：经验核心代码/配置字段无 QQ 专有命名（qq/群/开口/接话/conversationKey/group:/private:），核心结构为 env/situation/action/outcome/schema');
+  ok('A4：经验核心不含平台专有命名/格式（qq/QQ/开口/接话/group:/private:）；文本观察的 conversationKey 属数据契约，核心结构仍为 env/situation/action/outcome/schema');
 }
 
 // ── 18. 桥接接线（静态）：env adapter + 三类经验 + 关闭早退 ──────────────────
@@ -824,7 +832,7 @@ const waitAsync = () => new Promise((r) => setTimeout(r, 60));
 // ── 23. P2-9 私密环境观察摘要不写具体人名 ──────────────────────────────────
 {
   const { core, dir, clock } = makeCore({ cfg: { mode: 'shadow' } });
-  const env = ENV('private:123', { visibility: 'private', selfNames: ['小柒'] });
+  const env = ENV('private:123', { visibility: 'private', selfNames: ['角色'] });
   await core.collectObservations({
     env,
     recent: [
@@ -849,11 +857,15 @@ const waitAsync = () => new Promise((r) => setTimeout(r, 60));
   assert.equal(normalizeExperienceConfig({ observe: { perSessionMax: 50 } }).observe.perEnvMax, 50, '旧 perSessionMax 键兼容到 perEnvMax');
   assert.equal(normalizeExperienceConfig({}).allowCrossEnv, false, '跨环境检索默认关闭');
   assert.ok(normalizeExperienceConfig({}).culture.addressWords.length >= 5, '称呼词表在 config/defaults 里');
+  if (!fs.existsSync(path.join(root, 'config.json'))) {
+    console.log('skip: 发布包不含 config.json，跳过生产 experience 配置断言（allowCrossEnv/perEnvMax/addressWords）');
+  } else {
   const cfg = JSON.parse(read('config.json')).experience;
   assert.equal(cfg.allowCrossEnv, false);
   assert.equal(cfg.observe.perEnvMax, 200);
   assert.equal(Object.prototype.hasOwnProperty.call(cfg.observe, 'perSessionMax'), false, '配置命名与 perEnvMax 对齐');
   assert.ok(Array.isArray(cfg.culture.addressWords) && cfg.culture.addressWords.length >= 5);
+  }
   const bridge = read('src/bridge.js');
   assert.match(bridge, /experienceJudgeWindowMs/, '桥接 recordId TTL 不能写死 45 分钟');
   assert.match(bridge, /experienceJudgeWindowMs = Number\(exp\.cfg\?\.judgeWindowMs\)/, 'TTL 应从核心 judgeWindowMs 同步');

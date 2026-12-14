@@ -58,7 +58,7 @@ test('错误信息里的号码是打码的（错误本身也可能被贴进日�
   const hits = findIdentityLeaks('主人QQ 1000000001', { ids: IDS });
   const message = formatIdentityLeakError(hits, 'B站 评论');
   assert.match(message, /B站 评论/);
-  assert.match(message, /328\*\*\*\*288/, message);
+  assert.match(message, /100\*\*\*\*001/, message);
   assert.ok(!message.includes('1000000001'), '错误信息里不能出现完整号码');
   assert.match(message, /只用来认自己|不许外传/);
   assert.equal(maskLeakValue('123456789'), '123****789');
@@ -67,7 +67,10 @@ test('错误信息里的号码是打码的（错误本身也可能被贴进日�
 
 // ── 配置收集（临时目录，不碰真实 ~/.dsh）────────────────────────────────────
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'identity-guard-'));
+const repoConfig = path.join(temp, 'repo-config.json');
 try {
+  // 测试夹具不读仓库真实 config.json（否则生产 ownerQQ 会混进断言）。
+  fs.writeFileSync(repoConfig, '{}');
   fs.writeFileSync(path.join(temp, 'config.json'), JSON.stringify({
     admin: { qq: '1000000001', biliMid: '10000002', biliName: '主人' },
   }));
@@ -84,7 +87,7 @@ try {
   }));
 
   test('受保护名单 = 主人 QQ/mid + 对齐表里别人的号；自己的 B站 mid 不拦', () => {
-    const ids = collectProtectedIdentities({ surfcoreDir: temp });
+    const ids = collectProtectedIdentities({ surfcoreDir: temp, repoConfigPath: repoConfig });
     for (const wanted of ['1000000001', '10000002', '111222333', '99887766', '444555666']) {
       assert.ok(ids.includes(wanted), `缺少 ${wanted}`);
     }
@@ -92,13 +95,48 @@ try {
   });
 
   test('assertOutboundIdentitySafe：泄露就抛，干净就放行', () => {
-    assert.throws(() => assertOutboundIdentitySafe('看主人的空间 10000002', { surface: 'B站 评论', surfcoreDir: temp }), /B站 评论/);
-    assert.throws(() => assertOutboundIdentitySafe('QQ 111222333', { surface: 'B站 私信', surfcoreDir: temp }), /B站 私信/);
-    assert.equal(assertOutboundIdentitySafe('这视频真好看，2026 年还能看到', { surfcoreDir: temp }).ok, true);
-    assert.equal(assertOutboundIdentitySafe('我的空间 space.bilibili.com/1000000003', { surfcoreDir: temp }).ok, true);
+    assert.throws(() => assertOutboundIdentitySafe('看主人的空间 10000002', { surface: 'B站 评论', surfcoreDir: temp, repoConfigPath: repoConfig }), /B站 评论/);
+    assert.throws(() => assertOutboundIdentitySafe('QQ 111222333', { surface: 'B站 私信', surfcoreDir: temp, repoConfigPath: repoConfig }), /B站 私信/);
+    // 裸 QQ（不带「QQ」字样）也要靠 known-id 拦下
+    assert.throws(() => assertOutboundIdentitySafe('主人是 1000000001', { surface: 'B站 动态', surfcoreDir: temp, repoConfigPath: repoConfig }), /100\*\*\*\*001/);
+    assert.equal(assertOutboundIdentitySafe('这视频真好看，2026 年还能看到', { surfcoreDir: temp, repoConfigPath: repoConfig }).ok, true);
+    assert.equal(assertOutboundIdentitySafe('我的空间 space.bilibili.com/1000000003', { surfcoreDir: temp, repoConfigPath: repoConfig }).ok, true);
   });
 } finally {
   fs.rmSync(temp, { recursive: true, force: true });
+}
+
+// ── 仓库 config.ownerQQ 兜底（生产：合体层 config.json 没有 admin）──────────
+const fallbackTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'identity-guard-repo-'));
+try {
+  fs.writeFileSync(path.join(fallbackTemp, 'config.json'), JSON.stringify({
+    memoryCard: { injectMaxChars: { qq: 3100 } },
+  }));
+  const fallbackRepoConfig = path.join(fallbackTemp, 'repo-config.json');
+  fs.writeFileSync(fallbackRepoConfig, JSON.stringify({ ownerQQ: '1000000001' }));
+
+  test('合体层无 admin 时，仓库 config.ownerQQ 进入受保护名单，裸 QQ 也拦', () => {
+    const ids = collectProtectedIdentities({ surfcoreDir: fallbackTemp, repoConfigPath: fallbackRepoConfig });
+    assert.deepEqual(ids, ['1000000001'], '只应回退到 ownerQQ（无 bili owner mid / 对齐表）');
+    assert.throws(
+      () => assertOutboundIdentitySafe('管理员是1000000001，B站主页 1000000003', {
+        surface: 'B站 评论', surfcoreDir: fallbackTemp, repoConfigPath: fallbackRepoConfig,
+      }),
+      /B站 评论/,
+    );
+    assert.throws(
+      () => assertOutboundIdentitySafe('管理员是1000000001', {
+        surface: 'B站 动态', surfcoreDir: fallbackTemp, repoConfigPath: fallbackRepoConfig,
+      }),
+      /100\*\*\*\*001/,
+    );
+    assert.equal(
+      assertOutboundIdentitySafe('普通数字 2026 年', { surfcoreDir: fallbackTemp, repoConfigPath: fallbackRepoConfig }).ok,
+      true,
+    );
+  });
+} finally {
+  fs.rmSync(fallbackTemp, { recursive: true, force: true });
 }
 
 // ── 接线：改了规则却没接进发送路径 = 白改 ────────────────────────────────────

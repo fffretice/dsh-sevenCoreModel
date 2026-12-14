@@ -78,7 +78,15 @@ const MEMES = accountBili('memes')
 const TMP = accountBili('tmp')
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const today = () => new Date().toLocaleDateString('sv-SE')
-const UA = { 'user-agent': 'Mozilla/5.0', referer: 'https://www.bilibili.com/' }
+// 2026-12-04：裸 "Mozilla/5.0" 会被 view 接口判成爬虫回 -412（"request was banned"），
+// 且匿名请求同样 412 —— 改成完整 Chrome UA + 登录 cookie（与 debrief 一致）。
+const UA_FULL = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+let COOKIE = ''
+try {
+  const cred = JSON.parse(fs.readFileSync(accountBili('credentials.json'), 'utf8'))
+  COOKIE = `SESSDATA=${cred.sessdata}; bili_jct=${cred.bili_jct}; buvid3=${cred.buvid3}`
+} catch { /* 没登录就发不了动态，下面 viewOf 会自己失败 */ }
+const UA = { 'user-agent': UA_FULL, referer: 'https://www.bilibili.com/', ...(COOKIE ? { cookie: COOKIE } : {}) }
 
 const RAW = String(opt.text ?? '').trim()
 const BODY = stripPrefix(KIND, RAW, KINDS_NOW)   // 去前缀后的"正文"，数字数用这个

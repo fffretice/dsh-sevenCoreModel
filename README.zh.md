@@ -10,11 +10,104 @@
 这不是一个聊天机器人框架。它给模型的是**身份、会遗忘的记忆、一份作息、两个平台的手**，
 以及一套让行为随状态变化的耦合机制；不是「把大模型接进 QQ」。
 
-当前版本：**2.1.0**。
+当前版本：**2.2.0**。
 
 [安装](INSTALL.zh.md) · [角色卡怎么写](docs/CHARACTER.zh.md) · [自动化与子智能体](docs/AUTOMATION.zh.md) · [Windows 指南](docs/INSTALL-Windows.zh.md) · [macOS 指南](docs/INSTALL-macOS.zh.md)
 
-## 2.1 新增 — 她一边说话，一边学会怎么说话
+## 2.2 新增 — 同一个人，不同的房间
+
+**2.2 是一次「边界」更新。** 她还是同一个人、过着同一份日子，但她**能看到什么**、**能说什么**，开始
+取决于她此刻在哪个房间。同一轮也修掉了几个「系统在骗自己」的安静处：预览会吃掉一次性提醒、群会话
+拿到私聊记忆卡、算了却没进提示块的初始提示词，以及一张图把 MCP 工具响应顶过 DSH 10 MiB 上限。
+下面每一条都能在点名的文件和它的测试里核对。
+
+- **房间决定记忆。** `qq_get_prompt`、角色提示与 `memory-card-prompt-qq*.md` 都按会话 key 取视图：群读
+  群版卡、私聊读私聊卡；群版文件缺失时宁可空着，**绝不回退读私聊卡**。`GET /api/socialV2/memory-topic`
+  支持 `view=group|private`：群视角过滤私聊事实与私聊回顾，只有私聊事实的主题对群返回 404。
+  `rebuildTopics()` 跳过回顾笔记——每日回顾不再变成主题页里的「事实」（参考部署里曾累积 137 条回顾笔记，
+  其中 24 条私聊回顾混进了群主题页）。见 `src/memory-topics.js`、`src/bridge.js`、`test-issue-regressions`、
+  `test-memory-topics-view`。
+- **私聊回顾配额归她自己。** 私聊视图在切片前先排除群来源回顾、丢掉 `null`/空行：参考卡从「2 条私聊回顾
+  / 19 行空位」变成「8 条私聊回顾 / 8 个板块」。回顾注入上限从 20 降到 8（渲染器与桥接读入
+  `trimRecapForPrompt(8)` 同口径），插件写回的 17 条回顾再也不会把 3,100 字的卡灌满。
+- **备份不再雪崩。** 插件只在每日衰减真的到期时才留每日备份（`isDailyBackupDue` → `needsDailyDecay`），
+  不再看日历日期。旧规则在 00:00～04:00 每 10 分钟备份一次（参考机器一夜 25 份、约 188 MB）；现在一夜
+  只在 04:07 留 1 份。
+- **一份提示，只构建一次。** reserved-2 唤醒不再先 dry 构建一份再丢掉；`deliverPromptNow` 只构建唯一
+  一份交付 prompt，而被旧 dry 构建吃掉的一次性块——观察、`先看一眼`、感叹提示、收尾反思、教学回看、
+  不熟话题提示——全部补了 `dry` 守卫，`/wake-prompt?dry=1` 预览不再推进冷却、不再消费真投递要用的提醒。
+  `initialPromptLine` 现在真的进了 `wakePromptBlocks`（L3，仅 bootstrap）；重启 save/load 补回曾丢的
+  4 个字段（收尾反思、教学回看、等他回话、focus 人物）。`test-issue-regressions`（9 项 PASS）断言
+  dry 不消费、且一次真实投递包含全部 6 个块。
+- **提示更短，也更诚实。** 两处重复的「最近自己做过的事」清单缩成一句去处提示；回顾上限 20→8；人格卡
+  已含 `三·七` 与 `十五` 时，约 500 字的旧底色块不再重复注入（也不再从归档角色包拉回过时的 `三·八`）。
+  参考部署团队整改后 dry prompt 为群 24,588 / 私聊 25,450，仍略高于 24K 告警线——剩下的是规则、人格、
+  群规和表情策略，不是重复块。
+- **她说过的话，可以撤回。** 所有发送路径登记 OneBot 返回的 `message_id`（文字/图片/表情/语音；最近
+  500 条、正文截 40 字）。`POST /api/socialV2/recall-message` 与 MCP 工具 `qq_recall_message` 只撤她自己
+  刚发的、按 id、用所属会话的令牌、默认 120 秒窗口（`socialV2.recall.windowMs`）；`delete_msg` 成功才
+  记 `recalledAt`，失败原样返回。`test-recall-message` 覆盖登记、跨会话拒绝、时间窗、OneBot 失败与 MCP 注册。
+- **记忆变成可搜、可研究。** 本地 SQLite 历史索引把 DSH 会话日志、记忆卡、inbox、经验、日记、房间笔记与
+  教学行收进 FTS5（bigram 查询；增量构建；只索引她的 agent cwd；重建有备份/回滚）。新 MCP 工具
+  `memory_db_quickSearch`（1 秒硬超时、每会话 30 次/分）与 `memory_db_deepSearch`（后台研究：≤3 分钟、
+  ≤2 次模型调用、同会话 10 分钟冷却、每日 30 次；笔记 ≤800 字、24h 过期、只注入所属会话一次，真投递成功
+  才算消费）。「我犯过的错」主题页从负向反馈记录生成，模型优先归类、词表兜底。见 `src/history-wiki.js`、
+  `src/sent-message-ids.js`、`scripts/build-history-index.mjs`、`history-search.mjs`、`history-research.mjs`、
+  `build-corrections-topic.mjs` 与 `test-history-*` / `test-corrections-*`。
+- **开口前先判「这句话适不适合这个房间」。** 群聊发送前，`preActionFitCheck()` 用一次模型调用判断
+  `ok / move / hold / refuse`（默认开启；`language.prefetch.actionFit`，置信度 ≥0.75、1.8 秒硬超时、失败
+  放行）：该私下说的自动转私聊给管理员；时机不对的转成软 revise 提示而不是发出去；私聊不做额外猜疑。
+  发送前核查也更严：跨窗口退回必须同时有 `repeat` 与具体证据；问候只认同话题且 ≤4 小时；事实类要有候选；
+  没证据就放行。`test-language-prefetch` 39/39。
+- **身份：先核对，再认领。** 看图先核对账号/UID/主页锚点；头像或昵称像不算数。预设里旧的「拿不准就按
+  可能是自己」、写死的「鱼系吉祥物 / 默认 Q 版形象」，以及唤醒词/兴趣/目的自指/B站召回/默认自我昵称
+  里的鱼词与 DeepSeek 词全部清掉。`bili.config.json` 缺 `self.name/self.mid` 时，B站身份用当前角色名 +
+  登录凭据里的 `dedeuserid` 兜底。出站身份守卫在合体层 `admin` 缺失时也会认 `config.ownerQQ`（裸 QQ/mid
+  同样拦，不只认带「QQ 号」前缀的文本）。`qq-tool-restrict` 把 `cua` 预先挡在 QQ 工具面之外（可选
+  `dsh-cua-bundle` 启用前）。预设不再泄漏 `ownerQQ，控制台可设置`，统一称「管理员」；语音说明按已启用
+  语音的环境改写，同时保留「工具可能临时不可用」的兜底。守卫：`test-identity-hardcodes`、
+  `test-identity-guard`、`test-self-identity`、`test-qq-preset-contract` 10/10、`test-voice-system` 47 项通过。
+- **因果核心不再虚报。** 裸「机器人」不再算被叫「机器人」（参考部署 9 条 called_out 里 8 条是
+  「恐怖机器人/机器人士兵/智能体」）；`noteSpoke()` 只标最新未开口 pending 并守住 45 分钟硬窗（旧实现会拖到
+  90 分钟），不覆盖首次发言；身份纠正只认真的在纠正「她是谁」的句子、按会话 key 生效、保留原话，旧数据里
+  泛泛的「不是这个」在 normalize 时清掉。参考部署 `guessMisses` 20→8。`test-causal-core` 11 组。
+- **工具不再被提前掐断、不再顶爆响应。** `qq_wait_for_messages` 客户端预算改为 `timeoutMs + 120s + 5s + 20s`，
+  封顶 725 秒（DSH 的 `toolCallTimeoutMs`），合法的 120s/300s/600s 等待不再在 155 秒被客户端掐断。MCP 图片
+  结果有真预算：单张/合计原图 ≤6.5 MiB、每次响应 base64 ≤9 MiB（5×1.6 MiB 只留 4 张 + 文字说明），桥接与
+  MCP 两侧对 `qq_get_message_images`、`qq_get_forward_msg`、`qq_get_sticker_image`、`qq_get_self_image`
+  共同生效。旧/静态表情 `raw300.gif` 404 时回退 `raw300.png`，失败的 CDN 候选记 30 分钟负缓存（500 条上限）。
+  `test-audit-security-mcp` 12/12、`test-media-search`。
+- **1214 模型，用数据说话。** `deepseek-flash` 即 DeepSeek-V4.1-Flash（1214）；四个 QQ 会话固定
+  `deepseek-account/deepseek-flash` + `max` 思考强度，控制台改强度后桥接在下一条消息重新 `selectModel`。
+  切换前参考部署记录 209 次工具调用、7 次错误（3.3%）、0 次 unknown tool；沙盒自改进任务（回顾上限 20→8 +
+  回归测试 + 变异验证）2.5 分钟、31 次工具调用、42/42 通过。这只是能力数据点，不等于「1214 更聪明」——
+  48 小时 QQ 观察仍是验收标准。
+- **运维：体检、outbox、备份、教学卫生。** `feature-health` 从 `config.vision.endpoint` 读视觉端点（参考
+  部署 8769、缺省回退 8768），并显示端点来源，不再误探旧端口；`test-feature-health` 19/19。
+  `notify-owner.sh --flush-outbox`（成功发送后也会异步补发）安全重试失败告警：每次 ≤3 条、超过 24 小时的
+  过期丢弃并留日志（不算进「今天已报」）、flock 防重、成功删行/失败保留；`test-notify-outbox` 8/8。
+  `trim-memory-card-backups.mjs` 默认 dry-run，保留最近 3 个本地日全部副本 + 关键节点快照，裁剪其余
+  memory-card 副本（必须 `--apply --yes`）。`content-audit.mjs` 是确定性、零模型调用的四类沉淀审计；
+  参考部署清理 25 条旧教学与 7 条非教学 pending 后，审计结果 26→1，规则核心保持 0 问题。
+- **2.1.0 以来的其他改动：** 群聊发送前的隐私判断演进为通用 `preActionFitCheck`；点评式接话结构提示
+  （`style-core`）与发送前软退回（`commentyStreamHint`）；候选规则池只收结构上对着她说的句子，只注入已分诊
+  的 `needs_her_input`；教学批处理改为逐条存储（不再用「；」缝合）；经验记录同 id 按 last-wins 压缩；
+  B站日常请求改用完整浏览器 UA + 登录 cookie（避免 `-412`）；记忆库工具定名
+  `memory_db_quickSearch` / `memory_db_deepSearch`，唤醒提示加入工具地图块。
+- **诚实边界。** 没有新核心、没有新平台。参考部署的 dry prompt 仍在 24.5–25.5K；`answerWake`、
+  `presendLookup`、`textObservations` **默认关闭**，只在明确配置的地方开启（参考部署：answer-wake live、
+  presend-lookup shadow 0.5 采样、文本观察 120 次/日上限）。干净包跑 `test:audit` 仍会看到 2.1 遗留下来的
+  环境相关失败（缺真实 `config.json`/`state/`、未安装插件包、缺 `CHANGELOG.md`、macOS `/private` 路径、
+  既有 R16 摘要长度用例）；同样的失败在 2.1 树上也存在。发版闸门是 `release-audit` high=0 + 发布说明里的
+  绿色测试清单。
+
+升级：**2.1.0 → 2.2.0**。新工具与历史端点默认开启（`socialV2.tools.recall`、`historySearch`、
+`historyResearch`；`socialV2.recall.windowMs` 120000；检索 30 次/分；研究 10 分钟冷却 / 每日 30 次）；
+语言模块的 `actionFit` 对群聊发言默认开启；回顾注入上限为 8。可选项默认关闭（`socialV2.wake.answerWake`、
+`languageCore.presendLookup`、`experience.perception.textObservations`）。无需数据迁移：历史索引首次运行
+时构建，旧因果误报在加载时清掉。完整说明：[docs/RELEASE-NOTES.zh.md](docs/RELEASE-NOTES.zh.md)。
+
+## 2.1 回顾 — 她一边说话，一边学会怎么说话
 
 **第七核走出 shadow，语言核心学会了「开口前先看一眼、发送前先核一下」。**
 2.0 里经验核心已经能判断「刚才那次到底有没有用」，但学到的东西全停在预览文件里。2.1 把这条闭环接上：

@@ -10,9 +10,137 @@ This is not another "LLM wired to a chat app" framework. It gives the model an i
 a memory that forgets, a circadian rhythm, and two hands (QQ + Bilibili) — and it makes
 all of those things **interact**, so behaviour changes with state instead of being executed.
 
-Current release: **2.1.0**.
+Current release: **2.2.0**.
 
-## What's new in 2.1 — She learns while it talks
+## What's new in 2.2 — Same person, different rooms
+
+**2.2 is a boundary release.** She still lives one life, but what she is *shown* and what she may *say*
+now depend on the room she is in. The same pass fixed the quiet places where the system was fooling
+itself: a preview that consumed one-shot reminders, a group session that was handed the private memory
+card, an initial prompt that was computed and never delivered, and an image reply that could push an MCP
+tool result past DSH's 10 MiB ceiling. Every claim below is checkable in the named file and its test.
+
+- **The room decides the memory.** `qq_get_prompt`, role hints and `memory-card-prompt-qq*.md` take the
+  conversation key: a group reads its own card, a DM reads the private one, and a missing group card stays
+  empty — it never falls back to the private card. `GET /api/socialV2/memory-topic` takes `view=group|private`;
+  the group view drops private facts and private recap lines, and a private-only topic returns 404.
+  `rebuildTopics()` skips recap notes, so daily recaps can no longer become "facts" in a topic page (on the
+  reference deployment 137 recap notes had piled up and 24 private recap lines had leaked into a group
+  topic page). See `src/memory-topics.js`, `src/bridge.js`, `test-issue-regressions` and
+  `test-memory-topics-view`.
+- **The private recap quota is hers.** The private view now excludes group-origin recaps and drops
+  `null`/empty lines *before* slicing: on the reference card it went from 2 private recaps / 19 empty-ish
+  lines to 8 private recaps across 8 sections. The recap injection cap is 8 (was 20) in both the renderer
+  and the bridge read (`trimRecapForPrompt(8)`), so a 17-line recap written back by the plugin can no
+  longer flood a 3,100-character card.
+- **Backups stop avalanching.** The plugin takes a daily memory-card backup only when the daily decay is
+  actually due (`isDailyBackupDue` → `needsDailyDecay`), not when the calendar date changes. The old rule
+  backed up every 10 minutes between 00:00 and 04:00 (25 copies / ~188 MB in one night on the reference
+  machine); now the same night produces one copy at 04:07.
+- **One prompt, built once.** The reserved-2 wake path no longer builds a dry prompt and throws it away.
+  `deliverPromptNow` builds the single delivery prompt, and the one-shot blocks the old dry build was
+  eating — observation, `先看一眼`, exclamation hint, post-closure reflection, teaching review, unknown-topic
+  hint — got `dry` guards so `/wake-prompt?dry=1` previews no longer advance cooldowns or consume reminders
+  the real delivery needs. `initialPromptLine` is now actually in `wakePromptBlocks` (L3, bootstrap only);
+  restart save/load keeps the four fields it used to drop (post-closure reflection, teaching review,
+  waiting-for-reply, focus-person). `test-issue-regressions` (9 PASS) asserts dry ≠ consumed and that one
+  real delivery contains all six blocks.
+- **The prompt got shorter and honest.** Two duplicate "recently did" lists became a one-line pointer; the
+  recap cap went 20 → 8; when the character card already carries `三·七` and `十五`, the ~500-character
+  legacy virtue block is no longer injected twice (and the stale `三·八` is no longer pulled from an
+  archived card). On the reference deployment the team pass took dry prompts to 24,588 (group) / 25,450
+  (DM); they remain slightly above the 24K warning line, and the remainder is rules, persona, group rules
+  and sticker policy — not duplicate blocks.
+- **Recall what she sent — and take it back.** Every send path records the OneBot `message_id` (text,
+  images, stickers, voice; last 500 entries, first 40 characters clipped). `POST /api/socialV2/recall-message`
+  and the `qq_recall_message` MCP tool withdraw only her own message, only by id, only with the token of
+  the conversation that owns it, inside a default 120-second window (`socialV2.recall.windowMs`); a
+  successful `delete_msg` marks `recalledAt`, a failure leaves the entry untouched. `test-recall-message`
+  covers recording, cross-key refusal, window expiry, OneBot failure and MCP registration.
+- **Memory becomes searchable — and researchable.** A local SQLite history index folds her DSH session
+  logs, memory card, inbox, experience, diary, room notes and teaching lines into FTS5 with bigram queries
+  (incremental; only her agent cwd; rebuild has backup/rollback). `memory_db_quickSearch` (1s hard timeout,
+  30 queries/min per conversation) and `memory_db_deepSearch` (background research: ≤3 min, ≤2 model calls,
+  10-minute per-conversation cooldown, 30/day; note ≤800 chars, 24h TTL, injected once and marked used only
+  after delivery) are new MCP tools. A "我犯过的错" topic page is built from negative-feedback records with
+  a model-first classifier and a vocabulary fallback. See `src/history-wiki.js`, `src/sent-message-ids.js`,
+  `scripts/build-history-index.mjs`, `scripts/history-search.mjs`, `scripts/history-research.mjs`,
+  `scripts/build-corrections-topic.mjs`, and the `test-history-*` / `test-corrections-*` suites.
+- **A fit check before she speaks into a room.** Before a group send, `preActionFitCheck()` asks one model
+  call whether this sentence fits this room and returns `ok / move / hold / refuse` (enabled by default;
+  `language.prefetch.actionFit`, confidence ≥0.75, 1.8s hard timeout, fail-open). Private-care lines that
+  belong in a DM are moved to the owner's private chat; wrong-time lines become a soft revise prompt
+  instead of being posted; DMs are not second-guessed. The send-time fact check also got stricter: a
+  cross-window revise needs both `repeat` and concrete evidence; greetings only count within the same
+  topic and ≤4 hours; fact questions need a candidate; no evidence → pass. `test-language-prefetch` 39/39.
+- **Identity: verify, don't guess.** Image recognition now checks account/UID/home-page anchors before
+  claiming a picture as herself; a similar avatar or nickname is not enough. The preset's old "若拿不准就按
+  可能是自己" rule, the hardcoded "a fish mascot / default Q-version look" lines and the fish/DeepSeek identity
+  words are gone from wake keywords, interest rules, purpose self-reference, B站 recall and default
+  self-nicknames. B站 identity falls back to the current character name plus the login credential's
+  `dedeuserid` when `bili.config.json` has no `self.name/self.mid`. The outbound guard covers
+  `config.ownerQQ` even when the unified `admin` block is missing (bare QQ/mid caught, not just
+  "QQ 号"-prefixed strings). `qq-tool-restrict` hides `cua` from the QQ tool surface before the optional
+  `dsh-cua-bundle` can be enabled. The preset no longer leaks `ownerQQ，控制台可设置` and speaks about
+  `管理员`; voice wording follows an enabled voice setup while keeping the "tool may be disabled" fallback.
+  Guards: `test-identity-hardcodes`, `test-identity-guard`, `test-self-identity`,
+  `test-qq-preset-contract` 10/10, `test-voice-system` 47 passed.
+- **The causal core stops crying wolf.** A bare `机器人` no longer counts as "called out" (8 of 9
+  `called_out` events on the reference deployment were "恐怖机器人 / 机器人士兵 / 智能体" talk).
+  `noteSpoke()` only marks the newest unspoken pending action and holds to the 45-minute window, never
+  overwriting the first utterance. Identity corrections are accepted only when the text actually corrects
+  who she is, are scoped to the conversation key, keep the original quote, and old generic "不是这个"
+  false positives are dropped on normalize. Reference `guessMisses`: 20 → 8. `test-causal-core` (11 groups).
+- **Tools that don't time out or blow the response cap.** `qq_wait_for_messages` budgets
+  `timeoutMs + 120s + 5s + 20s`, capped at 725s (DSH's `toolCallTimeoutMs`), so legal 120s/300s/600s waits
+  are not cut off at 155s by the client. MCP image results now have a real budget: ≤6.5 MiB raw per image
+  and in aggregate, ≤9 MiB base64 per response (5×1.6 MiB keeps four images plus a text explanation),
+  enforced on both the bridge and MCP sides for `qq_get_message_images`, `qq_get_forward_msg`,
+  `qq_get_sticker_image` and `qq_get_self_image`. Old/static stickers whose `raw300.gif` is 404 now try
+  `raw300.png`, and failed CDN candidates are remembered for 30 minutes (500-entry cap) so the same dead
+  URL is not retried on every wake. `test-audit-security-mcp` 12/12, `test-media-search`.
+- **The 1214 model, measured.** `deepseek-flash` is DeepSeek-V4.1-Flash (the 1214 model); all four QQ
+  sessions are pinned to `deepseek-account/deepseek-flash` with `max` reasoning effort, and the bridge
+  re-applies `selectModel` on the next message after the console changes effort. Before the switch the
+  reference deployment logged 209 tool calls with 7 errors (3.3%) and 0 unknown tools; a sandboxed
+  self-improvement task (recap cap 20→8 + regression + mutation check) finished in 2.5 minutes, 31 tool
+  calls, 42/42 tests. That is a capability data point, not a claim that "1214 is smarter" — the 48-hour
+  QQ observation remains the acceptance test.
+- **Ops: health, outbox, backups, teaching hygiene.** `feature-health` reads the vision endpoint from
+  `config.vision.endpoint` (8769 on the reference deployment, 8768 fallback) and reports where it came
+  from; `test-feature-health` 19/19. `notify-owner.sh --flush-outbox` (plus an async replay after a
+  successful send) retries failed alerts: ≤3 per run, drops >24h-old items to the log without counting
+  them as today's alerts, uses `flock`, deletes on success and keeps on failure; `test-notify-outbox` 8/8.
+  `trim-memory-card-backups.mjs` is a dry-run-by-default CLI that keeps all copies from the last three
+  local days plus key snapshots and trims the rest of the memory-card copies (`--apply --yes` required).
+  `content-audit.mjs` is a deterministic, model-free audit of four sediment channels; on the reference
+  deployment a cleanup of 25 stale teachings and 7 non-teaching pending lines took its findings 26 → 1
+  while rules stayed at 0 issues.
+- **Also since 2.1.0:** the weekly-style send-time fit check (`preActionFitCheck`) replaced the earlier
+  group privacy check; the commenty-reply pattern got a structural hint (`style-core`) and a soft send-time
+  revise (`commentyStreamHint`); pending-rule candidates only enter when the message is structurally
+  addressed to her, and only triaged `needs_her_input` entries are injected; teaching batches are stored
+  one per line instead of glued with `；`; experience records with duplicate ids are compacted last-wins;
+  B站 daily checks send a full browser UA + login cookie to avoid `-412`; the memory wiki tools were renamed
+  `memory_db_quickSearch` / `memory_db_deepSearch` with a tool-map block in the wake prompt.
+- **Honest scope.** No new core, no new platform. The reference deployment still runs a ~24.5–25.5K dry
+  prompt. `answerWake`, `presendLookup` and `textObservations` are **off by default** and enabled explicitly
+  where they spend tokens (the reference deployment runs answer-wake live, presend-lookup shadow at 0.5
+  sampling, text observations with a 120-call cap). A clean-package `test:audit` still has
+  environment-dependent failures inherited from 2.1 (missing live `config.json`/`state/`, the installed
+  plugin package, `CHANGELOG.md`, macOS `/private` paths, and the pre-existing R16 summary-length check);
+  the same failures occur on the 2.1 tree. The release gate is `release-audit` high 0 plus the green list
+  in the release notes.
+
+Upgrade: **2.1.0 → 2.2.0** — new tools and history endpoints are on by default (`socialV2.tools.recall`,
+`historySearch`, `historyResearch`; `socialV2.recall.windowMs` 120000; search 30/min; research 10-minute
+cooldown / 30 per day). The language module's `actionFit` check is on by default for group speech. The
+injected recap cap is 8. Optional additions default to off (`socialV2.wake.answerWake`,
+`languageCore.presendLookup`, `experience.perception.textObservations`). No data migration is needed; the
+history index is built on first run and legacy causal false positives are dropped on load. Full notes:
+[docs/RELEASE-NOTES.md](docs/RELEASE-NOTES.md).
+
+## What was new in 2.1 — She learns while it talks
 
 **The seventh core leaves shadow mode, and the language core learns to look before it speaks.**
 In 2.0 the experience core could judge what just happened, but everything it learned stayed in

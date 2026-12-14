@@ -5,6 +5,306 @@ and how to re-verify.
 
 ---
 
+## 0. Version 2.2.0 (2026-12-15)
+
+**SevenCoreModel 2.2 — same person, different rooms.**
+
+2.2 is a boundary and reliability release. She still lives one life, but what she is *shown* and what
+she may *say* now depend on the room she is in. The same pass fixed the quiet places where the system
+was fooling itself: a preview that consumed one-shot reminders, a group session handed the private
+memory card, an initial prompt computed and never delivered, a memory-card backup loop writing 25
+copies a night, and an image reply that could push an MCP tool result past DSH's 10 MiB ceiling. It
+also brings the work that landed between 2.1.0 and this release: taking back her own messages, a local
+memory wiki she can search and research, a fit check before speaking into a group, and identity guards
+that verify instead of guess. Every claim below is checkable in the named file and its test.
+
+### The room decides the memory
+
+- **One card per room, with no fallback.** `qq_get_prompt`, role hints and `memory-card-prompt-qq*.md`
+  take the conversation key: a group reads `memory-card-prompt-qq-group.md`, a DM the private card; a
+  missing group card stays empty and never falls back to the private card. The reserved-2 `qq_get_prompt`
+  no longer returns a duplicate top-level `memoryCard` — the card arrives once, in `role.hint`, for the
+  right key (`src/bridge.js`; `test-issue-regressions`, `test-memory-card-wiring`).
+- **Topics have a view.** `GET /api/socialV2/memory-topic` accepts `view=group|private`. The group view
+  filters private facts and private recap lines; a private-only topic returns 404 for a group session;
+  the group topic directory only lists topics that actually have group/public facts
+  (`src/memory-topics.js`; `test-memory-topics-view`, `test-issue-regressions`).
+- **Recap notes stay out of topics.** `rebuildTopics()` skips notes carrying a recap tag/source/title/format
+  (`isRecapRecord` / `isRecapFactText`), so a daily recap can no longer be counted as a topic fact. On the
+  reference deployment 137 recap notes had accumulated in topic pages and 24 private recap lines had leaked
+  into one group's topic page; the rebuild now drops them (`src/memory-topics.js`, `test-memory-card`).
+- **The private recap quota is hers.** Before slicing, the private view excludes group-origin recaps and
+  drops `null`/empty lines. On the reference card it went from 2 private recaps / 19 empty-ish lines to
+  8 private recaps across 8 sections; the group view is unchanged (`src/memory-card.js`,
+  `test-memory-card` 44/44, `test-memory-recap-filter` 6/6).
+- **Recap injection is capped at 8.** The renderer (`limitsForSections`: digest 8) and the bridge read
+  (`trimRecapForPrompt(8)`) agree, so a 17-line recap written back by the plugin cannot flood a
+  3,100-character card. Recap self-review/apology/promise lines are stripped from the injection view and
+  same-theme recaps are deduped for 7 days (`src/memory-card.js`).
+- **Backups stop avalanching.** The plugin takes a daily memory-card backup only when the daily decay is
+  due (`isDailyBackupDue` → `needsDailyDecay`), not when the calendar date changes. The old rule backed up
+  every 10 minutes between 00:00 and 04:00 — 25 copies / ~188 MB in one night on the reference machine;
+  now the same night produces one copy at 04:07 (`src/memory-card.js`, `plugins/surfcore/lib/memory-card.js`).
+
+### One prompt, built once
+
+- **Dry builds are read-only and the delivery build is the only consumer.** The reserved-2 wake path no
+  longer builds a dry prompt and throws it away; `deliverPromptNow` builds the single prompt with
+  `delivery: true`. The one-shot blocks the old dry build was eating — observation, `先看一眼`, exclamation
+  hint, post-closure reflection, teaching review, unknown-topic hint — got `dry` guards, so
+  `/wake-prompt?dry=1` no longer advances cooldowns or consumes reminders that the real delivery needs.
+  `test-issue-regressions` asserts dry ≠ consumed and that one real delivery contains all six blocks.
+- **The initial prompt finally arrives.** `initialPromptLine` was computed for bootstrap turns but never
+  added to `wakePromptBlocks`; it is now `{ id: 'initialPrompt' }` at L3, only non-empty for
+  `reason === 'bootstrap'` (`src/bridge.js`; `test-v2-initial-prompt`, `test-issue-regressions`).
+- **Restart keeps four fields it used to drop.** The save whitelist had post-closure reflection, teaching
+  review, waiting-for-reply and focus-person while the load path did not (`src/bridge.js`); real prompt
+  verification caught it and a regression covers it.
+- **Less duplicate prompt.** Two copies of the detailed "recently did" list became one pointer line; the
+  recap cap went 20 → 8; when the character card already contains `三·七` and `十五`, the ~500-character
+  legacy virtue block is no longer injected a second time (and the stale `三·八` is no longer pulled from
+  an archived card). On the reference deployment the team pass took dry prompts to 24,588 (group) /
+  25,450 (DM); they remain slightly above the 24K warning line and the remainder is rules, persona, group
+  rules and sticker policy — not duplicate blocks. `injection-audit` compares the trimmed group card, so
+  its silent-truncation count dropped 1 → 0.
+- **The prompt cache A/B stays honest.** `test-prompt-cache-order` still verifies the four-level order
+  and the kill switch; in the clean package it skips the byte-for-byte A/B because the implementation-time
+  `.bak-pre-promptcache-*` snapshot is not shipped (same policy as 2.1). The known post-baseline delta
+  (`outcomesPromptLine` pointer) is registered explicitly so the A/B cannot silently drift.
+
+### Identity: verify, don't guess
+
+- **Anchors before claims.** Image recognition now checks account/UID/home-page anchors before claiming a
+  picture as herself; a similar avatar or nickname is not enough, and "拿不准先问一句" replaces the old
+  "若拿不准就按可能是自己" preset rule. `qq_get_self_image` now says "以实际看到的头像为准" instead of
+  hardcoding a Q-version look (`src/self-identity.js`, `src/bili-memory.js`, `dsh/agent-presets/qq-chat-v2/`,
+  `plugins/surfcore/presets/qq-chat-v2.patch.yml`; `test-identity-hardcodes`).
+- **Fish/DeepSeek identity words are gone.** Default wake keywords, interest rules, purpose self-reference,
+  the image+keyword wake shortcut, `FISH_RE`/`fishRecent`, the `'deepseek'` self-nickname fallback and the
+  B站 recall trigger no longer treat fish talk or model names as "about her"
+  (`src/bridge.js`, `src/purpose-engine.js`, `src/bili-memory.js`; `test-identity-hardcodes`,
+  `test-qq-model-view`).
+- **B站 identity has a fallback that is not a blank.** When `bili.config.json` has no `self.name/self.mid`,
+  the B站 side uses the current character's name and the login credential's `dedeuserid` instead of
+  collapsing to "B站账号 / mid 未知" (`src/bili-memory.js`; `test-self-identity`).
+- **Outbound guard covers bare IDs.** The B站 outbound guard now derives protected identities from
+  `config.ownerQQ` when the unified `admin` block is missing, so a bare QQ number or mid is caught even
+  without a "QQ 号" prefix (`plugins/surfcore/tools/lib/outbound-guard.mjs`; `test-identity-guard`).
+- **Preset and voice wording.** The preset no longer leaks the unresolved `ownerQQ，控制台可设置`
+  placeholder and speaks of `管理员`; voice instructions follow an enabled voice deployment while keeping
+  the "tool may be disabled — don't retry, don't fake it" fallback (`dsh/agent-presets/qq-chat-v2/`,
+  `plugins/surfcore/presets/qq-chat-v2.patch.yml`; `test-qq-preset-contract` 10/10, `test-voice-system`
+  47 passed). Note: the shipped `config.example.json` keeps `socialV2.voice.enabled: false`; the preset
+  wording assumes an enabled voice setup and the fallback covers a disabled tool.
+- **CUA is pre-blocked.** `qq-tool-restrict` adds `cua` to the restricted local-execution tool list and
+  is mounted in the QQ preset, so enabling the optional `dsh-cua-bundle` cannot silently expose desktop
+  control to QQ sessions; `test-preset-local-tools` recognises `cua` as a real DSH tool that its scanner
+  cannot see and skips the name reconcile when the local `@deepseek-ai` install is incomplete.
+- **Deployment data vs package.** The reference deployment also updated its character card (owner alias
+  → owner, similar-nickname disambiguation) and pinned an `anchor` correction record in its memory card.
+  Those are data, not code: they are not distributed, and `test-identity-anchor` / `test-identity-data`
+  (which read a real character pack) are not shipped; `test-identity-hardcodes` is the shipped static guard.
+
+### The causal core stops crying wolf
+
+- **Bare `机器人` is no longer "called out".** 8 of 9 `called_out` events on the reference deployment were
+  "恐怖机器人 / 机器人士兵 / 智能体" talk; the regex now requires a self-directed phrase ("你是不是机器人",
+  "你说话像机器人", "机器人味太冲") and keeps the AI-speak patterns (`src/causal-core.js`;
+  `test-causal-core` 11 groups).
+- **One action, one first utterance.** `noteSpoke()` marks only the newest unspoken pending action, holds
+  to the 45-minute window (the old code could stretch to 90 minutes), and never overwrites the first
+  utterance's `spokeAt`/`spokeText`; `expirePending()` settles at window end.
+- **Corrections are identity-only and key-scoped.** `isIdentityCorrection()` accepts only clear
+  "认错人/不是你" lines, rejects hypotheticals ("你可别认错") and generic "不是这个"; `guessMiss` lines are
+  filtered by conversation key, keep the original quote (and an optional `mine`), and legacy generic false
+  positives are dropped by `normalizeState`. Reference `guessMisses`: 20 → 8.
+
+### Tools that don't time out or blow the response cap
+
+- **Wait budget covers the bridge.** `qq_wait_for_messages` budgets `timeoutMs + 120s + 5s + 20s`, capped
+  at 725 s (DSH's `toolCallTimeoutMs`), so a legal 120 s / 300 s / 600 s wait is no longer cut off at
+  155 s by the client (`src/mcp-snowluma-safe.js`; `test-audit-security-mcp` 12/12).
+- **MCP image budget against the 10 MiB ceiling.** Images in MCP tool results are limited to ≤6.5 MiB raw
+  per image and in aggregate and ≤9 MiB base64 per response; 5×1.6 MiB keeps four images plus a text
+  explanation. Both the bridge and the MCP server enforce it for `qq_get_message_images`,
+  `qq_get_forward_msg`, `qq_get_sticker_image` and `qq_get_self_image`; over-limit images become a text
+  note instead of silently vanishing or killing the tool call (`src/mcp-snowluma-safe.js`, `src/bridge.js`;
+  `test-audit-security-mcp`, `test-media-search`).
+- **Old/static stickers fall back to PNG.** When `raw300.gif` 404s, `raw300.png` is tried next; failed CDN
+  candidates are negative-cached for 30 minutes (500-entry cap), so the same dead URL is not retried on
+  every wake (`src/bridge.js`; `test-media-search`).
+- **Recall her own messages.** Every send path records the OneBot `message_id` (text, image, sticker,
+  voice; last 500 entries, first 40 characters, `state/sent-message-ids.jsonl`).
+  `POST /api/socialV2/recall-message` and the `qq_recall_message` MCP tool withdraw only her own message,
+  only by id, only with the token of the conversation that owns it, inside a default 120-second window
+  (`socialV2.recall.windowMs`); a successful `delete_msg` marks `recalledAt`, a failure leaves the entry
+  untouched (`src/sent-message-ids.js`, `src/bridge.js`, `src/mcp-snowluma-safe.js`;
+  `test-recall-message` 9 cases).
+- **1214 model readiness.** `deepseek-flash` is DeepSeek-V4.1-Flash (the 1214 model); all four QQ sessions
+  are pinned to `deepseek-account/deepseek-flash` with `max` reasoning effort, and the bridge re-applies
+  `selectModel` on the next message after the console changes effort (`src/bridge.js`,
+  `test-qq-model-view`). Before the switch the reference deployment logged 209 tool calls with 7 errors
+  (3.3%) and 0 unknown tools; a sandboxed self-improvement task (recap cap 20→8 + regression + mutation
+  check) finished in 2.5 minutes, 31 tool calls, 42/42 tests. This is a capability data point, not a claim
+  that "1214 is smarter"; the 48-hour QQ observation remains the acceptance test.
+
+### Ops, teaching hygiene and the rest of today's pass
+
+- **Feature health probes the right vision endpoint.** `scripts/feature-health.mjs` reads
+  `config.vision.endpoint` (8769 on the reference deployment, 8768 fallback) and reports `endpointSource`
+  in the detail instead of always probing the old 500M rollback port; `test-feature-health` 19/19.
+- **Outbox replay is safe.** `notify-owner.sh --flush-outbox` (also triggered asynchronously after a
+  successful send) retries failed alerts: ≤3 per run, drops >24 h-old items to the log without counting
+  them as "today's alerts", uses `flock`, deletes on success and keeps on failure; `test-notify-outbox`
+  8/8 (`scripts/notify-owner.sh`).
+- **Backup trimming is opt-in.** `scripts/trim-memory-card-backups.mjs` is dry-run by default; it keeps
+  every memory-card copy from the last three local days plus key snapshots (pre-/manual/forceDecay/before/
+  restore) and trims the rest of the top-level `memory-card-*` / `memory-card-full-stats-*` copies only
+  after `--apply --yes`; non-memory-card backups and memory data are untouched.
+- **Content audit and the teaching cleanup.** `scripts/content-audit.mjs` is a deterministic, model-free
+  audit of four sediment channels (rules core, experience core, teaching/learning, memory recap). On the
+  reference deployment the cleanup removed 25 stale/too-short/system-side teachings and 7 non-teaching
+  pending lines (`needs_her_input`), taking `content-audit` findings 26 → 1 while `rules-audit` stayed at
+  5356 rules / 0 issues. `scripts/build-corrections-topic.mjs` (17/17) builds the "我犯过的错" topic page
+  from negative-feedback records with a model-first classifier (≤40 events/batch, cached by event id) and
+  the vocabulary fallback in `corrections-topic-rules.json`.
+- **The 14 December team pass.** Seven read-only audit groups and eight remediation streams (bridge
+  identity/memory isolation, memory backup/quota/topics, identity docs/preset/outbound guard, ops, PM
+  docs, causal core, MCP wait/CUA, teaching cleanup) produced the fixes above; the prompt-cache A/B,
+  `test-issue-regressions` and `test-prompt-cache-order` were the two red tests at the start and are green
+  now (A/B skips in the clean package by design). Internal PM runbooks and docs are outside this package.
+
+### Everything else since 2.1.0
+
+- **Send-time check v2.1 (2026-12-02).** Cross-window revise now needs both `repeat` and a concrete
+  evidence candidate; greetings only count as repeats within the same topic and ≤4 hours; fact questions
+  accept any age but still need evidence; "no evidence" never holds; greeting-topic candidates are
+  collected from the last 24 hours (`src/language-prefetch.js`; `test-language-prefetch`).
+- **Action/expression fit check.** `preActionFitCheck()` (default on, `language.prefetch.actionFit`,
+  confidence ≥0.75, 1.8 s timeout, fail-open) decides `ok / move / hold / refuse` before a group send; a
+  private-care line is moved to the owner's DM, a wrong-time line becomes a soft revise prompt. On the
+  reference deployment a 9-case replay held private-care lines and passed banter; 8 real group sends in
+  the first live day all came back `fit: ok` with no false hold.
+- **Commenty-reply pattern.** A structural statistic (`isCommentyText`: short, no comma, no question mark,
+  trailing `（`, evaluative opening) adds one factual hint after ≥4 of the last 8 texts match, and
+  `commentyStreamHint()` can soft-revise a stream of same-shape replies (per-group 10-minute cooldown;
+  never hard-blocks). (`src/style-core.js`, `src/bridge.js`; `test-style-commenty` 4/4.)
+- **Candidate and teaching hygiene.** Pending-rule candidates only enter when the message is structurally
+  addressed to her (or an owner private teaching); only triaged `needs_her_input` entries are injected;
+  teaching batches are stored one per line instead of glued with `；`; experience records with duplicate
+  ids are compacted last-wins (`src/pending-rules.js`, `src/bridge.js`, `src/experience-core.js`).
+- **Memory wiki (2026-12-05 → 12-08).** `scripts/build-history-index.mjs` builds a local SQLite FTS5
+  index from her DSH session logs (her agent cwd only), memory card, inbox, experience, diary, room notes
+  and teaching lines; incremental, with backup/rollback on rebuild. `scripts/history-search.mjs` answers
+  with bigram OR, single-character prefix matching and a 1 s budget; `memory_db_quickSearch` is rate-limited
+  to 30/min per conversation. `scripts/history-research.mjs` runs a background research job (≤3 min, ≤2
+  model calls, 10-minute per-conversation cooldown, 30/day), writes a ≤800-character note with a 24 h TTL,
+  injects it once into the owning conversation and marks it used only after delivery succeeds; the
+  `assistant` channel is supported. `scripts/wiki-usage-stats.mjs` reports weekly usage; the tools were
+  renamed `memory_db_quickSearch` / `memory_db_deepSearch` with a static tool-map block in the wake prompt
+  (`src/history-wiki.js`, `src/bridge.js`, `src/mcp-snowluma-safe.js`; `test-history-index` 41,
+  `-fixes` 79, `test-history-research` 20, `test-history-wiki-bridge` 37 groups, `test-history-assistant` 7,
+  `test-wiki-usage-stats` 6, `test-memory-db-naming` 7).
+- **Answer wake, presend lookup, text observations (2026-12-09).** `closeConversation` no longer cancels a
+  reply check that is still needed when she just spoke and nobody answered yet; an inbox message that
+  answers her open question can raise an `answer` wake (`socialV2.wake.answerWake`, default off); before
+  sending, unknown names/entities/old promises can trigger a long-term-memory lookup
+  (`languageCore.presendLookup`, default off); questions she asks followed by answers become text
+  observations in the experience core (`experience.perception.textObservations`, default off; shadow by
+  default even when enabled, `recall/promote` stay false) (`src/bridge.js`, `src/experience-core.js`;
+  `test-answer-wake` 15, `test-text-observations` 11 groups).
+- **Commentary.** B站 daily checks now send a full Chrome UA plus login cookies to avoid `-412`
+  (`plugins/surfcore/tools/commands/daily.mjs`); the memory-topic summary/group-view tests and
+  `test-memory-topics-accumulate` cover the topic layer; `scripts/test-audit.mjs` registers the new
+  regressions.
+
+### Verification
+
+Run in a clean copy of this package (no `config.json`, no `state/`; `node_modules` linked or installed):
+
+- `node --check` over all shipped `.js` / `.mjs`: **533 files, 0 syntax errors**.
+- `node scripts/release-audit.mjs`: **657 files scanned, high 0 / mid 320 / low 4** (2.1 baseline:
+  624 / 0 / 312 / 4). All 8 new `mid` hits are test fixtures: a 1×1 GIF and PNG hex literal, a 32-`A`
+  placeholder, a fake `sk-` key in a redaction test, a fake phone number, an LCG/PRNG constant, and a test
+  CDN id. No real identifier, path, token or credential was found; the denylist
+  grep is 0. `--strict` still exits 1 because `mid` > 0 — the release gate here is "high 0 + manual
+  denylist = 0" (same as 2.1).
+- `node scripts/privacy-scan.mjs --tracked-only`: 6 findings, all the same documented placeholder-path
+  false positives as 2.0/2.1 (README example, `SNOWLUMA_TROUBLESHOOT.md` ×2, `lib/paths.js`,
+  `lib/scheduler.js`, `src/snowluma-conn.js`).
+- Green feature tests in this package: `test-issue-regressions` 9 PASS, `test-memory-card` 44/44,
+  `test-memory-card-wiring` OK, `test-memory-recap-filter` 6/6, `test-memory-topics-view` /
+  `-accumulate` / `test-memory-attribution*` pass, `test-language-prefetch` 39/39,
+  `test-qq-preset-contract` 10/10, `test-voice-system` 47 passed, `test-audit-security-mcp` 12/12,
+  `test-media-search` all pass, `test-answer-wake` 15/15, `test-recall-message` 9 cases,
+  `test-causal-core` 11 groups, `test-text-observations` 11 groups, `test-history-index` 41/41,
+  `test-history-index-fixes` 79/79, `test-history-research` 20/20, `test-history-wiki-bridge` 37 groups,
+  `test-history-assistant` 7/7, `test-corrections-topic` 17/17, `test-corrections-index-only` pass,
+  `test-feature-health` 19/19, `test-notify-outbox` 8/8, `test-style-commenty` 4/4,
+  `test-wiki-usage-stats` 6/6, `test-memory-db-naming` 7/7, `test-identity-hardcodes` /
+  `test-self-identity` / `test-identity-guard` OK.
+- `test-prompt-cache-order` skips the byte-for-byte A/B (snapshot not shipped; policy from 2.1);
+  `test-injection-audit` prints `SKIP` with an empty whitelist in a clean package.
+- Full `node scripts/test-audit.mjs` in the clean package: **65/81 scripts pass**; the 16 failures are
+  environment-dependent and reproduce on the 2.1 tree (**54/77 pass** there) — missing live
+  `config.json`/`state/`, the installed `surfcore` plugin package (needed by preset/bridge harnesses),
+  `CHANGELOG.md`, Windows-only `chcp`, macOS `/private` path prefixes, and the pre-existing R16 summary
+  length assertion. Seven scripts that were red on 2.1 now pass (`test-identity-guard`,
+  `test-issue-regressions`, `test-media-search`, `test-purpose-engine`, `test-qq-model-view`,
+  `test-self-identity`, `test-v2-initial-prompt`).
+- Pre-existing failures outside the audit list, verified identical on the current production tree:
+  `test-experience-core` (move-wording assertion), `test-pattern-signal` (a static bridge assertion and a
+  production-prompt hash), `test-memory-attribution-wiring` (needs `config.json`).
+
+### Compatibility and upgrade
+
+- Version **2.1.0 → 2.2.0**. New tools and endpoints are on by default: `socialV2.tools.recall`,
+  `historySearch`, `historyResearch`; `socialV2.recall.enabled: true`, `windowMs: 120000`;
+  `socialV2.historySearch.perMinuteLimit: 30`; `socialV2.historyResearch.perConvCooldownMs: 600000`,
+  `dailyLimit: 30`, `maxQuestionChars: 500`, `maxNoteFiles: 2000`, `stallWarnMs: 600000`.
+- `language.prefetch.actionFit` is on by default for group speech (`minConfidence: 0.75`,
+  `timeoutMs: 1800`, fail-open). The injected recap cap is 8. The group card is no longer synthesized from
+  the private card.
+- Optional additions are off by default and enabled explicitly where you are willing to spend tokens:
+  `socialV2.wake.answerWake` (off; production used live), `languageCore.presendLookup` (off; production
+  used shadow at 0.5 sampling), `experience.perception.textObservations` (off; production enabled it with a
+  120-call/day cap). `config.example.json` ships the new keys with safe defaults and empty allow lists.
+- New state (all local, created on demand, none shipped): `state/history-index.sqlite`,
+  `state/history-index-build.json`, `state/history-index-build.log`, `state/history-index-backups/`,
+  `state/research-jobs/`, `state/retrieval-notes/`, `state/wiki-usage.jsonl`,
+  `state/sent-message-ids.jsonl`, `state/answer-wake.jsonl`, `state/presend-check.jsonl` (existing),
+  `state/corrections-topic-cache.json`, `state/corrections-topic-last.json`.
+- No data migration is required. The history index is built on first run; legacy causal false positives
+  are normalized out on load; old memory cards continue to render with the new caps. Default prompts are
+  shorter, so a first upgrade may show different prompt sizes — that is the dedupe, not missing content.
+- The shipped `config.example.json` keeps `socialV2.voice.enabled: false`; the preset's voice wording now
+  assumes an enabled voice setup (matching the reference deployment) and explicitly tells her not to
+  retry or fake a voice message if the tools report disabled.
+
+### Privacy
+
+Same policy as previous releases, re-run from scratch for 2.2: no character card, memory card, diary,
+chat log, real QQ number, real group ID, token, API key, credential, voice sample or runtime state is
+shipped. Additions checked for this release:
+
+- The new tests and scripts were sanitised against the 2.1 mapping: real owner/bot QQ and group IDs →
+  `1000000001` / `1000000005` and `1000000002–1000000004`; B站 mid → `1000000003`; local paths →
+  `/Users/{{USER}}` / `C:\Users\<user>`; real nicknames/aliases → `管理员`, `角色`, `旧名`, `招牌词`,
+  `群友A–D`, `主人 F`, `阿福`; internal PM paths and one-off production scripts were removed. Chat-topic
+  examples in the language module were remapped to 2.1's placeholders (咖啡机 / 同事 / 台灯 / 杯子).
+- The old default draw `containerHost` LAN address was restored to `127.0.0.1`.
+- Fake credentials in new tests carry inline `release-audit: allow` markers (9 lines: `sk-`/`Bearer`
+  fixtures); the audit's 8 new `mid` hits are the synthetic fixtures listed under Verification.
+- Excluded from this release: `state/`, `backups/`, real `roles/` and character packs, `config.json`,
+  `HANDOFF.md` / `PITFALLS.md` (internal ops docs), and production one-off/live scripts
+  (`memory-pin-owner-identity`, `memory-apply-summaries`, `memory-b3b2-check-live`,
+  `memory-continuity-check`, `rules-impression-audit`, `style-seed-commenty`, the language replay scripts,
+  `test-identity-anchor`, `test-identity-data`). `test-prompt-cache-order` skips its A/B when the
+  implementation-time snapshot is absent; `test-memory-db-naming` skips the `state/feature-announce.json`
+  check when state is absent; `test-experience-core` / `test-pattern-signal` skip production-config
+  assertions when `config.json` is absent.
+
+
 ## 0. Version 2.1.0 (2026-12-01)
 
 **SevenCoreModel 2.1 — she learns while it talks.**
@@ -725,8 +1025,9 @@ node scripts/release-audit.mjs
 ```
 
 It scans for local paths, QQ-number-shaped values, API keys, Bearer tokens, long hex strings, private IPs,
-MAC addresses and emails. **Current result: high 0 / mid 249 / low 3.** All mid hits are test fixtures and
-example numbers in Bilibili API docs (`192.168.x`, `1000000xx`, `13800138000`), not real people.
+MAC addresses and emails. **Current result: 657 files scanned, high 0 / mid 320 / low 4.** All mid hits are
+test fixtures and example numbers in Bilibili API docs (`192.168.x`, `1000000xx`, `13800138000`), not real
+people; the 8 hits added since 2.1 are synthetic test fixtures (see the 2.2 Verification section).
 
 Intentionally kept:
 

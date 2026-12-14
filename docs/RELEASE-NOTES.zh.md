@@ -6,6 +6,248 @@
 
 ---
 
+## 零、版本 2.2.0（2026-12-15）
+
+**SevenCoreModel 2.2 —— 同一个人，不同的房间。**
+
+2.2 是一次「边界 + 可靠性」更新。她还是同一个人、过着同一份日子，但她**能看到什么**、**能说什么**，
+开始取决于她此刻在哪个房间。同一轮也修掉了几个「系统在骗自己」的安静处：预览会吃掉一次性提醒、
+群会话拿到私聊记忆卡、算了却没进提示块的初始提示词、一夜写 25 份的备份循环，以及一张图把 MCP 工具
+响应顶过 DSH 10 MiB 上限。它还收进了 2.1.0 到本版之间的工作：撤回自己刚发的消息、可以搜也可以「深查」
+的本地记忆 Wiki、群聊开口前的适配判断，以及「先核对再认领」的身份守卫。下面每一条都能在点名的文件和
+它的测试里核对。
+
+### 房间决定记忆
+
+- **一个房间一张卡，绝不回退。** `qq_get_prompt`、角色提示与 `memory-card-prompt-qq*.md` 按会话 key
+  取视图：群读 `memory-card-prompt-qq-group.md`、私聊读私聊卡；群版缺失时宁可空着，不回退读私聊卡。
+  reserved-2 的 `qq_get_prompt` 不再重复返回顶层 `memoryCard`，记忆卡只在 `role.hint` 里按对的 key 出现
+  一次（`src/bridge.js`；`test-issue-regressions`、`test-memory-card-wiring`）。
+- **主题也有视图。** `GET /api/socialV2/memory-topic` 支持 `view=group|private`：群视角过滤私聊事实与
+  私聊回顾；只有私聊事实的主题对群返回 404；群主题目录只列有群/公开事实的主题
+  （`src/memory-topics.js`；`test-memory-topics-view`、`test-issue-regressions`）。
+- **回顾笔记不进主题层。** `rebuildTopics()` 跳过带回顾标签/来源/标题/格式的笔记（`isRecapRecord` /
+  `isRecapFactText`），每日回顾不再被当成主题事实。参考部署里主题页曾累积 137 条回顾笔记，其中 24 条
+  私聊回顾混进了一个群的主题页；重建现在会清掉（`src/memory-topics.js`、`test-memory-card`）。
+- **私聊回顾配额归她自己。** 私聊视图在切片前排除群来源回顾、丢掉 `null`/空行：参考卡从「2 条私聊回顾 /
+  19 行空位」变为「8 条私聊回顾 / 8 个板块」，群视图不变（`src/memory-card.js`、`test-memory-card` 44/44、
+  `test-memory-recap-filter` 6/6）。
+- **回顾注入上限 8。** 渲染器（`limitsForSections`：digest 8）与桥接读入（`trimRecapForPrompt(8)`）同口径，
+  插件写回的 17 条回顾再也灌不满 3,100 字的卡；注入视图剔除道歉/检讨/承诺段，同主题 7 天去重
+  （`src/memory-card.js`）。
+- **备份不再雪崩。** 插件只在每日衰减真的到期时才留每日备份（`isDailyBackupDue` → `needsDailyDecay`），
+  不再看日历日期。旧规则在 00:00～04:00 每 10 分钟备份一次（参考机器一夜 25 份 / 约 188 MB）；现在一夜只有
+  04:07 的 1 份（`src/memory-card.js`、`plugins/surfcore/lib/memory-card.js`）。
+
+### 一份提示，只构建一次
+
+- **dry 只读，真投递只建一次。** reserved-2 唤醒不再先 dry 构建一份再丢掉；`deliverPromptNow` 用
+  `delivery: true` 构建唯一一份。被旧 dry 构建吃掉的一次性块——观察、`先看一眼`、感叹提示、收尾反思、
+  教学回看、不熟话题提示——全部补了 `dry` 守卫，`/wake-prompt?dry=1` 不再推进冷却、不再消费真投递要用的
+  提醒。`test-issue-regressions` 断言 dry 不消费、一次真实投递包含全部 6 个块。
+- **初始提示词终于送达。** `initialPromptLine` 之前算了却从未进 `wakePromptBlocks`；现在登记为
+  `{ id: 'initialPrompt' }`、L3、仅 `reason === 'bootstrap'` 非空（`src/bridge.js`；`test-v2-initial-prompt`、
+  `test-issue-regressions`）。
+- **重启不再丢 4 个字段。** save 白名单里有收尾反思/教学回看/等他回话/群友在说话，load 却没读
+  （`src/bridge.js`）；真实 prompt 验收发现并补了回归。
+- **提示更短更干净。** 两处重复的「最近自己做过的事」清单缩成一句去处提示；回顾上限 20→8；人格卡已含
+  `三·七` 与 `十五` 时，约 500 字的旧底色块不再二次注入（也不再从归档角色包拉回过时的 `三·八`）。参考
+  部署团队整改后 dry prompt 为群 24,588 / 私聊 25,450，仍略高于 24K 告警线——剩下的是规则、人格、群规与
+  表情策略，不是重复块。`injection-audit` 按裁后的群版卡比对，静默截断数 1→0。
+- **prompt 缓存 A/B 保持诚实。** `test-prompt-cache-order` 仍验证四层顺序与 kill switch；干净包不携带
+  实现期 `.bak-pre-promptcache-*` 快照，A/B 部分按 2.1 口径 skip；已知的 post-baseline 文案增量
+  （`outcomesPromptLine` 去处提示）显式登记，避免 A/B 悄悄漂移。
+
+### 身份：先核对，再认领
+
+- **先看锚点。** 看图先核对账号/UID/主页锚点，只头像或昵称像不算数；预设里旧的「若拿不准就按可能是
+  自己」改成「拿不准先问一句」。`qq_get_self_image` 改为「以实际看到的头像为准」，不再写死 Q 版形象
+  （`src/self-identity.js`、`src/bili-memory.js`、`dsh/agent-presets/qq-chat-v2/`、
+  `plugins/surfcore/presets/qq-chat-v2.patch.yml`；`test-identity-hardcodes`）。
+- **鱼词与 DeepSeek 身份词清掉。** 默认唤醒词、兴趣规则、目的自指、图片+关键词免概率捷径、`FISH_RE` /
+  `fishRecent`、`selfNickname` 的 `'deepseek'` 兜底、B站召回触发词都不再把鱼话题或模型名当成「在说她」
+  （`src/bridge.js`、`src/purpose-engine.js`、`src/bili-memory.js`；`test-identity-hardcodes`、
+  `test-qq-model-view`）。
+- **B站身份不再退化成空白。** `bili.config.json` 缺 `self.name/self.mid` 时，B站侧用当前角色名 + 登录
+  凭据里的 `dedeuserid` 兜底，不再输出「B站账号 / mid 未知」（`src/bili-memory.js`；`test-self-identity`）。
+- **出站守卫覆盖裸号。** 合体层 `admin` 缺失时，B站出站守卫会从仓库 `config.ownerQQ` 补受保护身份，
+  裸 QQ 号/mid 也会被拦，不只认带「QQ 号」前缀的文本（`plugins/surfcore/tools/lib/outbound-guard.mjs`；
+  `test-identity-guard`）。
+- **预设与语音文案。** 预设不再泄漏 `ownerQQ，控制台可设置` 占位符，统一称「管理员」；语音说明按已启用
+  语音的环境改写，并保留「工具可能被禁用——别重试、别假装发了」的兜底（`dsh/agent-presets/qq-chat-v2/`、
+  `plugins/surfcore/presets/qq-chat-v2.patch.yml`；`test-qq-preset-contract` 10/10、`test-voice-system`
+  47 项通过）。注意：随包 `config.example.json` 仍是 `socialV2.voice.enabled: false`，预设按「语音已启用」
+  写，禁用时由兜底文案覆盖。
+- **CUA 预先挡住。** `qq-tool-restrict` 把 `cua` 加入受限本地执行工具名单并挂在 QQ 预设上，启用可选
+  `dsh-cua-bundle` 时桌面控制不会悄悄继承进 QQ 会话；`test-preset-local-tools` 认可 `cua` 是扫描器看不到
+  的真实 DSH 工具，并在本地 `@deepseek-ai` 安装不完整时跳过工具名对账。
+- **部署数据 vs 发布包。** 参考部署还更新了角色卡（主人别名、相似昵称消歧）并在记忆卡钉了一条 `anchor`
+  纠正记录；那些是数据不是代码，不随包分发；读真实角色包的 `test-identity-anchor` / `test-identity-data`
+  不发布，随包的是静态守卫 `test-identity-hardcodes`。
+
+### 因果核心不再虚报
+
+- **裸「机器人」不再算被叫机器人。** 参考部署 9 条 `called_out` 里 8 条是「恐怖机器人 / 机器人士兵 /
+  智能体」；正则改为要求自我指认（「你是不是机器人」「你说话像机器人」「机器人味太冲」），AI 腔模式保留
+  （`src/causal-core.js`；`test-causal-core` 11 组）。
+- **一次行动，只认第一句。** `noteSpoke()` 只标最新未开口 pending，守住 45 分钟硬窗（旧实现可拖到
+  90 分钟），不改写首次发言的 `spokeAt`/`spokeText`；`expirePending()` 在窗口结束结算。
+- **认错纠正只认身份、按会话。** `isIdentityCorrection()` 只收明确的「认错人/不是你」，拒绝假设句
+  （「你可别认错」）与泛泛「不是这个」；`guessMiss` 按会话 key 过滤、保留原话（可带 `mine`），旧数据里的
+  泛泛误报在 `normalizeState` 清掉。参考部署 `guessMisses` 20→8。
+
+### 工具不再提前掐断、不再顶爆响应
+
+- **等待预算覆盖桥接上限。** `qq_wait_for_messages` 预算改为 `timeoutMs + 120s + 5s + 20s`，封顶 725 秒
+  （DSH 的 `toolCallTimeoutMs`），合法的 120s/300s/600s 等待不再在 155 秒被客户端掐断
+  （`src/mcp-snowluma-safe.js`；`test-audit-security-mcp` 12/12）。
+- **MCP 图片预算守住 10 MiB。** MCP 工具结果里的图片单张/合计原图 ≤6.5 MiB、每次响应 base64 ≤9 MiB；
+  5×1.6 MiB 只留 4 张 + 文字说明。桥接与 MCP 两侧对 `qq_get_message_images`、`qq_get_forward_msg`、
+  `qq_get_sticker_image`、`qq_get_self_image` 共同生效；超限图转文字说明，不再静默丢或把工具调用打崩
+  （`src/mcp-snowluma-safe.js`、`src/bridge.js`；`test-audit-security-mcp`、`test-media-search`）。
+- **旧/静态表情回退 PNG。** `raw300.gif` 404 时再试 `raw300.png`；失败的 CDN 候选记 30 分钟负缓存
+  （500 条上限），同一死链不会每次唤醒重试（`src/bridge.js`；`test-media-search`）。
+- **撤回自己刚发的消息。** 所有发送路径登记 OneBot `message_id`（文字/图片/表情/语音；最近 500 条、正文
+  截 40 字，`state/sent-message-ids.jsonl`）。`POST /api/socialV2/recall-message` 与 MCP 工具
+  `qq_recall_message` 只撤自己刚发的、按 id、用所属会话令牌、默认 120 秒窗口
+  （`socialV2.recall.windowMs`）；`delete_msg` 成功才记 `recalledAt`，失败原样报错
+  （`src/sent-message-ids.js`、`src/bridge.js`、`src/mcp-snowluma-safe.js`；`test-recall-message` 9 组）。
+- **1214 模型就绪。** `deepseek-flash` 即 DeepSeek-V4.1-Flash（1214）；四个 QQ 会话固定
+  `deepseek-account/deepseek-flash` + `max` 思考强度，控制台改强度后桥接在下一条消息重新 `selectModel`
+  （`src/bridge.js`、`test-qq-model-view`）。切换前参考部署记录 209 次工具调用、7 次错误（3.3%）、0 次
+  unknown tool；沙盒自改进任务（回顾上限 20→8 + 回归 + 变异验证）2.5 分钟、31 次工具调用、42/42 通过。
+  这是能力数据点，不等于「1214 更聪明」——48 小时 QQ 观察仍是验收标准。
+
+### 运维、教学卫生与今天其余整改
+
+- **体检探对视觉端点。** `scripts/feature-health.mjs` 从 `config.vision.endpoint` 读端点（参考部署 8769、
+  缺省回退 8768），detail 里带 `endpointSource`，不再总探旧的 500M 回滚端口；`test-feature-health` 19/19。
+- **outbox 安全补发。** `notify-owner.sh --flush-outbox`（成功发送后也会异步触发）重试失败告警：每次 ≤3 条、
+  超过 24 小时过期丢弃并留日志（不算「今天已报」）、flock 防重、成功删行/失败保留；`test-notify-outbox`
+  8/8（`scripts/notify-owner.sh`）。
+- **备份裁剪默认不动手。** `scripts/trim-memory-card-backups.mjs` 默认 dry-run；保留最近 3 个本地日全部
+  memory-card 副本 + 关键节点快照（pre-/manual/forceDecay/before/restore），其余顶层
+  `memory-card-*` / `memory-card-full-stats-*` 只在 `--apply --yes` 后裁剪；非 memory-card 备份与记忆本体不碰。
+- **内容审计与教学清理。** `scripts/content-audit.mjs` 是确定性、零模型调用的四类沉淀审计（规则核心、
+  经验核心、教学/学习通道、记忆卡回顾）。参考部署清理 25 条超期/过短/系统侧教学与 7 条非教学 pending
+  （`needs_her_input`）后，content-audit 结果 26→1，rules-audit 保持 5356 条 / 0 问题。
+  `scripts/build-corrections-topic.mjs`（17/17）从负向反馈生成「我犯过的错」主题页：模型优先归类
+  （每批 ≤40 条、按事件 id 缓存）+ `corrections-topic-rules.json` 词表兜底。
+- **12-14 团队审查整改。** 7 个只读审查组 + 8 组整改（桥接身份/记忆隔离、记忆备份/配额/主题、身份
+  文档/预设/出站守卫、运维、PM 文档、因果、MCP 等待/CUA、教学清理）产出以上修复；开始时红的
+  `test-issue-regressions` 与 `test-prompt-cache-order` 已转绿（干净包 A/B 按设计 skip）。内部 PM
+  runbook 与文档不随包分发。
+
+### 2.1.0 以来的其他改动
+
+- **发送前核对 v2.1（12-02）。** 跨窗口 revise 必须同时有 `repeat` 与具体证据候选；问候只认同话题且
+  ≤4 小时；事实类不限时间但要证据；无证据不 hold；近 24 小时同话题问候进候选池
+  （`src/language-prefetch.js`；`test-language-prefetch`）。
+- **行动/表达适配判断。** `preActionFitCheck()`（默认开启，`language.prefetch.actionFit`，置信度 ≥0.75、
+  1.8 秒超时、失败放行）在群聊发送前判 `ok / move / hold / refuse`：该私下说的自动转私聊给管理员、时机
+  不对的转软 revise 提示。参考部署 9 条回放命中私事/放行接梗；首个上线日 8 条真实群发全部 `fit: ok`、
+  无 false hold。
+- **点评式接话结构提示。** `isCommentyText`（短、无逗号、无问号、句尾「（」、开头像评价）在最近 8 条里
+  ≥4 条命中时给一条事实提示；`commentyStreamHint()` 对成串同型回复做软退回（每群 10 分钟冷却，不硬拦）
+  （`src/style-core.js`、`src/bridge.js`；`test-style-commenty` 4/4）。
+- **候选与教学卫生。** 候选规则池只收结构上对着她说的句子（或管理员私聊教学）；只注入已分诊的
+  `needs_her_input`；教学批处理逐条存储（不再用「；」缝合）；经验记录同 id 按 last-wins 压缩
+  （`src/pending-rules.js`、`src/bridge.js`、`src/experience-core.js`）。
+- **记忆 Wiki（12-05 → 12-08）。** `scripts/build-history-index.mjs` 把她的 DSH 会话日志（只索引她的 agent
+  cwd）、记忆卡、inbox、经验、日记、房间笔记、教学行建成本地 SQLite FTS5 索引；增量、重建有备份/回滚。
+  `history-search.mjs` 支持 bigram OR、单字前缀与 1 秒预算；`memory_db_quickSearch` 每会话 30 次/分。
+  `history-research.mjs` 跑后台深查（≤3 分钟、≤2 次模型调用、同会话 10 分钟冷却、每日 30 次），笔记
+  ≤800 字、24h 过期、只注入所属会话一次、真投递成功才标 used；支持 `assistant` 通道。
+  `wiki-usage-stats.mjs` 出周报；工具定名 `memory_db_quickSearch` / `memory_db_deepSearch`，唤醒提示加入
+  静态工具地图块（`src/history-wiki.js`、`src/bridge.js`、`src/mcp-snowluma-safe.js`；
+  `test-history-index` 41、`-fixes` 79、`test-history-research` 20、`test-history-wiki-bridge` 37 组、
+  `test-history-assistant` 7、`test-wiki-usage-stats` 6、`test-memory-db-naming` 7）。
+- **回答唤醒、发送前查记忆、文本观察（12-09）。** `closeConversation` 在她刚说话且还没人回时不再取消仍需
+  要的 reply check；inbox 里「别人在回答她刚说的话」可排 `answer` 唤醒（`socialV2.wake.answerWake`，默认关）；
+  发送前发现不认得的名字/实体/旧承诺可查长期记忆（`languageCore.presendLookup`，默认关）；她提问→别人回答
+  写成文本观察进经验核心（`experience.perception.textObservations`，默认关；开启也先 shadow，
+  `recall/promote` 仍 false）（`src/bridge.js`、`src/experience-core.js`；`test-answer-wake` 15、
+  `test-text-observations` 11 组）。
+- **其他。** B站日常请求改用完整 Chrome UA + 登录 cookie，避开 `-412`
+  （`plugins/surfcore/tools/commands/daily.mjs`）；主题摘要/群视角测试与 `test-memory-topics-accumulate`
+  覆盖主题层；`scripts/test-audit.mjs` 登记新回归。
+
+### 验证
+
+在干净副本（无 `config.json`、无 `state/`；`node_modules` 链接或安装）里执行：
+
+- `node --check` 覆盖全部 `.js` / `.mjs`：**533 个文件，0 语法错误**。
+- `node scripts/release-audit.mjs`：**扫描 657 个文件，high 0 / mid 320 / low 4**（2.1 基线：
+  624 / 0 / 312 / 4）。新增的 8 条 `mid` 全是测试夹具：1×1 GIF/PNG 十六进制常量、32 个 `A` 的占位串、
+  脱敏用例里的假 `sk-` 密钥、一个假手机号、一个 LCG/PRNG 常量、一个测试 CDN id。没有发现
+  真实标识/路径/token/凭据；denylist grep 为 0。`--strict` 仍因 `mid` > 0 退出 1——本仓库发布闸是
+  「high 0 + 人工 denylist = 0」（同 2.1）。
+- `node scripts/privacy-scan.mjs --tracked-only`：6 处命中，全部是 2.0/2.1 已记录的占位路径误报
+  （README 示例、`SNOWLUMA_TROUBLESHOOT.md` ×2、`lib/paths.js`、`lib/scheduler.js`、
+  `src/snowluma-conn.js`）。
+- 本包绿色功能测试：`test-issue-regressions` 9 项 PASS、`test-memory-card` 44/44、
+  `test-memory-card-wiring` OK、`test-memory-recap-filter` 6/6、`test-memory-topics-view` / `-accumulate` /
+  `test-memory-attribution*` 通过、`test-language-prefetch` 39/39、`test-qq-preset-contract` 10/10、
+  `test-voice-system` 47 项通过、`test-audit-security-mcp` 12/12、`test-media-search` 全过、
+  `test-answer-wake` 15/15、`test-recall-message` 9 组、`test-causal-core` 11 组、`test-text-observations`
+  11 组、`test-history-index` 41/41、`test-history-index-fixes` 79/79、`test-history-research` 20/20、
+  `test-history-wiki-bridge` 37 组、`test-history-assistant` 7/7、`test-corrections-topic` 17/17、
+  `test-corrections-index-only` 通过、`test-feature-health` 19/19、`test-notify-outbox` 8/8、
+  `test-style-commenty` 4/4、`test-wiki-usage-stats` 6/6、`test-memory-db-naming` 7/7、
+  `test-identity-hardcodes` / `test-self-identity` / `test-identity-guard` OK。
+- `test-prompt-cache-order` 跳过逐字节 A/B（快照不随包，沿用 2.1 口径）；`test-injection-audit` 在干净包里
+  白名单为空，打印 `SKIP`。
+- 干净包全量 `node scripts/test-audit.mjs`：**65/81 脚本通过**；16 项失败都是环境相关，且在 2.1 树上同样
+  复现（那边 54/77）——缺真实 `config.json`/`state/`、未安装 `surfcore` 插件包（预设/桥接夹具需要）、缺
+  `CHANGELOG.md`、仅 Windows 可用的 `chcp`、macOS `/private` 路径前缀、既有 R16 摘要长度断言。2.1 上红的
+  7 个脚本现在变绿（`test-identity-guard`、`test-issue-regressions`、`test-media-search`、
+  `test-purpose-engine`、`test-qq-model-view`、`test-self-identity`、`test-v2-initial-prompt`）。
+- 审计套件之外、且与当前生产树一致的既有失败：`test-experience-core`（move 措辞断言）、
+  `test-pattern-signal`（一条 static bridge 断言与一条生产 prompt 哈希）、`test-memory-attribution-wiring`
+  （需要 `config.json`）。
+
+### 兼容与升级
+
+- 版本 **2.1.0 → 2.2.0**。新工具与端点在默认配置下开启：`socialV2.tools.recall`、`historySearch`、
+  `historyResearch`；`socialV2.recall.enabled: true`、`windowMs: 120000`；
+  `socialV2.historySearch.perMinuteLimit: 30`；`socialV2.historyResearch.perConvCooldownMs: 600000`、
+  `dailyLimit: 30`、`maxQuestionChars: 500`、`maxNoteFiles: 2000`、`stallWarnMs: 600000`。
+- `language.prefetch.actionFit` 对群聊发言默认开启（`minConfidence: 0.75`、`timeoutMs: 1800`、失败放行）。
+  回顾注入上限为 8；群版卡不再由私聊卡合成。
+- 可选增项默认关闭，明确配置才花 token：`socialV2.wake.answerWake`（默认 off；参考部署开 live）、
+  `languageCore.presendLookup`（默认 off；参考部署 0.5 采样 shadow）、
+  `experience.perception.textObservations`（默认 off；参考部署开启并设 120 次/日上限）。
+  `config.example.json` 带新键的安全默认值与空白名单。
+- 新状态（都在本地、按需创建、不随包分发）：`state/history-index.sqlite`、
+  `state/history-index-build.json`、`state/history-index-build.log`、`state/history-index-backups/`、
+  `state/research-jobs/`、`state/retrieval-notes/`、`state/wiki-usage.jsonl`、
+  `state/sent-message-ids.jsonl`、`state/answer-wake.jsonl`、`state/presend-check.jsonl`（既有）、
+  `state/corrections-topic-cache.json`、`state/corrections-topic-last.json`。
+- 无需数据迁移：历史索引首次运行时构建；旧因果误报在加载时清掉；旧记忆卡按新上限继续渲染。默认 prompt
+  变短（去重 + 回顾上限），升级后首次查看若长度变化属于预期，不是内容丢失。
+- 随包 `config.example.json` 仍保留 `socialV2.voice.enabled: false`；预设语音文案按「语音已启用」（参考
+  部署）改写，工具报「已关闭/未启用」时由提示词兜底，让她不要重试、不要假装发了语音。
+
+### 隐私
+
+沿用历次发布口径，2.2 重新从头跑了一遍：不含角色卡、记忆卡、日记、聊天记录、真实 QQ 号、真实群号、
+token、API key、凭据、语音样本或运行态。本次新增检查：
+
+- 新测试/脚本按 2.1 映射清洗：真实管理员/机器人 QQ 与群号 → `1000000001` / `1000000005` 与
+  `1000000002–1000000004`；B站 mid → `1000000003`；本机路径 → `/Users/{{USER}}` / `C:\Users\<user>`；
+  真实昵称/别名 → `管理员`、`角色`、`旧名`、`招牌词`、`群友A–D`、`主人 F`、`阿福`；内部 PM 路径与生产
+  一次性脚本移出。语言模块里的聊天话题示例改回 2.1 占位（咖啡机 / 同事 / 台灯 / 杯子）。
+- 旧 draw `containerHost` 的默认内网地址恢复为 `127.0.0.1`。
+- 新测试里的假凭据共 9 行带行内 `release-audit: allow` 标记（`sk-`/`Bearer` 夹具）；审计新增的 8 条
+  `mid` 即「验证」节列出的合成夹具。
+- 本版不发布：`state/`、`backups/`、真实 `roles/` 与角色包、`config.json`、`HANDOFF.md` / `PITFALLS.md`
+  （内部运维文档），以及生产一次性/活数据脚本（`memory-pin-owner-identity`、`memory-apply-summaries`、
+  `memory-b3b2-check-live`、`memory-continuity-check`、`rules-impression-audit`、`style-seed-commenty`、
+  语言回放脚本、`test-identity-anchor`、`test-identity-data`）。`test-prompt-cache-order` 在缺少实现期
+  快照时跳过 A/B；`test-memory-db-naming` 在 `state/feature-announce.json` 缺失时跳过该项；
+  `test-experience-core` / `test-pattern-signal` 在 `config.json` 缺失时跳过生产配置断言。
+
+
 ## 零、版本 2.1.0（2026-12-01）
 
 **SevenCoreModel 2.1 —— 她一边说话，一边学会怎么说话。**
@@ -496,8 +738,8 @@ node scripts/release-audit.mjs
 ```
 
 它会扫：本机路径、QQ 号形态、API key、Bearer、长十六进制、内网 IP、MAC、邮箱。
-**当前结果：high 0 / mid 246 / low 2**，其中 mid 全部是测试夹具与 B站 API 文档里的示例数字
-（`192.168.x`、`1000000xx`、`13800138000` 之类），不是真人标识。
+**当前结果：扫描 657 个文件，high 0 / mid 320 / low 4**，其中 mid 全部是测试夹具与 B站 API 文档里的示例数字
+（`192.168.x`、`1000000xx`、`13800138000` 之类），不是真人标识；2.1 之后新增的 8 条见 2.2 验证节。
 
 mid 里剩下这些是**故意保留**的：
 

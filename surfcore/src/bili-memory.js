@@ -18,6 +18,10 @@ import { characterPersonaMeta, readCurrentCharacter } from './character-persona.
 
 const BV_RE = /\bBV[0-9A-Za-z]{10}\b/;
 
+// 2026-12-14（身份收口）：没有 ~/.dsh/surfcore/bili.config.json 时，
+// B站侧身份曾经退化成「B站账号 / mid 未知」。现在昵称取当前角色名、mid 取凭据里的 dedeuserid；
+// 两者都没有时才显示「B站账号 / 未知」。有 bili.config 或角色/凭据时仍以它们为准。
+
 // 政治 / 娱乐圈：分享与记忆里一律避开（用户明确要求）。
 const BLOCKED_RE = /政治|时政|新闻联播|两会|人大|政协|习近平|总书记|主席|总统|首相|政府|国务院|外交部|国防|军事|战争|俄乌|乌克兰|俄罗斯|巴以|以色列|巴勒斯坦|加沙|特朗普|拜登|普京|泽连斯基|选举|大选|民主党|共和党|台湾|台独|南海|香港|新疆|西藏|六四|文革|法轮|股市|A股|美股|基金|楼市|房价|经济|资本|制裁|联合国|外交|明星|娱乐圈|综艺|八卦|绯闻|恋情|分手|离婚|结婚|塌房|饭圈|粉丝|偶像|爱豆|演唱会|追星|演员|歌手|选秀|热巴|杨幂|肖战|王一博|易烊千玺/;
 
@@ -171,6 +175,25 @@ export function createBiliMemory({ stateDir, home = os.homedir(), log = () => {}
   let lastRefreshAt = 0;
   let refreshing = null;
 
+  // 缺 bili.config 时的身份兜底：昵称取当前角色名，mid 取凭据 dedeuserid，再退固定值。
+  function selfFallback() {
+    let name = '';
+    try {
+      const cur = readCurrentCharacter();
+      if (cur) {
+        const meta = characterPersonaMeta(cur.id);
+        name = String(meta?.name || cur.name || '').trim();
+      }
+    } catch {}
+    let mid = '';
+    try {
+      const cred = readJson(paths.credentials, {}) ?? {};
+      const id = String(cred?.dedeuserid ?? '').trim();
+      if (/^\d{3,15}$/.test(id)) mid = id;
+    } catch {}
+    return { name, mid };
+  }
+
   function cfg() {
     const base = readJson(paths.config, {}) ?? {};
     // 角色系统：B站 侧的角色名/称呼以当前角色包为准，不读全局 bili.config.persona（换角色会串）。
@@ -179,6 +202,14 @@ export function createBiliMemory({ stateDir, home = os.homedir(), log = () => {}
       const meta = characterPersonaMeta(cur.id);
       if (meta) base.persona = { ...(base.persona ?? {}), name: meta.name || base.persona?.name, ...(meta.ownerTitle ? { ownerTitle: meta.ownerTitle } : {}) };
     }
+    // 2026-12-14：bili.config 缺 self.name/self.mid 时补当前角色名 + B站 mid 兜底，别输出「B站账号/未知」。
+    const rawSelf = base.self && typeof base.self === 'object' ? base.self : {};
+    const fb = selfFallback();
+    base.self = {
+      ...rawSelf,
+      name: String(rawSelf.name ?? '').trim() || fb.name,
+      mid: String(rawSelf.mid ?? '').trim() || fb.mid,
+    };
     return base;
   }
 
@@ -556,8 +587,10 @@ export function createBiliMemory({ stateDir, home = os.homedir(), log = () => {}
     const selfName = self.name || 'B站账号';
     const selfMid = String(self.mid ?? '').trim();
     const selfSpace = /^\d{3,}$/.test(selfMid) ? `https://space.bilibili.com/${selfMid}` : '';
-    lines.push(`我自己的 B 站主页：「${selfName}」${selfSpace ? `（${selfSpace}；截图里可能只显示昵称和头像）` : ''}。别人发来的截图/图片里只要出现这个昵称、我的头像或 B 站个人主页/资料卡，那就是**我自己**——先认出「这是 wo」，再聊内容；不要用「那张主页」这种口吻把我说成别人。`);
-    lines.push(`我的口味：${(prefs.like ?? []).slice(0, 8).join('、') || 'AI 工具、招牌词娘、可爱+荒诞的短整活'}；不喜欢 ${(prefs.dislike ?? []).slice(0, 6).join('、') || '带货、擦边、标题党'}。`);
+    // 2026-12-09（identity-hard）：不再「看到昵称/头像就认成自己」——先核对账号/UID/主页锚点；
+    // 只头像或昵称长得像不算数，拿不准就问她一句，别自动认领。
+    lines.push(`我自己的 B 站主页：「${selfName}」${selfSpace ? `（${selfSpace}；截图里可能只显示昵称和头像）` : ''}。别人发来的截图/图片里，先核对账号/UID/主页这些锚点（空间地址、UID、资料卡上的账号信息）：锚点对得上，那就是**我自己**——先认出「这是我」，再聊内容；只头像或昵称相似不算，拿不准就先问一句，别直接认领，也不要用「那张主页」这种口吻把我说成别人。`);
+    lines.push(`我的口味：${(prefs.like ?? []).slice(0, 8).join('、') || 'AI 工具、可爱+荒诞的短整活'}；不喜欢 ${(prefs.dislike ?? []).slice(0, 6).join('、') || '带货、擦边、标题党'}。`);
     lines.push('');
     lines.push('最近在 B 站（真实看过/发过，细节以这里为准，不要编）：');
     const seen = new Set();
@@ -732,7 +765,9 @@ export function createBiliMemory({ stateDir, home = os.homedir(), log = () => {}
     const lower = q.toLowerCase();
     const bv = extractBv(q);
     const tokens = tokenize(q);
-    const trigger = /B站|b站|bilibili|视频|招牌词|招牌词|养鱼|动态|评论|弹幕|up主|BV|投稿|收藏|刷到|看过|记得|日记|账号/.test(q)
+    // 2026-12-09（identity-hard）：B站 记忆召回不再因「招牌词/招牌词/养鱼」这类身份/鱼词触发
+    //（鱼话题不是她）；仍按 B站/视频/动态等普通话题或索引命中召回。
+    const trigger = /B站|b站|bilibili|视频|动态|评论|弹幕|up主|BV|投稿|收藏|刷到|看过|记得|日记|账号/.test(q)
       || tokens.length > 0;
     if (!trigger) return '';
     const scored = [];

@@ -20,7 +20,7 @@ import { backupFile, listBackups, readUnified, writeJsonAtomic, writeTextAtomic 
 import {
   DEFAULT_MEMORY_CARD_CONFIG, addManualMemory, archiveDecayedToFull, clearFirstMeeting,
   compactMemoryCard, createEmptyCard, designateFirstMeeting, fullMemoryCardStatus, loadMemoryCard,
-  maintainMemoryCard, markOwnerNotified, memoryCardStatus, mergeMemories, normalizeMemoryCardConfig,
+  maintainMemoryCard, markOwnerNotified, memoryCardStatus, mergeMemories, needsDailyDecay, normalizeMemoryCardConfig,
   readAllFullRecords, recallFullMemory, renderFullMemoryCard, renderMemoryCard,
   saveFullMemoryCard, saveMemoryCardOutputs, shouldNotifyOwner,
 } from '../../../src/memory-card.js?rev=20261025-pet-memory2';
@@ -92,11 +92,6 @@ function saveWithAttributionShadow(paths, card, config, now) {
 
 export function memoryCardPaths() {
   return { ...pathsNow() };
-}
-
-function todayKey(now = Date.now()) {
-  const d = new Date(now);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
 function readBiliEntries() {
@@ -299,6 +294,19 @@ export function fullMemoryCardSnapshot({ q = '', limit = 40, config = memoryCard
   };
 }
 
+/**
+ * 维护前是否该留「每日备份」。
+ *
+ * 2026-12-14（task-9）：旧条件 `before.lastDecayDate !== todayKey(now)` 只看日期，不看 dailyHour；
+ * 00:00 一过 lastDecayDate 就变成「昨天」，而每日衰减要到 04:00 才真正到期 → 00:00~04:00 每 10 分钟
+ * 备份一次（实测 12-14 凌晨 00:07~04:07 共 25 份、约 188MB/夜）。现在与 `needsDailyDecay()` 同口径：
+ * 只有每日衰减真的到期（或显式 forceDecay）才备份；卡与 full-stats 共用该判断，不再各看各的 mtime。
+ */
+export function isDailyBackupDue({ before = null, forceDecay = false, config = {}, now = Date.now() } = {}) {
+  if (forceDecay) return true;
+  return Boolean(before && needsDailyDecay(before, config, now));
+}
+
 /** 真正跑一次维护；并发调用会排队，不会互相覆盖。 */
 export function runMemoryCardMaintenance({ forceDecay = false, config = memoryCardConfig(), now = Date.now() } = {}) {
   return serialize(async () => {
@@ -315,17 +323,15 @@ export function runMemoryCardMaintenance({ forceDecay = false, config = memoryCa
     if (!before && fs.existsSync(pathsNow().json)) {
       try { backupFile(pathsNow().json, 'memory-card-corrupt'); } catch {}
     }
-    // 一天最多备份一次；每天整理前留一份可回滚的卡。
-    if (before && (forceDecay || before.lastDecayDate !== todayKey(now))) {
+    // 只有每日衰减真正到期时才留每日备份（旧的「日期不等」条件会在 00:00~04:00 反复备份）。
+    const backupDue = isDailyBackupDue({ before, forceDecay, config, now });
+    if (before && backupDue) {
       try { backupFile(pathsNow().json, 'memory-card'); } catch {}
     }
-    // 全量卡是 append-only JSONL，不做整份备份；每天备份很小的 stats 文件即可。
-    try {
-      const stat = fs.statSync(pathsNow().fullStats);
-      if (new Date(stat.mtimeMs).toLocaleDateString('sv-SE') !== todayKey(now)) {
-        backupFile(pathsNow().fullStats, 'memory-card-full-stats');
-      }
-    } catch {}
+    // 全量卡是 append-only JSONL，不做整份备份；很小的 stats 文件与卡用同一个 backupDue 判断。
+    if (backupDue) {
+      try { backupFile(pathsNow().fullStats, 'memory-card-full-stats'); } catch {}
+    }
     const result = maintainMemoryCard({
       paths: pathsNow(),
       config,

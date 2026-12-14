@@ -1,13 +1,13 @@
 # SurfCore — 给 DSH agent 一个真实的身份：QQ × B站 × 桌宠
 
-**中文** | [English](README.en.md)
+**中文** | [English](../README.md)
 
 > 一句话：**它不是"把大模型接进 QQ"的机器人框架，而是给模型一个身份、一套会遗忘的记忆、
 > 一份作息、两只手（QQ / B站）和一个能坐在你桌面上的分身。**
 
 | | |
 | --- | --- |
-| 版本 | `2.1.0` |
+| 版本 | `2.2.0` |
 | 目标 DSH | `0.2.1-rc.2 或更新（rc.3 已能安装，功能未完整回归）`（`npm run verify:adaptation` 可逐项复核） |
 | 平台 | Windows（沙箱 ACL / SnowLuma / 启动脚本都与它绑定） |
 | 许可 | MIT（SnowLuma 是第三方专有运行时，**不随本仓库分发**） |

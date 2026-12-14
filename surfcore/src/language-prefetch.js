@@ -4,8 +4,8 @@
  *
  * 为什么有这个模块（2026-12-01 拍板）
  * --------------------------------------
- * 11-27 她主动开口问一件早先聊过的事，12-01 又问另一件记忆里其实已经有答案的事，
- * 两次记忆卡里都有答案（相关记录早在 11-13~11-16 之间就落过，只是被「近期 + 重要度」压到了沉底），
+ * 11-27 她主动开口问「杯子做出来没」、12-01 15:34 又问「台灯到了没」，
+ * 两次记忆卡里都有答案（11-14/11-16 的台灯记录 20+ 条、11-13~11-16 的杯子记录），
  * 但**那一轮 prompt 里没有可核对的事实**：记忆卡注入按「近期 + 重要度」选，
  * 十几天前的事实沉底了；旧版 purposeTopicHints 只按候选主题词捞，遇到
  * 「想问问主人现在在做什么」这种泛话题就什么都捞不到。
@@ -135,6 +135,9 @@ export const DEFAULT_LANGUAGE_PREFETCH = Object.freeze({
   presendMinConfidence: 0.8,
   presendHardTimeoutMs: 2000,
   presendModel: 'deepseek-flash',   // 2s 硬上限下 flash 更稳；要异源裁判可在 config 覆盖成 deepseek-v4-pro
+  // 2026-12-02：行动/表达适配判断（通用层）：发声前判断「这句话/这个动作放在当前环境是否合适」，
+  // 不适合可换渠道（私聊）、暂缓（hold）或不做（refuse）。不只服务群聊隐私，未来身体/工具动作也走同一入口。
+  actionFit: { enabled: true, minConfidence: 0.75, timeoutMs: 1800 },
   presend: {
     timeoutMs: 5000,
     cooldownMs: 90 * 1000,      // 同一会话 90 秒最多退回 1 次（防循环）
@@ -279,7 +282,7 @@ try {
 
 /**
  * 中文粗分词（检索用）。
- * 优先用 Intl.Segmenter 按词切（「杯子」「做出来」「开口」是整词，不会切出「杯做」这种噪声）；
+ * 优先用 Intl.Segmenter 按词切（「杯子」「做出来」「开口」是整词，不会切出「妹做」这种噪声）；
  * 没有 Segmenter 的环境退回 2 字滑窗。长句（>8 字）才补滑窗，保证「之前问过」这类组合也命中。
  */
 export function extractTokens(text, { limit = 18 } = {}) {
@@ -372,7 +375,7 @@ export function buildSearchTokens(queries = [], records = [], { limit = 24 } = {
 
 /**
  * 按词取 token（供实体识别/稀有词覆盖用）：Intl.Segmenter 把「台灯」拆成单字时，
- * 把连续单字两两合并恢复成词（台+灯→台灯、到+了→到了），多字词原样保留。
+ * 把连续单字两两合并恢复成词（音+箱→台灯、到+了→到了），多字词原样保留。
  * 比 2 字滑窗干净，不会产出「个音」这种噪声。
  */
 export function extractWordTokens(text, { limit = 16 } = {}) {
@@ -777,7 +780,7 @@ export function renderPrefetchBlock(facts = [], { maxFacts = 5, maxChars = 160, 
 
 /**
  * rerank 候选池排序：按查询词权重分配槽位 + 时间轴覆盖。
- * 目的：稀有实体命中的旧事实不能被「最近回顾」这类摘要或群聊碎片挤掉。
+ * 目的：稀有实体（杯子/台灯）命中的旧事实不能被「最近回顾」这类摘要或群聊碎片挤掉。
  */
 export function rankCandidatesWithCoverage(candidates = [], tokens = [], { limit = 24 } = {}) {
   const rows = dedupeCandidates(candidates, { limit: Math.max(1, Number(limit) || 24) * 4 });
@@ -1293,6 +1296,11 @@ export function createLanguagePrefetch(opts = {}) {
   function appendRow(row) {
     if (!stateDir) return;
     try {
+      if (row && (row.kind === 'presend' || row.kind === 'prefetch')) {
+        row.key = String(row.key || 'unknown');
+        row.place = String(row.place || (row.key.startsWith('group:') ? 'group' : 'private'));
+        if (row.kind === 'presend' && (row.draft === undefined || row.draft === null || row.draft === '')) row.draft = '(no_text)';
+      }
       const cfg = currentConfig();
       const file = path.join(stateDir, cfg.log?.file || LANGUAGE_PREFETCH_FILES.log);
       fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -1555,7 +1563,7 @@ export function createLanguagePrefetch(opts = {}) {
     const all = [];
     all.push(...visibleRecords({ env, nowAt, tokens }));
     // 全量卡：整句查询 + 每个高权重实体词各查一次（整句里「之前/问过」这类词会把噪声带进来，
-    // 按实体词分开查，11-16 那句「之前那件事我还没去碰」这种只留在全量卡里的旧事实才捞得到）。
+    // 按实体词分开查，11-16「新来那个杯子我还没去招惹」这种只留在全量卡里的旧事实才捞得到）。
     for (const q of asArray(queries).slice(0, 2)) {
       all.push(...searchFullArchive({ env, nowAt, tokens: tokens, query: q.q, limit: 24 }));
     }
@@ -1575,7 +1583,7 @@ export function createLanguagePrefetch(opts = {}) {
       list.push({ ...row, score: Number(row.score) + boost, boosted: boost >= 80 ? 'state' : (boost >= 40 ? 'timeline' : 'query'), baseScore: Number(baseScore ?? row.score) });
     };
 
-    // ① 稀有实体全量覆盖：当某个实体词在记忆里只出现几十次时（A 实体 29 条 / B 实体 21 条），
+    // ① 稀有实体全量覆盖：当某个实体词在记忆里只出现几十次时（台灯 29 条 / 杯子 21 条），
     //    把它命中的记录尽量都放进候选池——这一类「跨时间旧事实」正是两次翻车的根因。
     //    只放候选、不直接注入；选哪几条仍由 rerank 判断。
     const tokenObjs = asArray(tokens).filter((t) => t && typeof t === 'object');
@@ -1593,8 +1601,8 @@ export function createLanguagePrefetch(opts = {}) {
       for (const r of hits) pushUnique(rareExtra, r, 60, r.score);
     }
 
-    // ③ 时间轴覆盖：同一实体的旧事实分布在不同日期（11-14 出现过 / 11-16 还没去动 /
-    //    11-27 又问了一次），按日期均匀取样，保证中间那段历史也在。
+    // ③ 时间轴覆盖：同一实体的旧事实分布在不同日期（11-14 有个杯子 / 11-16 还没去招惹 /
+    //    11-27 问做出来没），按日期均匀取样，保证中间那段历史也在。
     const timelineExtra = [];
     const timelineTokens = tokenObjs
       .filter((t) => t.tok && t.tok.length >= 2 && t.tok.length <= 4)
@@ -1837,8 +1845,8 @@ export function createLanguagePrefetch(opts = {}) {
 
   /**
    * 时间跨度覆盖（deterministic 兜底，不依赖 rerank 心情）：
-   * 这次开口围绕的实体在记忆里常横跨多天；rerank 容易只挑最新/最像结论的几条，
-   * 把「11-14 早就说过这个物件 / 11-16 已经操作过它」这类关键旧事漏掉——这正是
+   * 这次开口围绕的实体（杯子/台灯）在记忆里常横跨多天；rerank 容易只挑最新/最像结论的几条，
+   * 把「11-14 早就说过有个杯子 / 11-16 已经操作台灯说话了」这类关键旧事漏掉——这正是
    * 11-27 / 12-01 两次翻车的形态。这里按目的里的实体词，强制补「1~4 周前、不同日期」的
    * 两条旧事实，并优先放一条结论句，保证「先看一眼」至少覆盖最近状态 + 早期来历两端。
    */
@@ -1863,7 +1871,7 @@ export function createLanguagePrefetch(opts = {}) {
     }
     if (!picked.length) {
       // 没有引号：从「目的证据」的第一句里按出现顺序取前两个实体词
-      // （12-01「那件事定了…」→ 那个实体；证据比候选标题更具体，先用它；没有再退回全文）
+      // （12-01「台灯的事定了…」→ 台灯；证据比候选标题更具体，先用它；没有再退回全文）
       const sentences = s0.split(/[。；;\n]/).map((x) => x.trim()).filter(Boolean);
       for (const sentence of sentences) {
         picked = clean(extractTokens(sentence, { limit: 20 })).slice(0, 2);
@@ -2141,7 +2149,7 @@ export function createLanguagePrefetch(opts = {}) {
     if (!tokens.length) return [];
     const minScore = Math.max(1, Number(cfg.presend?.minCandidateScore) || 2);
     const rows = [];
-    const seen = new Set();
+    const byId = new Map();
     const push = (record, source, score) => {
       if (!record) return;
       const at = timeOf(record.createdAt, 0);
@@ -2150,16 +2158,23 @@ export function createLanguagePrefetch(opts = {}) {
       if (!text || text.length < 2) return;
       if (draftText && normSpace(text) === normSpace(draftText)) return; // 草稿本身不算证据
       const id = factRecordId(record);
-      if (!id || seen.has(id)) return;
-      seen.add(id);
+      if (!id) return;
+      const existing = byId.get(id);
+      if (existing) {
+        if (Number(score) > Number(existing.score)) { existing.score = score; existing.source = source; }
+        return;
+      }
+      byId.set(id, null);
       const originEnv = String(record.conversationKey || '').trim();
       const scopeLabel = originEnv.startsWith('group:') ? '群聊' : '私聊';
-      rows.push({
+      const row = {
         id, date: ymd(at || nowAt), at, text: clip(text, 120),
         speaker: String(record?.speaker || '').slice(0, 16),
         isSelf: record?.isSelf === true,
         originEnv, scopeLabel, source, score,
-      });
+      };
+      byId.set(id, row);
+      rows.push(row);
     };
     // 全局词面命中：热卡（含所有窗口、今天）→ 全量卡；只按「和草稿语义相关」打分，
     // 不再把今天所有闲聊硬塞进来（旧实现会把 12 条闲聊占满，反而挤掉答案）。
@@ -2179,6 +2194,21 @@ export function createLanguagePrefetch(opts = {}) {
         if (!text) continue;
         const base = scoreDraftAgainst({ text, date: ymd(at), at, speaker: record.speaker, isSelf: record.isSelf }, tokens);
         if (base >= minScore) push(record, 'full', base);
+      }
+    }
+    // 问候类：近 24h 同话题的自问记录必须进候选（哪怕整句词面分低）。
+    // 20:26「管理员，晚上吃了吗」与 19:13「七点多了，吃了没（」只共享很少字，靠分数会被挤掉。
+    if (isGreetingLikeText(draftText)) {
+      const topic = greetingTopic(draftText);
+      if (topic) {
+        for (const record of hotRecords()) {
+          if (record?.isSelf !== true) continue;
+          const at = timeOf(record?.createdAt, 0);
+          if (!at || nowAt - at > 24 * 3600000 || nowAt - at < 0) continue;
+          const text = factTextOf(record);
+          if (!text || greetingTopic(text) !== topic) continue;
+          push(record, 'recent-ask', 50);
+        }
       }
     }
     // 跨窗口重复常常是「两句短问句词面不重合」（吃了没 / 晚上吃了吗）：补近 24h 里
@@ -2208,7 +2238,7 @@ export function createLanguagePrefetch(opts = {}) {
     const minScore = Number(cfg.presend?.minCandidateScore) || 2;
     const rows = [];
     // ① 本轮预取缓存：只取和草稿词面相关的那些（不能再无脑给 1000 分把真正答案挤出候选，
-    //    12-01 联调就出现过「预取块讲群规矩、草稿问 A 事，结果 A 事的事实进不了裁判视野」）。
+    //    12-01 联调就出现过「预取块讲群规矩、草稿问台灯，结果真正台灯事实进不了裁判视野」）。
     for (const c of draftCandidatesFromPrefetch(key)) {
       const score = scoreDraftAgainst(c, tokens);
       if (score < minScore) continue;
@@ -2221,7 +2251,7 @@ export function createLanguagePrefetch(opts = {}) {
       if (score < minScore) continue;
       rows.push({ ...r, score });
     }
-    // ③ 全量卡：草稿实体可能只剩旧记录（11-16 / 11-14 的旧事在全量卡里也有）
+    // ③ 全量卡：草稿实体可能只剩旧记录（11-16 台灯、11-14 杯子都在全量卡里也有）
     for (const tok of tokens.filter((t) => t.length >= 2).slice(0, 3)) {
       for (const r of searchFullArchive({ env, nowAt, tokens, query: tok, limit: 40 })) {
         const score = scoreDraftAgainst(r, tokens);
@@ -2241,7 +2271,7 @@ export function createLanguagePrefetch(opts = {}) {
       picked.push(r);
     };
     for (const r of deduped.filter((x) => x.fromPrefetch === true).slice(0, 4)) push(r);
-    // 稀有实体覆盖：草稿里最稀有的那个实体词在记忆里命中的记录，按日期铺开取
+    // 稀有实体覆盖：草稿里最稀有的那个词（台灯/杯子）在记忆里命中的记录，按日期铺开取
     // 「最新 / 中间 / 最早」各一条——防止高分的长篇问句把真正给出答案的短事实挤出候选。
     try {
       const hots = hotRecords();
@@ -2297,6 +2327,26 @@ export function createLanguagePrefetch(opts = {}) {
     return /(?:吗|么|呢|没|嘛)\s*[（(]?\s*$/.test(s0);
   }
 
+  /** 问候话题分类（只用于判断「是不是同一类问候」；不是内容黑名单）。 */
+  function greetingTopic(text) {
+    const t = normSpace(text);
+    if (!t) return '';
+    if (/吃|饭|饿/.test(t)) return 'eat';
+    if (/睡|困|醒|梦/.test(t)) return 'sleep';
+    if (/忙|累|空/.test(t)) return 'busy';
+    if (/早|安|晚/.test(t)) return 'time';
+    return '';
+  }
+
+  /** 社交问候/关心类（用于 4 小时时效门，不做内容黑名单）：吃了没/忙不忙/睡够没/早呀等。 */
+  function isGreetingLikeText(text) {
+    const t = normSpace(text);
+    if (!t) return false;
+    if (/(?:早|早安|早上好|上午好|中午好|下午好|晚上好|晚安|夜安)/.test(t)) return true;
+    if (/(?:吃了没|吃了吗|吃没吃|吃饭了没|吃过没|睡够没|睡够了吗|睡好没|睡了吗|起床了吗|醒了吗|忙不忙|忙吗|忙完了吗|到家了吗|在干嘛|在做什么)/.test(t)) return true;
+    return false;
+  }
+
   /** 只对「事实提问/断言」且模型 confidence 足够高才退回；闲聊/新问题/感受一律 pass。 */
   function shouldHoldVerdict(verdict, cfg, draftText = '') {
     if (!verdict || verdict.action !== 'revise') return false;
@@ -2314,17 +2364,37 @@ export function createLanguagePrefetch(opts = {}) {
    * 处理。只返回判断，不引用候选原文；退回文案始终由通用话术生成。
    */
   async function crossWindowRepeatJudge({ draft, candidates = [], key, nowAt, cfg, signal = null }) {
-    const askRows = asArray(candidates).filter((c) => c && c.isSelf === true && looksLikeQuestion(c.text));
+    const askRows = asArray(candidates).filter((c) => c && c.isSelf === true && (looksLikeQuestion(c.text) || isGreetingLikeText(c.text)));
     const crossRows = askRows.filter((c) => String(c.originEnv || '') !== key);
     const rows = (crossRows.length ? crossRows : askRows).slice(0, 6);
     if (!rows.length) return null;
     const lines = rows.map((c, i) => `${i + 1}. [${c.date} ${c.scopeLabel || ''}] ${c.text}`).join('\n');
+    const greeting = isGreetingLikeText(draft);
+    if (greeting) {
+      const topic = greetingTopic(draft);
+      const recent = rows
+        .filter((r) => topic && greetingTopic(r.text) === topic)
+        .map((r) => ({ r, hours: Math.max(0, (nowAt - Number(r.at || 0)) / 3600000) }))
+        .filter((x) => Number.isFinite(x.hours) && x.hours <= 4)
+        .sort((a, b) => a.hours - b.hours)[0];
+      if (recent) {
+        return { similarity: 0.9, repeat: true, greeting: true, candidate: { id: recent.r.id, date: recent.r.date, at: recent.r.at, originEnv: recent.r.originEnv, scopeLabel: recent.r.scopeLabel, text: recent.r.text }, ageHours: recent.hours, reason: '同话题问候在 4 小时内问过', tokens: 0, calls: 0 };
+      }
+    }
     const system = [
       '你是「跨窗口重复问」判断器。判断角色这次要说的话，是否在问一件她以前（任何窗口）已经问过的同一件事。',
       '同一件事只看问句语义：例如「吃了没」「晚上吃了吗」「晚饭吃过没」算同一件事；「项目进度怎么样」和「吃了没」不是。',
-      '输出 JSON：{"same":true|false,"similarity":0~1,"reason":"一句话"}。',
+      greeting
+        ? '注意：草稿是**社交问候/关心类**。只有同一件事在「同一会话对象的窗口」且距离现在 ≤4 小时内问过，才算重复；跨天/隔夜问候不算重复（早上关心对方睡够没是正常问候）。'
+        : '注意：这是事实类问题；没有证据指向具体问过的记录就不算重复。',
+      '输出 JSON：{"same":true|false,"repeat":true|false,"similarity":0~1,"candidate":序号或null,"reason":"一句话"}。',
     ].join('\n');
-    const user = [`她这次要说：${draft}`, '她以前问过：', lines].join('\n');
+    const user = [
+      `现在：${new Date(nowAt).toISOString()}`,
+      `她这次要说：${draft}`,
+      '她以前问过（序号、时间、窗口）：',
+      rows.map((c, i) => `${i + 1}. ${new Date(Number(c.at) || 0).toISOString()} ${c.scopeLabel || ''} ${c.text}`).join('\n'),
+    ].join('\n');
     const resp = await callModel({
       system, user, preferredModel: cfg.model, maxTokens: 160,
       timeoutMs: Math.min(2000, Number(cfg.requestTimeoutMs) || 4500), temperature: 0, signal,
@@ -2335,10 +2405,17 @@ export function createLanguagePrefetch(opts = {}) {
     let parsed = null;
     try { parsed = JSON.parse(String(resp.content || '').replace(/^```(?:json)?\s*/i, '').replace(/```$/i, '').trim()); } catch { parsed = null; }
     const sim = Number(parsed?.similarity);
-    if (parsed?.same === true && Number.isFinite(sim) && sim >= Math.max(0.5, Math.min(1, Number(cfg.presendCrossWindowSimilarity) || 0.8))) {
-      return { similarity: sim, reason: String(parsed?.reason || '跨窗口重复').slice(0, 120), rows: rows.map((c) => ({ id: c.id, date: c.date, originEnv: c.originEnv, scopeLabel: c.scopeLabel })), tokens: priced.tokens, calls: 1 };
+    const ci = Math.round(Number(parsed?.candidate));
+    const candidate = Number.isFinite(ci) && ci >= 1 && ci <= rows.length ? rows[ci - 1] : null;
+    const ageHours = candidate && Number(candidate.at) ? Math.max(0, (nowAt - Number(candidate.at)) / 3600000) : Infinity;
+    const repeat = parsed?.repeat === true || parsed?.same === true;
+    // 问候类必须 ≤4h 才算重复；事实类不限时间，但必须有具体候选（evidence 不能为空）。
+    const timeOk = !greeting || ageHours <= 4;
+    const evidenceOk = Boolean(candidate) && (candidate.text || '').length > 0;
+    if (repeat && evidenceOk && timeOk && Number.isFinite(sim) && sim >= Math.max(0.5, Math.min(1, Number(cfg.presendCrossWindowSimilarity) || 0.8))) {
+      return { similarity: sim, repeat: true, greeting, candidate: { id: candidate.id, date: candidate.date, at: candidate.at, originEnv: candidate.originEnv, scopeLabel: candidate.scopeLabel, text: candidate.text }, ageHours, reason: String(parsed?.reason || '跨窗口重复').slice(0, 120), tokens: priced.tokens, calls: 1 };
     }
-    return { same: false, similarity: Number.isFinite(sim) ? sim : 0, tokens: priced.tokens, calls: 1 };
+    return { same: false, repeat: false, similarity: Number.isFinite(sim) ? sim : 0, ageHours, greeting, candidate: null, tokens: priced.tokens, calls: 1 };
   }
 
   /** 单条消息核对（presendFactCheck 内部按条调用；顺序口自然逐条判）。 */
@@ -2396,22 +2473,37 @@ export function createLanguagePrefetch(opts = {}) {
     noteUsage('presend', { tokens: priced.tokens, costCny: priced.costCny, calls: 1 });
     const mode = shadowOnly === true ? 'shadow' : effectivePresendMode(cfg);
     const questionLike = looksLikeQuestion(draftText) || /([\u4e00-\u9fa5])(?:不|没)\1/.test(draftText);
-    const crossEvidence = asArray(verdict.evidence).some((c) => c.originEnv && String(c.originEnv) !== key);
-    let crossScope = globalScope && (verdict.crossWindow === true || crossEvidence);
+    const greetingLike = isGreetingLikeText(draftText);
+    const evidenceList = asArray(verdict.evidence);
+    let hasEvidence = evidenceList.length > 0;
+    const crossEvidence = evidenceList.some((c) => c.originEnv && String(c.originEnv) !== key);
+    // v2.1：跨窗口 revise 必须由「repeat + 具体证据」门控；模型只说 crossWindow 但没有 evidence 不算。
+    let crossScope = globalScope && hasEvidence && (verdict.crossWindow === true || crossEvidence) && verdict.repeat === true;
+    let repeatGate = verdict.repeat === true;
     let effectiveKind = verdict.kind;
     let confidence = verdict.confidence;
-    // 问候/关心类：全局记忆已显示问过/答过时，不允许被 chat 分类放过。
     if (crossScope && questionLike) {
       effectiveKind = 'fact_question';
       confidence = Math.max(confidence, 0.85);
     }
+    // 同窗口的已有答案/冲突仍按原逻辑；跨窗口必须有 repeat 证据。
     let wantHold = shouldHoldVerdict({ ...verdict, kind: effectiveKind, confidence }, cfg, draftText);
+    if (crossScope && (!repeatGate || !hasEvidence)) wantHold = false;
     let crossJudge = null;
     // 主核对容易把「吃了没/晚上吃了吗」当寒暄放过：全局候选里有她以前问过的问句时，再做一次专项比对。
-    if (globalScope && questionLike && !wantHold) {
+    // 专项判断返回的候选必须通过时效（问候 ≤4h）与 repeat 门；same 但 repeat=false / 无候选 → 不 hold。
+    if (globalScope && questionLike && (greetingLike || !wantHold)) {
       try { crossJudge = await crossWindowRepeatJudge({ draft: draftText, candidates, key, nowAt, cfg, signal }); } catch { crossJudge = null; }
-      if (crossJudge && Number(crossJudge.similarity) >= Math.max(0.5, Math.min(1, Number(cfg.presendCrossWindowSimilarity) || 0.8))) {
+      if (greetingLike) {
+        // 问候类：主核对的 crossWindow 不可靠（跨天也会说 same），一律以专项判断的 4h 时效为准。
+        wantHold = false;
+        crossScope = false;
+        repeatGate = false;
+      }
+      if (crossJudge && crossJudge.repeat === true && crossJudge.candidate) {
         crossScope = true;
+        repeatGate = true;
+        hasEvidence = true;
         effectiveKind = 'fact_question';
         confidence = Math.max(confidence, 0.85);
         wantHold = true;
@@ -2419,7 +2511,9 @@ export function createLanguagePrefetch(opts = {}) {
     }
     const genericReason = crossScope
       ? '你之前在别处已经问过/知道这件事了，别重复问'
-      : (verdict.repeat === true ? '你之前已经问过类似的，别重复问' : verdict.reason);
+      : (repeatGate
+        ? '你之前已经问过类似的，别重复问'
+        : (greetingLike && !wantHold ? '问候类：4 小时内没有同话题的自问记录，按新问候 pass' : verdict.reason));
     const actionable = mode === 'live' && wantHold;
     const result = {
       action: actionable ? 'revise' : 'pass',
@@ -2430,14 +2524,19 @@ export function createLanguagePrefetch(opts = {}) {
       reason: genericReason,
       modelReason: verdict.reason,
       crossScope,
-      repeat: verdict.repeat === true,
+      repeat: repeatGate,
       draft: draftText,
       holdMessage: wantHold ? `【开口前核对】这句先别发——${genericReason}。` : '',
-      evidence: asArray(verdict.evidence).map((c) => ({ id: c.id, date: c.date, text: clip(c.text, 70), speaker: c.speaker, isSelf: c.isSelf, kind: c.kind || '', originEnv: c.originEnv || '', scopeLabel: c.scopeLabel || '' })),
+      evidence: [
+        ...evidenceList.map((c) => ({ id: c.id, at: c.at, date: c.date, text: clip(c.text, 70), speaker: c.speaker, isSelf: c.isSelf, kind: c.kind || '', originEnv: c.originEnv || '', scopeLabel: c.scopeLabel || '' })),
+        ...(crossJudge?.candidate && !evidenceList.some((c) => String(c.id) === String(crossJudge.candidate.id))
+          ? [{ id: crossJudge.candidate.id, at: crossJudge.candidate.at, date: crossJudge.candidate.date, text: clip(crossJudge.candidate.text, 70), isSelf: true, kind: '', originEnv: crossJudge.candidate.originEnv || '', scopeLabel: crossJudge.candidate.scopeLabel || '' }]
+          : []),
+      ],
       candidates: candidates.length,
       tokens: priced.tokens + Number(crossJudge?.tokens || 0), costCny: priced.costCny,
       calls: 1 + Number(crossJudge?.calls || 0), model: resp.model, ms: now() - nowAt,
-      crossJudge: crossJudge ? { similarity: crossJudge.similarity, reason: crossJudge.reason || '', same: crossJudge.same !== false } : null,
+      crossJudge: crossJudge ? { similarity: crossJudge.similarity, reason: crossJudge.reason || '', same: crossJudge.same !== false, repeat: crossJudge.repeat === true, ageHours: crossJudge.ageHours ?? null, greeting: crossJudge.greeting === true } : null,
     };
     if (actionable) {
       reviseAt.set(key, nowAt);
@@ -2451,8 +2550,8 @@ export function createLanguagePrefetch(opts = {}) {
       v: LANGUAGE_PREFETCH_VERSION,
       at: nowAt, kind: 'presend', key: sanitizeForLog(key, { maxChars: 60 }),
       place: env.place, mode, action: result.action, wouldRevise: wantHold,
-      kindOfDraft: effectiveKind, confidence, crossScope, repeat: verdict.repeat === true,
-      crossJudge: crossJudge ? { similarity: crossJudge.similarity, same: crossJudge.same !== false } : null,
+      kindOfDraft: effectiveKind, confidence, crossScope, repeat: repeatGate,
+      crossJudge: crossJudge ? { similarity: crossJudge.similarity, same: crossJudge.same !== false, repeat: crossJudge.repeat === true, ageHours: crossJudge.ageHours ?? null, greeting: crossJudge.greeting === true } : null,
       modelReason: crossScope ? '' : sanitizeForLog(verdict.reason || '', { maxChars: 160 }),
       evidenceScopes: asArray(verdict.evidence).map((c) => String(c.originEnv || '')).filter(Boolean).slice(0, 3),
       evidenceIds: asArray(verdict.evidence).map((c) => String(c.id || '')).filter(Boolean).slice(0, 3),
@@ -2472,7 +2571,7 @@ export function createLanguagePrefetch(opts = {}) {
     const cfg = currentConfig();
     const started = now();
     const nowAt = Number(p.nowAt) || now();
-    const key = String(p.key || '');
+    const key = String(p.key || 'unknown');
     const controller = new AbortController();
     try {
       if (!isEnabled() || cfg.presendCheck === false) return { action: 'pass', skipped: 'disabled', evidence: [], tokens: 0, calls: 0 };
@@ -2522,6 +2621,111 @@ export function createLanguagePrefetch(opts = {}) {
       noteFailure('presend', String(error?.message || error));
       safeLog(`[语言预取] 发送前核对失败（放行）：${String(error?.message || error).slice(0, 120)}`);
       return { action: 'pass', skipped: 'error', evidence: [], tokens: 0, calls: 0 };
+    }
+  }
+
+  /**
+   * 2026-12-02（管理员拍板）：**行动/表达适配判断**——语言模块的通用判断层。
+   *
+   * 不只服务「群聊里说了私聊的话」：任何要发出去的东西（说话、以后身体的动作/工具调用），
+   * 在执行前都把「环境 + 对象 + 最近上下文 + 打算做的事」交给一次 LLM 判断：
+   *   ok     = 合适，照做；
+   *   move   = 换个渠道/对象更合适（如改发私聊对主人）；
+   *   hold   = 现在不合适（该先问、该换时机/说法）；
+   *   refuse = 明显不该做（失礼/越界/泄私），但不涉及安全底线（安全底线另有闸）。
+   * 返回 { fit, confidence, why, channel, target }。失败/超时/预算不足一律放行（fail-open）。
+   *
+   * 通用性：actionKind 目前有 'speak'；以后身体动作传 'act'/'move'/'interact' 等，
+   * content 写动作描述、envKey 写环境，同一套判断即可用——这就是「做某件事之前先判断这件事
+   * 适不适合用在这里」的底层接口。
+   */
+  async function preActionFitCheck(p = {}) {
+    const cfg = currentConfig();
+    try {
+      if (!isEnabled()) return { fit: 'ok', skipped: 'disabled' };
+      const af = cfg.actionFit || cfg.privacyCheck || {};
+      if (af.enabled === false) return { fit: 'ok', skipped: 'disabled' };
+      const actionKind = String(p.actionKind || 'speak');
+      const key = String(p.key || p.envKey || 'unknown');
+      const env = envDescriptorOf(key);
+      // 私聊是她和主人之间的默认通道，speak 在私聊里不做额外适配判断；
+      // 非 speak 的动作（未来身体/工具）仍可判断（例如在病房里大声播放音乐）。
+      if (env.place === 'private' && actionKind === 'speak') return { fit: 'ok', skipped: 'private_default' };
+      if (!env.place) return { fit: 'ok', skipped: 'no_env' };
+      const content = (Array.isArray(p.messages) ? p.messages : [p.messages])
+        .map((x) => normSpace(x)).filter(Boolean)
+        .filter((x) => !/^\[(图片|表情|视频|语音|截图|表情包)\]$/.test(x));
+      if (!content.length && !p.actionText) return { fit: 'ok', skipped: 'empty' };
+      const budget = budgetAvailable('presend');
+      if (!budget.ok) return { fit: 'ok', skipped: 'budget' };
+      const labelsNow = currentLabels();
+      const ownerName = String(labelsNow.owner || '对方');
+      const recent = normalizeRecent(p.recentMessages || []).slice(-6)
+        .map((m) => `${m.who}：${String(m.text || '').slice(0, 60)}`).join('\n');
+      const envDesc = env.place === 'group' ? `群聊（${key.replace(/^group:/, '群 ')}，除主人外还有其他群友在场）` : `环境（${key}）`;
+      const want = content.length ? `打算说的话：\n${content.map((d, i) => `${i + 1}. ${d}`).join('\n')}` : `打算做的事：${String(p.actionText || '').slice(0, 300)}`;
+      const system = [
+        '你是行动/表达适配判断器：判断「她」在给定环境下，打算说的话或做的事是否合适。',
+        '只输出 JSON：{"fit":"ok|move|hold|refuse","confidence":0~1,"why":"≤30字","channel":"private|group|","target":""}。',
+        '判断顺序（按语义和场合，不是词表）：',
+        '1) 对象：这句话/动作是说给谁、做给谁的？当前环境里其他人是不是它的对象？',
+        '2) 场合：和当前环境正在聊/正在发生的事有关吗？',
+        '3) 内容：是私事、两人之间的事、私聊里的事，还是公众场合能听/能看的？',
+        '4) 时机与方式：现在做是否合适？要不要先问、换个说法、等一会儿？',
+        '结论：',
+        '- 只对某一个人（如主人）才有意义、其他人在场只是旁听 → move，channel=private。',
+        '- 对主人个人的关心/私事（吃没吃、睡没睡、累不累、身体心情、约好的事），即使环境里提到主人，也属于只该私下说的话 → move/private；除非当前环境本来就在聊这个话题。',
+        '- 时机/说法不对、该先问 → hold。',
+        '- 明显失礼、越界、泄露私密、环境根本不该做 → refuse。',
+        '- 公众场合正常社交、和当前话题相关 → ok。',
+        '- 判断依据不足时给 ok，但上面的情形明确命中时不要放过；不要把「提到了主人」本身当成不合适。',
+      ].join('\n');
+      const user = `环境：${envDesc}\n最近上下文：\n${recent || '（无）'}\n\n${want}\n\n请判断：这句话/这个动作在当前环境是否合适？如果只该私聊对主人说，就 move 到 private。`;
+      const controller = new AbortController();
+      const hardMs = Math.max(400, Number(af.timeoutMs) || 1800);
+      const raced = await withTimeout(
+        callModel({
+          system, user,
+          preferredModel: String(cfg.presendModel || cfg.model || ''),
+          maxTokens: 140,
+          timeoutMs: hardMs,
+          temperature: 0,
+          signal: controller.signal,
+        }),
+        hardMs,
+        () => { try { controller.abort(); } catch {} },
+      );
+      if (!raced || raced.__timeout) { try { controller.abort(); } catch {} return { fit: 'ok', skipped: 'timeout' }; }
+      if (!raced.ok) return { fit: 'ok', skipped: raced.skipped || 'model_error' };
+      let parsed = {};
+      try {
+        parsed = JSON.parse(String(raced.content || '').replace(/^```(?:json)?\s*|```$/g, '').trim());
+      } catch {}
+      const priced = priceOf({ inputChars: system.length + user.length, outputChars: String(raced.content || '').length, usage: raced.usage });
+      noteUsage('presend', { tokens: priced.tokens, costCny: priced.costCny, calls: 1 });
+      stats.presendChecks = (Number(stats.presendChecks) || 0) + 1;
+      const confidence = Math.max(0, Math.min(1, Number(parsed.confidence) || 0));
+      const rawFit = String(parsed.fit || '').toLowerCase();
+      const fit = ['ok', 'move', 'hold', 'refuse'].includes(rawFit) ? rawFit : 'ok';
+      const hit = fit !== 'ok' && confidence >= Math.max(0.5, Number(af.minConfidence) || 0.75);
+      const result = {
+        fit: hit ? fit : 'ok',
+        confidence,
+        why: String(parsed.why || '').slice(0, 60),
+        channel: String(parsed.channel || '').slice(0, 20),
+        target: String(parsed.target || '').slice(0, 40),
+      };
+      appendRow({
+        v: 1, at: now(), kind: 'presend', key, place: env.place, mode: 'fit',
+        action: hit ? 'revise' : 'pass', fit: result.fit, confidence,
+        why: result.why, draft: (content[0] || p.actionText || '').slice(0, Number(cfg.log?.maxDraftChars) || 200),
+        tokens: priced.tokens, costCny: priced.costCny,
+      });
+      if (hit) safeLog(`[语言预取] 适配判断 ${result.fit} ${key}：${(content[0] || p.actionText || '').slice(0, 40)}（${result.why}）`);
+      return result;
+    } catch (error) {
+      try { noteFailure('presend', String(error?.message || error)); } catch {}
+      return { fit: 'ok', skipped: 'error' };
     }
   }
 
@@ -2584,6 +2788,7 @@ export function createLanguagePrefetch(opts = {}) {
    */
   async function noteMediaShadow(key, mediaKind = 'media', text = '') {
     try {
+      key = String(key || 'unknown');
       const cfg = currentConfig();
       if (!isEnabled() || cfg.presendCheck === false) return { action: 'pass', skipped: 'disabled' };
       const env = envDescriptorOf(key);
@@ -2639,6 +2844,7 @@ export function createLanguagePrefetch(opts = {}) {
     isEnabled,
     prefetchForPrompt,
     presendFactCheck,
+    preActionFitCheck,
     noteMediaShadow,
     snapshot,
     // 供测试/调试：手动清缓存、读当前配置（只读能力）
