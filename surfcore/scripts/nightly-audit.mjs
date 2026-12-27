@@ -297,10 +297,38 @@ function checkLogs() {
   const p = path.join(STATE, 'bridge.log');
   if (!exists(p)) return;
   const lines = fs.readFileSync(p, 'utf8').split('\n');
-  const errs = lines.filter((l) => /失败|错误|异常|Error|timeout/.test(l) && !/按概率唤醒|跳过/.test(l));
-  if (errs.length > 20) add(1, '日志', `bridge.log 里 ${errs.length} 条异常`, errs.slice(-3).map((l) => l.slice(0, 100)).join(' ｜ '), '', '看上面对应的模块');
-  else if (errs.length > 0) add(2, '日志', `${errs.length} 条异常记录`, errs.slice(-2).map((l) => l.slice(0, 100)).join(' ｜ '));
-  else ok('日志', '今天没有异常记录');
+  // 只识别桥接自产的完整正常事件。保留未知格式、额外错误和其他模块的异常。
+  const bridge = /^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d \[bridge\] (.+)$/;
+  const shadow = /^\[presend\] shadow 已接线：judge=([A-Za-z0-9._-]+(?:\([A-Za-z0-9._-]+(?:→[A-Za-z0-9._-]+)+\))?) thinking=(?:true|false) sampleRate=(?:1|0(?:\.\d+)?) timeout=([1-9]\d{3,4})ms cap=([1-9]\d{3,7})\/日 budget=qq\+total（异步、不拦不改、fail-open）$/;
+  const counts = { 收图: 0, 表情: 0, 媒体: 0, 其他: 0 };
+  let archiveOk = 0, shadowConfig = 0, gaps = 0;
+  for (const line of lines) {
+    const body = bridge.exec(line)?.[1];
+    // 组装和实际阅读不同。即使没有抓取错误，超限等情况也可能减少附件数。
+    const gap = body?.match(/^\[media\] 带图唤醒有图没送达 (?:group|private):\d+：声称 (\d+) 张 \/ 实际 (\d+) 张$/);
+    if (gap && Number(gap[1]) > Number(gap[2])) gaps++;
+    if (!/失败|错误|异常|Error|timeout/.test(line)) continue;
+    // 具体的获取失败可能附带“跳过”某次重试，仍需记录最终失败。
+    if (body?.startsWith('[相册] 自动收图失败')) { counts.收图++; continue; }
+    if (body?.startsWith('表情图片抓取失败:')) { counts.表情++; continue; }
+    if (/^\[media\] (?:图片|表情)获取失败（\d+ 次尝试）：/.test(body)) { counts.媒体++; continue; }
+    if (/按概率唤醒|跳过/.test(line)) continue;
+    if (body === '[记忆卡告警] 归档基础检查未见异常，未私聊') { archiveOk++; continue; }
+    const match = body && shadow.exec(body);
+    if (match && !/error|timeout|fail/i.test(match[1]) && Number(match[2]) <= 60000 && Number(match[3]) <= 50000000) {
+      shadowConfig++;
+      continue;
+    }
+    counts.其他++;
+  }
+  // 同一事件可能同时产生取图错误和组装差额，不能相加当事故次数。
+  const errs = Object.values(counts).reduce((a, b) => a + b, 0);
+  const split = Object.entries(counts).map(([name, n]) => name + n).join('、');
+  const detail = `归档基础检查正常 ${archiveOk} 条，发送预检配置 ${shadowConfig} 条，剩余异常匹配 ${errs} 条（${split}）。附件少于预期 ${gaps} 次，可能与前项重合。`;
+  if (errs > 20) add(1, '日志', `bridge.log 里 ${errs} 条异常`, detail, '', '按原日志核实异常来源');
+  else if (errs > 0) add(2, '日志', `${errs} 条异常记录`, detail);
+  else if (gaps) add(2, '日志', '有唤醒附件少于预期', detail);
+  else ok('日志', '当前 bridge.log 未命中异常记录', detail);
 }
 
 // ── 记忆体量（2026-11-06 加的）──────────────────────────────────

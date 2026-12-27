@@ -5,6 +5,13 @@ and how to re-verify.
 
 ---
 
+## 0. Version 2.3.0 (2026-12-28)
+
+**Remembering the “unless”.** Version 2.3 keeps a newly taught long usage together with its exception when
+it fits, points back to review it when a private chat cannot hold the whole note, marks older records that
+miss the second half as uncertain, lets evidence-backed candidate meanings inform understanding before use,
+and checks whether the evidence behind an old lesson still holds when someone replies in a group.
+
 ## 0. Version 2.2.2 (2026-12-15)
 
 **Maintenance release: inbox keys, 04:00 rotation cleanup, archive dedupe, config drift, log rotation.**

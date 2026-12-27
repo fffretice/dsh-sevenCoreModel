@@ -77,7 +77,7 @@ test('渲染：≤2 对、≤120 字、含旧→新日期与线索措辞；私�
   assert.match(block, /管理员 11-/, 'owner 口径应标注「管理员」');
   assert.match(block, /不要急着道歉|愣一下/);
   const records = FIXTURES;
-  assert.equal(conflictsForWake({ text: '群情报发哪？', convKey: 'group:860', isOwner: false, records }), '');
+  assert.equal(conflictsForWake({ text: '群情报发哪？', convKey: 'group:1000000002', isOwner: false, records }), '');
   assert.equal(conflictsForWake({ text: '今天吃什么', convKey: 'private:1', isOwner: true, records }), '');
   assert.match(conflictsForWake({ text: '群里发情报的事你还记得吗', convKey: 'private:1', isOwner: true, records }), /口径变更/);
   assert.match(conflictsForWake({ text: '视频观后感我忘了', convKey: 'private:1', isOwner: true, records }), /口径变更/);

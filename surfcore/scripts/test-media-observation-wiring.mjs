@@ -66,14 +66,14 @@ const EXP_ENABLED = {
     // 贴纸（mface）到达：视觉不覆盖，直接登记 observation，caption 带中文摘要
     const STICKER = {
       kind: 'sticker', file: '', url: 'https://p.qpic.cn/qq_expression/x', subType: '1',
-      emojiId: '1000000005_0_0_0_ABC', summary: '美铃（学园偶像大师）同款紫灰短发少女，戴白花发饰和蓝丝带',
+      emojiId: '1000000005_0_0_0_ABC', summary: '示例角色（学园偶像大师）同款紫灰短发少女，戴白花发饰和蓝丝带',
     };
     h.appendSocialV2Message(KEY, '群友B', '[表情]', '[表情]', false, false, '-888001', [STICKER], '10002', []);
     assert.equal(await waitFor(() => readJsonl(path.join(expDir, 'observations.jsonl')).length >= 1), true, '贴纸到达后应登记 observation');
     const obs = readJsonl(path.join(expDir, 'observations.jsonl'));
     assert.equal(obs.length, 1);
     assert.equal(obs[0].kind, 'image');
-    assert.ok(String(obs[0].caption).includes('美铃'), `caption 应带摘要里的名字：${obs[0].caption}`);
+    assert.ok(String(obs[0].caption).includes('示例角色'), `caption 应带摘要里的名字：${obs[0].caption}`);
     assert.match(obs[0].envKey, /^env:[a-f0-9]{16}$/);
     assert.ok(Array.isArray(obs[0].tags) && obs[0].tags.some((t) => t.startsWith('emoji:')));
     // 重复调一次同一消息（同 messageId）→ appendSocialV2Message 自己会按 messageId 去重，不应多写

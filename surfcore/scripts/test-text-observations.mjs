@@ -322,7 +322,7 @@ function makeCore({ dir = tmp(), cfg = {}, now = () => AT } = {}) {
   const fetchImpl = async (url, opts) => {
     const user = JSON.parse(JSON.parse(opts.body).messages[1].content);
     const batchIds = user.observations.map((o) => o.id);
-    return jsonResponse({ concepts: [{ action: 'create', topic: '蓝发角色', summary: '蓝发角色形象', attributes: [{ key: '发色', value: '蓝发', evidenceIds: batchIds }], nameGuess: '美铃', observationRefs: batchIds, confidence: 0.8 }] });
+    return jsonResponse({ concepts: [{ action: 'create', topic: '蓝发角色', summary: '蓝发角色形象', attributes: [{ key: '发色', value: '蓝发', evidenceIds: batchIds }], nameGuess: '示例角色', observationRefs: batchIds, confidence: 0.8 }] });
   };
   const ind = await core.induceConceptsBatch({ force: true, fetchImpl });
   assert.equal(ind.ok, true);

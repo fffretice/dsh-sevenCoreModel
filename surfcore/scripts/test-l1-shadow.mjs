@@ -26,8 +26,8 @@ test('L1：五类信息 + 闲聊分类', () => {
 });
 
 test('L1：关键词抽取（停用词过滤 + 专名优先）', () => {
-  const kw = extractKeywords('你还记得美铃那个卡池什么时候更新吗', { names: ['美铃'] });
-  assert.ok(kw.includes('美铃'), `应包含专名，实际 ${JSON.stringify(kw)}`);
+  const kw = extractKeywords('你还记得示例角色那个卡池什么时候更新吗', { names: ['示例角色'] });
+  assert.ok(kw.includes('示例角色'), `应包含专名，实际 ${JSON.stringify(kw)}`);
   assert.ok(!kw.includes('什么'));
   assert.ok(kw.length <= 6);
   const q = buildRetrievalQuery('你还记得上次那个卡池吗', 'past');
@@ -135,9 +135,9 @@ test('L1 v2：shadow 记录（engine=v2、no-intent/low-overlap 不注入）', (
   assert.equal(noIntent.wouldInject, '');
 
   const lowOverlap = buildShadowEntryV2({
-    at: 1794150000000, key: 'group:1', sender: '群友', text: '你还记得美铃那期卡池吗？',
+    at: 1794150000000, key: 'group:1', sender: '群友', text: '你还记得示例角色那期卡池吗？',
     retrieval: { candidates: [{ source: '归档', text: '今天吃了什么', score: 5 }] },
-    keywords: ['美铃', '卡池'], hints: ['以前'],
+    keywords: ['示例角色', '卡池'], hints: ['以前'],
   });
   assert.equal(lowOverlap.l1Triggered, true, '问句应触发检索');
   assert.equal(lowOverlap.skipReason, 'low-overlap');

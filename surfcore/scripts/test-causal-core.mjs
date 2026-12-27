@@ -176,7 +176,7 @@ const ok = (msg) => { n += 1; console.log(`✅ ${msg}`); };
   }
   const trueCases = [
     '你看你又认错人了（',
-    '这是美铃不是你',
+    '这是示例角色不是你',
     '以后别老是认错成自己了',
     '@招牌词 那确实不是你（',
     '名字太像，群友A认错鱼抢答了…',
@@ -210,12 +210,12 @@ const ok = (msg) => { n += 1; console.log(`✅ ${msg}`); };
     guessMisses: [
       { at: t - 255 * 60 * 1000, key: 'group:1000000002', detail: '不是这个', scene: 'identity' },
       { at: t - 300 * 60 * 1000, key: 'group:1000000002', detail: '不是这个意思', scene: 'identity' },
-      { at: t - 400 * 60 * 1000, key: 'group:1000000002', detail: '这是美铃不是你', scene: 'identity' },
+      { at: t - 400 * 60 * 1000, key: 'group:1000000002', detail: '这是示例角色不是你', scene: 'identity' },
     ],
   };
   const n1 = normalizeState(legacy);
   assert.equal(n1.guessMisses.length, 1, 'normalize 只保留真纠正');
-  assert.equal(n1.guessMisses[0].detail, '这是美铃不是你');
+  assert.equal(n1.guessMisses[0].detail, '这是示例角色不是你');
   ok('normalizeState：旧误报（「不是这个」）清理，真纠正保留');
 }
 {
@@ -224,12 +224,12 @@ const ok = (msg) => { n += 1; console.log(`✅ ${msg}`); };
   const B = 'group:b';
   let s = emptyState();
   s = noteGuessMiss(s, { key: A, at: t - 2 * 3600e3, detail: '你看你又认错人了（', scene: 'identity' });
-  s = noteGuessMiss(s, { key: B, at: t - 3600e3, detail: '这是美铃不是你', scene: 'identity' });
+  s = noteGuessMiss(s, { key: B, at: t - 3600e3, detail: '这是示例角色不是你', scene: 'identity' });
   const lineA = guessMissLine(s, { at: t, scene: 'identity', key: A });
   assert.ok(lineA.includes('你看你又认错人了'), 'A 群能看到自己的纠正');
-  assert.ok(!lineA.includes('这是美铃不是你'), 'A 群不显示 B 群的纠正');
+  assert.ok(!lineA.includes('这是示例角色不是你'), 'A 群不显示 B 群的纠正');
   const lineB = guessMissLine(s, { at: t, scene: 'identity', key: B });
-  assert.ok(lineB.includes('这是美铃不是你'));
+  assert.ok(lineB.includes('这是示例角色不是你'));
   assert.ok(!lineB.includes('你看你又认错人了'));
   assert.equal(guessMissLine(s, { at: t, scene: 'identity' }), '', '不传 key 不返回跨会话内容');
   assert.equal(guessMissLine(s, { at: t, scene: 'identity', key: 'group:c' }), '', '无记录的 key 返回空');
@@ -243,10 +243,10 @@ const ok = (msg) => { n += 1; console.log(`✅ ${msg}`); };
   assert.ok(line.includes('对方纠正你：「你看你又认错人了（」'), '无 mine 时明确是对方纠正');
   assert.ok(!/你说「你看你又认错人了/.test(line), '不能把对方的话说成「你说」');
   // 若将来桥接传入 mine（她原本那句），两者都摆出来
-  let s2 = noteGuessMiss(emptyState(), { key: K, at: t - 3600e3, detail: '这是美铃不是你', mine: '这是美铃', scene: 'identity' });
+  let s2 = noteGuessMiss(emptyState(), { key: K, at: t - 3600e3, detail: '这是示例角色不是你', mine: '这是示例角色', scene: 'identity' });
   const line2 = guessMissLine(s2, { at: t, scene: 'identity', key: K });
-  assert.ok(line2.includes('你说「这是美铃」'), 'mine 原话保留');
-  assert.ok(line2.includes('对方说「这是美铃不是你」'), '对方原话保留');
+  assert.ok(line2.includes('你说「这是示例角色」'), 'mine 原话保留');
+  assert.ok(line2.includes('对方说「这是示例角色不是你」'), '对方原话保留');
   ok('guessMissLine：记原话；无 mine 不误称「你说」，有 mine 则双方原话并列');
 }
 

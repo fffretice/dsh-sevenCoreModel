@@ -42,7 +42,7 @@ export function extractSelfReflectionCandidates({ texts = [], now = Date.now(), 
       for (const sentence of line.split(/(?<=[。！？!?])/)) {
         const c = candidateFromSentence(sentence, { at: item.at || now, source: item.source || 'room', file: item.file || '' });
         if (!c) continue;
-        const sig = c.detail.slice(0, 80);
+        const sig = c.detail;
         if (seen.has(sig)) continue;
         seen.add(sig);
         out.push(c);

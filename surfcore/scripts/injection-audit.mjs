@@ -12,17 +12,29 @@
  *      suggestedAt 等一次性状态在 dry 下没有被完全护住，每小时自检反复调用会悄悄吃掉这些注入。
  *   所以本脚本只读会话日志，把「真正发给她、并且真的进了模型上下文」的那条 user/message 抓出来逐块比对。
  *
+ * C 预算有意隐藏的证据（2026-12-22 S144 起）：
+ *   不再按 key 猜最后一条 [promptcompose] hiddenIds，而是把「同轮交付」绑定起来：
+ *   bridge 在 DSH 真正 accepted 后写 [promptdelivery] 回执（rpc = user/message.source.rpcId，
+ *   sha/len = 最终 content[0].text 的短摘要/长度，及完整 hidden 名单 + 有限受审块 kept/hidden/absent）。
+ *   本脚本用 user/message 的 rpcId 精确找同轮回执、核对主文本摘要/长度；只有同轮、非影子、
+ *   摘要一致且回执明示 hidden 才按「C 设计隐藏」WARN。跨轮、旧记录、影子、预览、冲突回执
+ *   一律不能当隐藏凭据；无证据的缺失列 UNKNOWN（不退让、不当通过）；真截断仍列 TRUNCATED。
+ *   受审块里只有主题目录（topicIndex）是当前显式 optional；bili/memory/人格/规则/记忆卡/底色是必留，
+ *   回执若把它们标 hidden → 按真丢/违规 TRUNCATED，不能按设计隐藏放过。
+ *
  * 检查内容：
- *   A. 常驻注入块（硬检查，缺字/被截 → TRUNCATED: + 退出码 1）：
+ *   A. 常驻注入块（硬检查，缺字/被截 → TRUNCATED: + 退出码 1；无同轮隐藏凭据 → UNKNOWN: + 退出码 1）：
  *      人格卡、规则核心、记忆卡（群版/私聊版）、B站记忆 brief、底色块、主题目录、身份对齐、
  *      黑话表（按 injectMax 预期条数）、agent 视角 role.hint 的 7200 上限（静态推算）。
  *   B. 按设计有损、但当前状态真的在丢内容的（WARN:，不影响退出码）：
  *      唤醒消息快照折叠（folded>0）、未读超上限、轻量记忆 >10、消息正文 ≥200 被入库截断。
+ *      以及 C 预算同轮按设计隐藏的常驻块（源未删、下次唤醒再评估；不是静默截断）。
  *   C. 稳态/静态说明（INFO，--verbose 才打印）。
  *
  * 输出约定（PM 的 hourly runbook 依赖）：
- *   TRUNCATED: ...  → 退出码 1（有静默截断）
- *   WARN: ...       → 退出码 0（按设计裁剪）
+ *   TRUNCATED: ...  → 退出码 1（有静默截断/真丢；例如回执标 kept/off/shadow 却缺失、或短截）
+ *   UNKNOWN: ...    → 退出码 1（证据不足/旧记录无身份/摘要不符/冲突回执；不能当通过，也不当隐藏）
+ *   WARN: ...       → 退出码 0（按设计裁剪，含同轮 C 隐藏）
  *   SKIP: ...       → 退出码 0（没找到近期真实 prompt / 新会话还没醒过，不算审计失败）
  *   AUDIT-ERROR: ...→ 退出码 2（脚本自身问题）
  *
@@ -39,16 +51,21 @@
  */
 
 import fs from 'node:fs';
+import { normalizeBlocks, dedupeBlocks } from '../src/prompt-compose.js';
 import os from 'node:os';
 import path from 'node:path';
 import { openSync, readSync, closeSync, statSync } from 'node:fs';
 import { zstdDecompressSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 import { activePersonaFile, activeMemoryPaths, readCurrentCharacter } from '../src/character-persona.js';
 import { resolveMemoryCardPaths, DEFAULT_MEMORY_CARD_CONFIG } from '../src/memory-card.js';
+import { UNSAFE_RULE_RE } from '../src/pending-rules-triage.js';
+import { readRuleView } from '../src/rules-core.js';
 import { readTopicIndex } from '../src/memory-topics.js';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// S144：允许离线测试用独立根（不传时仍是脚本上一级；生产行为不变）。
+const ROOT = path.resolve(process.env.INJECTION_AUDIT_ROOT || path.join(path.dirname(fileURLToPath(import.meta.url)), '..'));
 const STATE_DIR = path.join(ROOT, 'state');
 const ARGS = process.argv.slice(2);
 const argOf = (name, fallback = '') => { const i = ARGS.indexOf(name); return i >= 0 ? String(ARGS[i + 1] ?? fallback) : fallback; };
@@ -140,19 +157,29 @@ function lastWakePrompt(sessionId) {
     for (let i = users.length - 1; i >= 0; i -= 1) {
       const content = users[i].data?.content;
       if (!Array.isArray(content)) continue;
-      const joined = content.filter((p) => p?.type === 'text' && typeof p.text === 'string').map((p) => p.text).join('\n');
+      const textParts = content.filter((p) => p?.type === 'text' && typeof p.text === 'string').map((p) => p.text);
+      const joined = textParts.join('\n');
       if (!joined || !/【当前时间】|【唤醒】/.test(joined)) continue;
+      // 真实边界（2026-12-22 核）：DSH 把交付 prompt 存在 content[0].text；带图时后面的
+      // [图片1]/[图片2] 是 DSH 自己追加的独立 text part，不算 prompt 正文。摘要只对主文本算；
+      // 逐块匹配也只在主文本里找，避免把图片占位当正文。
+      const firstText = typeof content[0]?.text === 'string' ? content[0].text : '';
+      const mainText = firstText && /【当前时间】|【唤醒】/.test(firstText) ? firstText : '';
+      const prompt = mainText || joined;
       const images = content.filter((p) => p && p.type === 'image').length;
-      return { text: joined, at: Number(users[i].time) || 0, file, sessionId, images };
+      const rpcId = String(users[i].data?.source?.rpcId || '');
+      const singleMain = users[i].data?.source?.kind === 'user' && content[0]?.type === 'text' && users[i].data?.source?.rpcId === rpcId &&
+        !users.some((r, j) => i !== j && r.data?.source?.rpcId === rpcId);
+      return { text: prompt, mainText, singleMain, rpcId, at: Number(users[i].time) || 0, file, sessionId, images };
     }
   }
   return null;
 }
 
 /** 在 hay 里找 source 的开头，再逐字符算连续命中长度。 */
-// 2026-12-14：桥接读入时会把记忆卡「最近回顾」裁到 8 条（bridge.js trimRecapForPrompt）。
+// 2026-12-15：桥接读入时把统一记忆卡「最近回顾」裁到 12 条（bridge.js trimRecapForPrompt）。
 // 审计也要按同一口径裁源文件，否则会拿未裁源去比已裁 prompt，误报「静默截断」。
-function trimRecapForPrompt(text, max = 8) {
+function trimRecapForPrompt(text, max = 12) {
   const lines = String(text || '').split('\n');
   const out = [];
   let inRecap = false;
@@ -231,6 +258,7 @@ function moralSourceText() {
 const results = [];
 function add(r) { results.push(r); }
 function truncated(block, key, detail) { add({ key, block, ok: false, hard: true, level: 'truncated', detail }); }
+function unknown(block, key, detail) { add({ key, block, ok: false, hard: true, level: 'unknown', detail }); }
 function warn(block, key, detail) { add({ key, block, ok: true, hard: false, level: 'warn', detail }); }
 function info(block, key, detail) { add({ key, block, ok: true, hard: false, level: 'info', detail }); }
 
@@ -239,7 +267,219 @@ function info(block, key, detail) { add({ key, block, ok: true, hard: false, lev
  * @param expectLimit 该块已知的上限（null=无上限）
  * @param cutMarker 上限截断时会不会留下可见标记（…/后略）
  */
-function checkBlock({ key, block, sourceFile, sourceText, prompt, promptAt, expectLimit = null, limitFrom = '', cutMarker = false }) {
+// 2026-12-22（S144）：隐藏证据不再按 key 读最后一条 [promptcompose] 日志。
+// 旧做法三处硬伤：只列前 8 个 hiddenIds、只查当前 bridge.log、且没和「这一轮真实交付」绑定。
+// 新链路：
+//   1) bridge 在 DSH 真正 accepted 后写 [promptdelivery] 回执：rpc = user/message.source.rpcId，
+//      sha/len = 最终 content[0].text（编排 + 快照 + 对齐 + 黑话 + 其他材料），另带完整 hidden 名单、
+//      有限受审块的存在/隐藏标记（kept/hidden/absent）；不写正文/账号/私聊/凭据。
+//   2) 审计用 user/message 的 source.rpcId 精确匹配同轮回执，并核对主文本摘要/长度；
+//      只有「同轮 + 非影子 + 摘要一致 + 回执明示 hidden」才按设计隐藏 WARN。
+//   3) 回执明示 kept/absent/off/shadow 却缺失 → 真丢/截断；无回执、旧记录、摘要不符、冲突回执 → 未知告警；
+//      部分命中（短截）无论回执怎么说都按截断告警。
+const DELIVERY_LOG_FILES = ['bridge.log', 'bridge.log.1']; // 当前 + 上一轮转文件
+const AUDITED_BLOCKS = Object.freeze({
+  人格卡: 'persona',
+  规则核心: 'rules',
+  记忆卡: 'memoryCard',
+  '记忆卡(统一)': 'memoryCard',
+  '记忆卡(群版)': 'memoryCard',
+  '记忆卡(私聊版)': 'memoryCard',
+  B站记忆brief: 'bili',
+  底色块: 'virtue',
+  主题目录: 'topicIndex',
+  轻量记忆: 'memory',
+});
+// 交付时由 withAlignmentContext 置顶注入，不参与 C 隐藏；若缺失只能按真丢告警。
+const NON_COMPOSE_AUDITED_BLOCKS = new Set(['身份对齐']);
+// S136 基线里这些受审块是必留核心（identity/rule/memoryCard/工具等），C 预算不得隐藏；
+// 回执若把它们标成 hidden → 按真丢/违规硬告警，不能当「按设计隐藏」放过。
+// 受审块里只有主题目录（topicIndex）当前是显式 optional，可由 C 按预算隐藏。
+const NEVER_HIDDEN_AUDIT_IDS = new Set(['persona', 'rules', 'memoryCard', 'bili', 'virtue', 'memory']);
+
+function auditedBlockId(block) {
+  if (AUDITED_BLOCKS[block]) return AUDITED_BLOCKS[block];
+  if (String(block).startsWith('记忆卡')) return 'memoryCard';
+  return '';
+}
+function sha16(text) {
+  return createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex').slice(0, 16);
+}
+function parseIdChars(raw) {
+  // S145：完整名单必须是「id:正整数」的有限、无重复、无残缺列表；残缺/非法/重复一律 invalid，
+  // 不允许退化成 0 或猜测值后仍当 hidden 凭据。
+  const out = { map: new Map(), bad: false };
+  const text = String(raw || '');
+  if (!text) return out;
+  for (const part of text.split(',')) {
+    const m = /^([A-Za-z][A-Za-z0-9]*):(\d+)$/.exec(part);
+    if (!m) { out.bad = true; continue; }
+    const n = Number(m[2]);
+    if (!Number.isSafeInteger(n) || n <= 0 || out.map.has(m[1])) { out.bad = true; continue; }
+    out.map.set(m[1], n);
+  }
+  return out;
+}
+function parseAuditStates(raw) {
+  // S145：有限受审块标记必须完整、合法、无重复；同条内同一块出现两次（如 kept 后 hidden）invalid。
+  const out = { map: new Map(), bad: false };
+  const text = String(raw || '');
+  if (!text) return out;
+  for (const part of text.split(',')) {
+    const seg = part.split(':');
+    if (seg.length !== 3) { out.bad = true; continue; }
+    const [id, state, chars] = seg;
+    if (!/^[A-Za-z][A-Za-z0-9]*$/.test(id) || !['kept', 'hidden', 'absent'].includes(state) || !/^\d+$/.test(chars)) { out.bad = true; continue; }
+    const n = Number(chars);
+    if (!Number.isSafeInteger(n) || (state === 'absent' ? n !== 0 : n <= 0) || out.map.has(id)) { out.bad = true; continue; }
+    out.map.set(id, { state, chars: n });
+  }
+  return out;
+}
+function sameMap(a, b) {
+  if (a.size !== b.size) return false;
+  for (const [k, v] of a) if (b.get(k) !== v) return false;
+  return true;
+}
+function sameAudit(a, b) {
+  if (a.size !== b.size) return false;
+  for (const [k, v] of a) {
+    const x = b.get(k);
+    if (!x || x.state !== v.state || x.chars !== v.chars) return false;
+  }
+  return true;
+}
+// 只接受完整的同轮交付。逐项核对两个名单，即使目标块本身刚好没被截到。
+const deliveryIds = new Set(Object.values(AUDITED_BLOCKS));
+function completeDelivery(mode, hidden, audit) {
+  if (hidden.bad || audit.bad) return false;
+  if (mode !== 'live') return !hidden.map.size && !audit.map.size;
+  if (audit.map.size !== deliveryIds.size) return false;
+  for (const id of deliveryIds) {
+    const row = audit.map.get(id);
+    if (!row || (row.state === 'hidden') !== hidden.map.has(id)) return false;
+    if (row.state === 'hidden' && row.chars !== hidden.map.get(id)) return false;
+  }
+  return true;
+}
+let deliveryReceiptsCache = null;
+/** 解析当前与上一轮 bridge.log 的交付回执；同 rpc 重复且一致则合并，冲突则标记 ambiguous。 */
+function deliveryReceipts() {
+  if (deliveryReceiptsCache) return deliveryReceiptsCache;
+  const byRpc = new Map();
+  for (const name of DELIVERY_LOG_FILES) {
+    let text = '';
+    try { text = fs.readFileSync(path.join(STATE_DIR, name), 'utf8'); } catch { continue; }
+    for (const line of text.split('\n')) {
+      const head = /^\d{2}:\d{2}:\d{2} \[bridge\] \[promptdelivery\] rpc=([0-9a-fA-F-]{8,64})(?=\s|$)/.exec(line);
+      if (!head) continue;
+      const m = /^\d{2}:\d{2}:\d{2} \[bridge\] \[promptdelivery\] rpc=([0-9a-fA-F-]{8,64}) sha=([0-9a-f]{16}) len=(\d+) compose=(live|off|shadow)(?: hidden=(\S+))?(?: audit=(\S+))?$/.exec(line);
+      if (!m) {
+        byRpc.set(head[1], { invalid: true, ambiguous: true });
+        continue;
+      }
+      const hiddenParsed = parseIdChars(m[5]);
+      const auditParsed = parseAuditStates(m[6]);
+      const rec = {
+        rpcId: m[1], sha: m[2], len: Number(m[3]), compose: m[4],
+        hidden: hiddenParsed.map, audit: auditParsed.map, invalid: !completeDelivery(m[4], hiddenParsed, auditParsed),
+        at: line.slice(0, 8), file: name,
+      };
+      const prev = byRpc.get(rec.rpcId);
+      if (!prev) { byRpc.set(rec.rpcId, { ...rec, ambiguous: false }); continue; }
+      prev.repeated = true; // 同文重复沿用原隐藏判据，不能用来确认唯一实收卡。
+      if (prev.ambiguous) continue;
+      const same = prev.sha === rec.sha && prev.len === rec.len && prev.compose === rec.compose &&
+        prev.invalid === rec.invalid && sameMap(prev.hidden, rec.hidden) && sameAudit(prev.audit, rec.audit);
+      if (!same) byRpc.set(rec.rpcId, { ...prev, ambiguous: true });
+    }
+  }
+  deliveryReceiptsCache = byRpc;
+  return byRpc;
+}
+
+/**
+ * 把「真实 user/message」和「同轮交付回执」对上，判断某个受审块应算 hidden / kept / off / shadow / absent / 未知。
+ * 任何跨轮、影子、摘要不符、旧记录无身份、冲突回执，都不能当隐藏凭据。
+ */
+function deliveryEvidenceFor(wake, block) {
+  if (NON_COMPOSE_AUDITED_BLOCKS.has(block)) return { state: 'noncompose', reason: '交付时置顶注入，不参与 C 隐藏' };
+  const id = auditedBlockId(block);
+  if (!id) return { state: 'unknown', reason: `块「${block}」未列入受审块，无法从回执证明隐藏` };
+  const rpcId = String(wake?.rpcId || '');
+  if (!rpcId) return { state: 'unknown', reason: '旧记录没有 user/message.source.rpcId，无法绑定同轮交付' };
+  const rec = deliveryReceipts().get(rpcId);
+  if (!rec) return { state: 'unknown', reason: `未找到同轮交付回执（rpc=${rpcId.slice(0, 8)}…；只查当前与上一轮转日志）` };
+  if (rec.ambiguous) return { state: 'unknown', reason: '同一 rpc 存在冲突交付回执，拒绝借证' };
+  if (rec.invalid) return { state: 'unknown', reason: '同轮交付回执字段残缺/非法/重复，拒绝借证（S145）' };
+  if (!wake.mainText) return { state: 'unknown', reason: 'user/message 主文本边界不明（content[0] 不是完整 prompt）' };
+  if (wake.mainText.length !== rec.len || sha16(wake.mainText) !== rec.sha) {
+    return { state: 'unknown', reason: `同轮回执摘要/长度与真实主文本不符（回执 len=${rec.len} sha=${rec.sha}；实得 len=${wake.mainText.length} sha=${sha16(wake.mainText)}）` };
+  }
+  if (rec.compose !== 'live') {
+    return { state: rec.compose === 'off' ? 'off' : 'shadow', reason: `同轮交付 compose=${rec.compose}（未应用隐藏）` };
+  }
+  const hiddenChars = rec.hidden.get(id);
+  const aud = rec.audit.get(id);
+  if (aud?.state === 'hidden') {
+    if (NEVER_HIDDEN_AUDIT_IDS.has(id)) {
+      return { state: 'violation', chars: hiddenChars ?? aud?.chars ?? 0, receipt: rec };
+    }
+    return { state: 'hidden', chars: hiddenChars ?? aud?.chars ?? 0, receipt: rec };
+  }
+  if (aud?.state === 'kept') return { state: 'kept', chars: aud.chars, receipt: rec };
+  if (aud?.state === 'absent') return { state: 'absent', receipt: rec };
+  return { state: 'unknown', reason: '同轮回执缺少该受审块的存在/隐藏标记' };
+}
+
+// 短命中只说明遇到了首差。用统一卡自身的首段和尾注独立框定正文，回执只交叉核长。
+// 只补充 TRUNCATED 的描述。可用当前同卡规则复算，不能由此断言删减原因或事实保全。
+function cardMismatchDetail(src, sourceFile, prompt, wake, block) {
+  if (block !== '记忆卡(统一)' || !wake?.singleMain || !prompt || wake.mainText !== prompt) return;
+  const ev = deliveryEvidenceFor(wake, block);
+  if (ev.state !== 'kept' || ev.receipt.repeated) return;
+  const modified = mtimeOf(sourceFile);
+  if (!(modified > 0 && modified <= wake.at) || trimRecapForPrompt(readText(sourceFile).trim()).trim() !== src ||
+      mtimeOf(sourceFile) !== modified) return;
+
+  const sep = '\n\n'; // bridge.js memoryCardLine
+  const headEnd = src.indexOf(sep), footStart = src.lastIndexOf(sep);
+  if (headEnd <= 0 || footStart <= headEnd) return;
+  const head = src.slice(0, headEnd), title = head.split('\n')[0], foot = src.slice(footStart + sep.length);
+  if (!/^【[^\n]+】$/.test(title) || !/^（[^\n]+）$/.test(foot) ||
+      src.lastIndexOf(title) !== 0 || src.indexOf(foot) !== footStart + sep.length) return;
+  const start = prompt.indexOf(title), end = prompt.indexOf(foot);
+  if (start < 0 || (start > 0 && prompt[start - 1] !== '\n') ||
+      start !== prompt.lastIndexOf(title) || !prompt.startsWith(head + sep, start) ||
+      end <= start + head.length || end !== prompt.lastIndexOf(foot) ||
+      !prompt.startsWith(sep + foot + sep, end - sep.length)) return;
+  const body = prompt.slice(start, end + foot.length);
+  if (body.length + sep.length !== ev.chars) return;
+
+  let prefix = 0, suffix = 0;
+  const common = Math.min(src.length, body.length);
+  while (prefix < common && src[prefix] === body[prefix]) prefix++;
+  while (prefix + suffix < common && src.at(-1 - suffix) === body.at(-1 - suffix)) suffix++;
+  const after = body.slice(prefix, -foot.length).trim() ? '首差起仍有正文' : '首差后仅见尾注';
+  let evidence = '成因未定';
+  // 只对可比的短卡运行已有纯函数。回放结果必须逐字等于实收，不能只比较删减总量。
+  if (src.length <= 8192 && src.length > body.length) {
+    const sim = dedupeBlocks(normalizeBlocks([{ id: 'memoryCard', text: src + sep }]));
+    if (sim.blocks[0]?.text === body + sep && sim.removed.length === 1) {
+      const { text, matchedText } = sim.removed[0];
+      const literal = s => s.replace(/[；。]$/u, '');
+      evidence = '当前同卡去重复算与实收逐字一致';
+      if (literal(text) === literal(matchedText) && body.includes(literal(text))) {
+        evidence += '，该片段另有同文留存（不计末尾句号或分号）';
+      }
+      evidence += '，原始事件及归属待核';
+    }
+  }
+  return `与当前源共同前缀 ${prefix}/${src.length}，实收卡正文 ${body.length}（含分隔 ${body.length + sep.length}），${after}，不重叠共同后缀 ${suffix}（含尾注，均为 UTF-16 码元），${evidence}`;
+}
+
+function checkBlock({ key, block, sourceFile, sourceText, prompt, promptAt, wake, expectLimit = null, limitFrom = '', cutMarker = false }) {
+  if (wake?.violations?.has(auditedBlockId(block))) return;
   const src = String(sourceText ?? '').trim();
   if (!src) { info(block, key, '源为空，跳过'); return; }
   // 源在 prompt 之后又被改过 → 不能拿旧 prompt 判它被截，避免误报
@@ -250,9 +490,38 @@ function checkBlock({ key, block, sourceFile, sourceText, prompt, promptAt, expe
   }
   const { found, matched } = matchInjected(src, prompt);
   const expect = expectLimit == null ? src.length : Math.min(src.length, expectLimit);
-  if (!found) { truncated(block, key, `源文本 ${src.length} 字符在最近一次真实 prompt 里整块找不到`); return; }
+  if (!found) {
+    const ev = deliveryEvidenceFor(wake, block);
+    if (ev.state === 'violation') {
+      truncated(block, key, `源文本 ${src.length} 字符在最近一次真实 prompt 里整块找不到（同轮交付回执把必留受审块标成 hidden/${ev.chars} 字，但该块当前预算角色不应隐藏；按真丢/违规告警，不能用隐藏开脱）`);
+      return;
+    }
+    if (ev.state === 'hidden') {
+      warn(block, key, `C 预算同轮按设计隐藏（同轮交付回执 ${ev.receipt?.file || 'bridge.log'} ${ev.receipt?.at || ''} hidden=${ev.chars} 字，rpc=${String(wake?.rpcId || '').slice(0, 8)}…；源未删、下次唤醒再评估；不是静默截断）`);
+      return;
+    }
+    if (ev.state === 'kept') {
+      truncated(block, key, `源文本 ${src.length} 字符在最近一次真实 prompt 里整块找不到（同轮交付回执标为 kept/${ev.chars} 字，无隐藏；按真丢/截断告警）`);
+      return;
+    }
+    if (ev.state === 'absent') {
+      truncated(block, key, `源文本 ${src.length} 字符在最近一次真实 prompt 里整块找不到（同轮交付回执标为 absent：编排时就不在/为空，无隐藏；按真丢/截断告警）`);
+      return;
+    }
+    if (ev.state === 'off' || ev.state === 'shadow') {
+      truncated(block, key, `源文本 ${src.length} 字符在最近一次真实 prompt 里整块找不到（同轮交付 compose=${ev.state}，未应用隐藏；按真丢/截断告警）`);
+      return;
+    }
+    if (ev.state === 'noncompose') {
+      truncated(block, key, `源文本 ${src.length} 字符在最近一次真实 prompt 里整块找不到（${ev.reason || '交付时置顶块'}；按真丢/截断告警）`);
+      return;
+    }
+    unknown(block, key, `源文本 ${src.length} 字符在最近一次真实 prompt 里整块找不到（无同轮隐藏凭据：${ev.reason || '证据不足'}；保留未知告警，不能当隐藏/通过）`);
+    return;
+  }
   if (matched < expect) {
-    truncated(block, key, `只注入 ${matched}/${expect} 字符（源 ${src.length}${expectLimit ? `，上限 ${expectLimit}（${limitFrom}）` : '，无上限'}）`);
+    const detail = cardMismatchDetail(src, sourceFile, prompt, wake, block);
+    truncated(block, key, detail || `全文检索连续前缀 ${matched}/${expect}（源 ${src.length}${expectLimit ? `，上限 ${expectLimit}（${limitFrom}）` : ''}，单位 UTF-16 码元），实收块长及后文未知`);
     return;
   }
   if (expectLimit != null && src.length > expectLimit) {
@@ -264,6 +533,7 @@ function checkBlock({ key, block, sourceFile, sourceText, prompt, promptAt, expe
 }
 
 // ── 每个会话的审计 ──
+let auditedWakes = 0;
 function auditKey(key) {
   const sessions = readJson(path.join(STATE_DIR, 'sessions.json'), {})?.sessions || {};
   const sessionId = sessions[key];
@@ -276,6 +546,17 @@ function auditKey(key) {
     return;
   }
   const prompt = wake.text;
+  // 即使源文件更新、文本在别处重现，必留块的明确隐藏也不能被当作成功。
+  auditedWakes++;
+  const violations = wake.violations = new Set();
+  for (const [label, id] of Object.entries(AUDITED_BLOCKS)) {
+    if (!NEVER_HIDDEN_AUDIT_IDS.has(id) || violations.has(id)) continue;
+    const ev = deliveryEvidenceFor(wake, label);
+    if (ev.state === 'violation') {
+      truncated(label, key, '同轮交付回执把必留块标成 hidden，违规隐藏 ' + ev.chars + ' 字');
+      violations.add(id);
+    }
+  }
   info('会话', key, `prompt 基线：${new Date(wake.at).toLocaleString('zh-CN', { hour12: false })} · ${prompt.length} 字符 · ${path.basename(path.dirname(wake.file))}`);
   // 2026-11-09：目的回合（主动找主人）走轻量 prompt——按设计只带「群规」摘要、不含完整规则核心/底色块/主题目录。
   // 不能拿这些块去和目的回合 prompt 比对，否则会误报静默截断；轻量回合只比它在设计上该有的块。
@@ -295,25 +576,37 @@ function auditKey(key) {
 
   // 1) 人格卡（唤醒路径 personaCardLine 无上限）
   const personaFile = activePersonaFile();
-  checkBlock({ key, block: '人格卡', sourceFile: personaFile, sourceText: readText(personaFile), prompt, promptAt: wake.at });
+  checkBlock({ key, block: '人格卡', sourceFile: personaFile, sourceText: readText(personaFile), prompt, promptAt: wake.at, wake });
 
   // 2) 规则核心（唤醒路径 rulesCoreLine 无上限，只 >9000 告警）
   const rulesFile = rulesCoreFile();
+  const originalRules = readText(rulesFile).trim();
+  const meta = readJson(path.join(STATE_DIR, 'rules-meta.json'), {});
+  const activeRules = readRuleView(originalRules, meta?.rules, cfg.ownerQQ ? 'private:' + cfg.ownerQQ : '', STATE_DIR, UNSAFE_RULE_RE).body;
+  if (activeRules !== originalRules) info('规则核验', key, '保留原件，技术失败的自动项单列为待核');
   if (isPurposeRound) info('规则核心', key, '目的回合按设计使用轻量群规，不含完整规则核心，跳过整块比对');
-  else checkBlock({ key, block: '规则核心', sourceFile: rulesFile, sourceText: readText(rulesFile), prompt, promptAt: wake.at });
+  else if (activeRules !== originalRules && prompt.includes(originalRules)) {
+    if (wake.at < mtimeOf(path.join(ROOT, 'src', 'bridge.js'))) {
+      warn('规则核心', key, '发现旧规则全文，唤醒早于当前桥接文件，不能确认待核项已排除');
+    } else truncated('规则核心', key, '本轮仍收到含待核自动项的旧规则全文');
+  }
+  else checkBlock({ key, block: '规则核心', sourceFile: rulesFile, sourceText: activeRules, prompt, promptAt: wake.at, wake });
 
-  // 3) 记忆卡（群 → qq-group 版；私聊 → qq 版）
+  // 3) 记忆卡：2026-12-15 记忆通用化后群/私聊都读统一 promptQq（回顾裁 12）；
+  //    重启前线上仍是旧版（群读 group 版/裁 8），按唤醒 prompt 的 header 识别，避免过渡期误报。
   const memDir = activeMemoryPaths().dir;
   const memPaths = resolveMemoryCardPaths(memDir);
   const isGroup = key.startsWith('group:');
-  const memFile = isGroup && fs.existsSync(memPaths.promptQqGroup) ? memPaths.promptQqGroup : memPaths.promptQq;
-  checkBlock({ key, block: `记忆卡${isGroup ? '(群版)' : '(私聊版)'}`, sourceFile: memFile, sourceText: isGroup ? trimRecapForPrompt(readText(memFile), 8) : readText(memFile), prompt, promptAt: wake.at });
+  const unifiedWake = /记忆通用：/.test(String(prompt || ''));
+  const memFile = unifiedWake ? memPaths.promptQq : (isGroup && fs.existsSync(memPaths.promptQqGroup) ? memPaths.promptQqGroup : memPaths.promptQq);
+  const memSource = unifiedWake ? trimRecapForPrompt(readText(memFile), 12) : (isGroup ? trimRecapForPrompt(readText(memFile), 8) : readText(memFile));
+  checkBlock({ key, block: unifiedWake ? '记忆卡(统一)' : `记忆卡${isGroup ? '(群版)' : '(私聊版)'}`, sourceFile: memFile, sourceText: memSource, prompt, promptAt: wake.at, wake });
 
   // 4) B站记忆 brief（受 biliBridge.memory.enabled 控制）
   const charDir = path.dirname(memDir);
   const biliFile = path.join(charDir, 'bili', 'bili-memory-brief.md');
   const biliOn = Boolean(cfg?.biliBridge?.enabled) && cfg?.biliBridge?.memory?.enabled !== false;
-  if (biliOn) checkBlock({ key, block: 'B站记忆brief', sourceFile: biliFile, sourceText: readText(biliFile), prompt, promptAt: wake.at });
+  if (biliOn) checkBlock({ key, block: 'B站记忆brief', sourceFile: biliFile, sourceText: readText(biliFile), prompt, promptAt: wake.at, wake });
 
   // 5) 底色块（bridge.js: personaMoralBlock 里 text.slice(0,1200)，无截断标记）
   // 2026-12-15：人格卡已含三·七+十五时，桥接按设计不再重复注底色块（去重 ~500 字 + 防旧三·八回流）；
@@ -325,22 +618,21 @@ function auditKey(key) {
   else if (moralCoveredByPersona) info('底色块', key, '人格卡已含三·七+十五：底色块按设计不重复注入，跳过比对');
   else if (moralSrc) {
     checkBlock({
-      key, block: '底色块', sourceText: moralSrc, sourceFile: moralSourceFile(), prompt, promptAt: wake.at,
+      key, block: '底色块', sourceText: moralSrc, sourceFile: moralSourceFile(), prompt, promptAt: wake.at, wake,
       expectLimit: DEFAULTS.moralMaxChars, limitFrom: 'bridge.js personaMoralBlock slice(0,1200)', cutMarker: false,
     });
   }
 
-  // 6) 主题目录（readTopicIndex(dir, 1100, {view})；2026-11-08 群聊分视图后，
-  //    群聊注入的是 _index-group.md，不能再拿私聊 _index.md 当源比对，否则会误报「整块找不到」。）
-  const topicView = isGroup ? 'group' : 'private';
+  // 6) 主题目录：统一后群/私聊都用 _index.md（view=all）；重启前旧版群仍用 _index-group.md，按 header 兼容。
+  const topicView = unifiedWake ? 'all' : (isGroup ? 'group' : 'private');
   const topicIndexFile = path.join(memDir, 'topics', topicView === 'group' ? '_index-group.md' : '_index.md');
   const topicIndex = String(readTopicIndex(memDir, DEFAULTS.topicIndexMaxChars, { view: topicView }) || '').trim();
   if (isPurposeRound) info('主题目录', key, '目的回合按设计不含主题目录，跳过');
   else if (topicIndex) {
     checkBlock({
-      key, block: '主题目录', sourceText: topicIndex, prompt, promptAt: wake.at,
+      key, block: '主题目录', sourceText: topicIndex, prompt, promptAt: wake.at, wake,
       sourceFile: topicIndexFile, // 目录文件被重建过就不能拿旧 prompt 判截
-      expectLimit: DEFAULTS.topicIndexMaxChars, limitFrom: 'bridge.js readTopicIndex(dir,1100,{view})', cutMarker: topicIndex.endsWith('…'),
+      expectLimit: DEFAULTS.topicIndexMaxChars, limitFrom: `bridge.js readTopicIndex(dir,1100,{view:${topicView}})`, cutMarker: topicIndex.endsWith('…'),
     });
   }
 
@@ -382,7 +674,7 @@ function auditKey(key) {
   const alignFile = path.join(STATE_DIR, 'alignment-brief.md');
   const alignText = readText(alignFile).trim();
   if (alignText && isGroup) {
-    checkBlock({ key, block: '身份对齐', sourceFile: alignFile, sourceText: alignText, prompt, promptAt: wake.at });
+    checkBlock({ key, block: '身份对齐', sourceFile: alignFile, sourceText: alignText, prompt, promptAt: wake.at, wake });
   } else if (!alignText && isGroup) {
     info('身份对齐', key, 'alignment-brief.md 为空，当前不注入（正常）');
   }
@@ -424,7 +716,7 @@ function auditKey(key) {
     ['人格卡(hint)', personaFile, '人格卡'],
     ['规则核心(hint)', rulesFile, '规则核心'],
   ]) {
-    const src = readText(file).trim();
+    const src = file === rulesFile ? activeRules : readText(file).trim();
     if (!src) continue;
     if (src.length > cap) {
       warn(block, key, `${label}源 ${src.length} > roleInjectMaxChars ${cap}：qq_get_prompt/一代视角会被静默截到 ${cap}（唤醒 prompt 不受影响）`);
@@ -621,16 +913,19 @@ function main() {
   }
 
   if (!ARGS.includes('--no-sample-state')) checkSampleJitter();
-  const hard = results.filter((r) => r.hard && !r.ok);
+  const trunc = results.filter((r) => r.level === 'truncated');
+  const unknownRes = results.filter((r) => r.level === 'unknown');
+  const hard = [...trunc, ...unknownRes];
   const warns = results.filter((r) => r.level === 'warn');
   const infos = results.filter((r) => r.level === 'info');
   const oks = results.filter((r) => r.level === 'ok');
-  const noPrompt = !results.some((r) => r.block === '规则核心' && (r.level === 'ok' || r.hard));
+  const noPrompt = auditedWakes === 0;
 
   if (OPT.json) {
     console.log(JSON.stringify({
       at: new Date().toISOString(), character: readCurrentCharacter(), results,
-      truncated: hard.map((r) => ({ key: r.key, block: r.block, detail: r.detail })),
+      truncated: trunc.map((r) => ({ key: r.key, block: r.block, detail: r.detail })),
+      unknown: unknownRes.map((r) => ({ key: r.key, block: r.block, detail: r.detail })),
       warnings: warns.map((r) => ({ key: r.key, block: r.block, detail: r.detail })),
     }, null, 2));
     process.exitCode = hard.length ? 1 : 0;
@@ -648,12 +943,13 @@ function main() {
   if (noPrompt) {
     console.log('SKIP: 没找到近期的真实唤醒 prompt（会话刚换过代或还没醒过），本次无法比对');
   } else if (!hard.length) {
-    console.log('TRUNCATED: 无（所有常驻注入块在真实 prompt 里都完整）');
+    console.log('TRUNCATED: 无（本次未发现静默截断）');
   }
-  for (const r of hard) console.log(`TRUNCATED: ${r.block} [${r.key}] ${r.detail}`);
+  for (const r of trunc) console.log(`TRUNCATED: ${r.block} [${r.key}] ${r.detail}`);
+  for (const r of unknownRes) console.log(`UNKNOWN: ${r.block} [${r.key}] ${r.detail}`);
   for (const r of warns) console.log(`WARN: ${r.block} [${r.key}] ${r.detail}`);
   if (OPT.verbose) for (const r of infos) console.log(`INFO: ${r.block} [${r.key}] ${r.detail}`);
-  console.log(`\n结论：静默截断 ${hard.length} 处；当前状态下的设计内裁剪 ${warns.length} 条；稳态说明 ${infos.length} 条${OPT.verbose ? '' : '（--verbose 查看）'}。`);
+  console.log(`\n结论：静默截断 ${trunc.length} 处；未知/待证 ${unknownRes.length} 处；当前状态下的设计内裁剪 ${warns.length} 条；稳态说明 ${infos.length} 条${OPT.verbose ? '' : '（--verbose 查看）'}。`);
   process.exitCode = hard.length ? 1 : 0;
 }
 

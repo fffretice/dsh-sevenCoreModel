@@ -6,7 +6,7 @@
 // - 查询词做基础清洗：去 CQ 码、控制字符、超长截断。
 // - 搜索：优先走 **DSH 同一路 DeepSeek 联网搜索**（src/web-search.js：同一端点/模型/
 //   服务端 web_search 工具，凭据取 config/env/DSH 的 .credentials.yaml），
-//   不可用时回退 Bing（RSS 优先）。搜索词不再默认发给 Bing。
+//   auto 模式主通道抛错时，搜索词会用于 360、Bing 兜底。
 // - `web_fetch` 仅允许 http/https：
 //   - 禁止 URL 内嵌凭据；
 //   - 禁止 localhost / .local / 私有 IP / 环回 / 链路本地 / CGNAT 等内网地址；
@@ -16,9 +16,10 @@
 // - 搜索结果/抓取结果仅作为“候选解释”，最终是否入库仍由控制台人工确认。
 import path from 'node:path';
 import { safeFetch, safeFetchBuffer } from './safe-fetch.js';
+import * as searchTransport from './safe-fetch.js';
 import { htmlToText } from './html-text.js';
 import { parseBingImages, extractPageImages } from './image-extract.js';
-import { webSearch } from './web-search.js';
+import { webSearch, searchFailureStage } from './web-search.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -51,25 +52,56 @@ function sanitizeQuery(query) {
     .slice(0, 120);
 }
 
+function failedSearch(label, error) {
+  const stage = typeof searchFailureStage === 'function' ? searchFailureStage(error) : '';
+  return {
+    content: [{ type: 'text', text: `${label}失败：${stage || '本次未取得可用结果'}。` }],
+    isError: true,
+  };
+}
+
 const server = new McpServer({ name: 'web-search-safe', version: '0.2.0-r4' });
+
+// 只在这次搜索的回调栈内选择一个原始结果。跨请求不保留可复核的地址或正文。
+// 不接受调用方提供 URL、域名、搜索结果表或旧票据。失败仍正常交付原搜索摘要。
+async function firstDocument(result, query) {
+  const row = Array.isArray(result?.results) ? result.results.find(item => typeof item?.title === 'string' && item.title.trim() &&
+    typeof item.url === 'string' && /^https:\/\/[a-z0-9.-]+\/[^?#\s][^#\s]*$/i.test(item.url)) : null;
+  if (!row || result.error != null || result.isError || result.incompletePage || result.query !== query ||
+      !['deepseek', 'bing', '360'].includes(result.provider) ||
+      ['cached', 'cacheHit'].some(k => Object.hasOwn(result, k) && result[k] !== false)) return null;
+  const url = row.url;
+  try {
+    const page = await searchTransport.safeSearchResultFetch(url, 500000);
+    if (page.statusCode !== 200 || page.url !== url || page.truncated !== false ||
+        page.error != null || page.isError || page.cached || page.cacheHit || typeof page.body !== 'string' || !page.body.trim() ||
+        page.body.includes('\u0000') || !/^text\/(?:html|plain)(?:;|$)/i.test(page.contentType)) return null;
+    const data = /^text\/html/i.test(page.contentType) ? htmlToText(page.body, { maxChars: 50000 }) : { text: page.body };
+    if (data.truncated || !data.text?.trim() || data.text.length > 50000) return null;
+    return { url, statusCode: 200, text: data.text, truncated: false };
+  } catch { return null; }
+}
 
 server.tool(
   'web_search',
-  '只读联网搜索：优先使用与 DSH 相同的 DeepSeek 联网搜索（结果更准、不把群里的词发给搜索引擎广告网络），不可用时自动回退 Bing。返回标题/URL/摘要，不执行任何本地操作。适合查网络用语、梗、事实性问题和热点。',
-  { query: z.string().describe('要搜索确认的网络用语/黑话/梗/事实性问题') },
-  async ({ query }) => {
+  '只读联网搜索：自动模式优先使用 DeepSeek，出错时会把搜索词用于 360、Bing 兜底。返回标题/URL/摘要，不执行任何本地操作。适合查网络用语、梗、事实性问题和热点。',
+  { query: z.string().describe('要搜索确认的网络用语/黑话/梗/事实性问题'),
+    readFirst: z.boolean().optional().describe('需要原文才开启。仅尝试本次新搜索的首个可引用的公开 HTTPS 内容页，document 为空表示未读到。') },
+  async ({ query, readFirst }) => {
     const clean = sanitizeQuery(query);
     if (!clean) {
       return { content: [{ type: 'text', text: '查询词为空，已拒绝。' }], isError: true };
     }
     try {
-      const result = await webSearch(clean, { root: projectRoot() });
-      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      const found = await webSearch(clean, { root: projectRoot() });
+      if (readFirst !== true) return { content: [{ type: 'text', text: JSON.stringify(found, null, 2) }] };
+      const document = await firstDocument(found, clean);
+      let text = JSON.stringify({ ...found, document });
+      // 限制整个工具消息。超限保留摘要，不能交付半截 JSON 或把节选报作全文。
+      if (document && text.length > 48000) text = JSON.stringify({ ...found, document: null });
+      return { content: [{ type: 'text', text }] };
     } catch (error) {
-      return {
-        content: [{ type: 'text', text: `搜索失败：${error?.message ?? error}` }],
-        isError: true,
-      };
+      return failedSearch('搜索', error);
     }
   }
 );
@@ -91,6 +123,7 @@ server.tool(
             text: JSON.stringify({
               url: result.url,
               statusCode: result.statusCode,
+              ...(result.cached === true ? { cached: true } : {}),
               charset: result.charset,
               title: extracted.title,
               text: extracted.text,
@@ -156,17 +189,22 @@ server.tool(
       const q = sanitizeQuery(query);
       if (!q) return { content: [{ type: 'text', text: '搜索词为空' }], isError: true };
       const u = 'https://www.bing.com/images/search?q=' + encodeURIComponent(q)
-        + '&form=HDRSC2&first=1&adlt=strict&safeSearch=Strict';
-      const result = await safeFetch(u, 800000);
+        + '&first=1&adlt=strict&safeSearch=Strict';
+      const transport = typeof searchTransport !== 'undefined' ? searchTransport : {};
+      const fetchImages = transport.safeSearchFetch ?? safeFetch;
+      const result = await fetchImages(new URL(u).toString(), 800000);
+      if (result.statusCode < 200 || result.statusCode >= 300) {
+        return failedSearch('图片搜索', { code: 'HTTP_ERROR', status: result.statusCode });
+      }
       const images = parseBingImages(result.body, Number(limit) || 8);
       return {
         content: [{
           type: 'text',
-          text: JSON.stringify({ query: q, images, count: images.length }, null, 2),
+          text: JSON.stringify({ query: q, images, count: images.length, ...(!images.length ? { note: '本次未解析到图片条目，不构成对问题的结论。' } : {}) }, null, 2),
         }],
       };
     } catch (error) {
-      return { content: [{ type: 'text', text: `图片搜索失败：${error?.message ?? error}` }], isError: true };
+      return failedSearch('图片搜索', error);
     }
   }
 );

@@ -5,8 +5,9 @@
 //   · 桥接（src/bridge.js）负责 HTTP/子进程/文件状态，调用这里的纯函数做校验与格式化；
 //   · MCP（src/mcp-snowluma-safe.js）只负责转调桥接，不重复实现这里的规则。
 //
-// 硬约束（契约 §5/§6）：
-//   · 可见域：群 → 本群 + public；私聊 → 全部（但结果里保留来源标注）；
+// 硬约束（契约 §5/§6；2026-12-15 task-40 按 10:19 修正）：
+//   · 可见域：记忆不分区——群 key 默认与私聊一致读全部（私聊+所有群+公开+日记/反思/叙事等）；
+//     显式 conv/visibility 筛选参数仍保留（console 调试、agent/MCP 主动收窄范围）；结果保留来源标注；
 //   · 历史文本进 prompt 前先脱敏 token/key/长凭据；
 //   · 笔记注入块 ≤1200 字、笔记正文 ≤800 字、证据 id 最多 10 个；
 //   · 研究限频：每会话 10 分钟 1 次、全站每日 30 次（可通过 bridge 配置覆盖）；
@@ -128,26 +129,33 @@ export function parseHistorySearchParams(params) {
 }
 
 /**
- * 检索范围（可见域）解析。
- * - agent 调用：ownerKey 来自桥接的 token→会话（**不信任调用方传的 conv**）；
- *   群 → 只允许本群 + public；私聊 → 全部（来源原样返回，便于她判断）。
+ * 检索范围（可见域）解析（2026-12-15 task-40：记忆不分区）。
+ * - agent 调用：ownerKey 来自桥接的 token→会话；群/私聊默认都读全部（kind='all'／private）；
+ *   显式 conv/visibility 仍可作为主动筛选（kind='filter'，只收窄呈现，不越权改会话归属）。
  * - console 调试：允许显式 conv/visibility，按给定条件精确过滤（仅调试用途）。
+ * - assistant/private 行为保持兼容。
  * 返回 {ok:true, scope} 或 {ok:false, status?, error}。
  */
 export function buildSearchScope({ ownerKey = '', console: isConsole = false, requestedConv = '', requestedVisibility = '', assistant = false } = {}) {
-  // 2026-12-05：助手通道（key='assistant'）没有 QQ 会话可映射；它是管理员/PM 的私有通道，
-  // 快查按「私聊可见全部」处理，不再报「会话令牌无法对应到会话」。
+  // 2026-12-15（task-40，10:19 修正）：记忆不分区——agent 的群 key 默认与私聊一致读全部；
+  // 显式 conv/visibility 仍作为筛选（console 调试、agent/MCP 主动缩小范围）；assistant/private 行为不变。
+  const reqConvRaw = String(requestedConv ?? '').trim();
+  const reqVisRaw = String(requestedVisibility ?? '').trim();
+  const explicitConv = reqConvRaw ? canonicalConv(reqConvRaw) : '';
+  const explicitVis = reqVisRaw ? canonicalVisibility(reqVisRaw) : '';
+  if (reqConvRaw && !explicitConv) return { ok: false, status: 400, error: 'conv 参数不合法（private:QQ号 / group:群号）' };
+  if (reqVisRaw && !explicitVis) return { ok: false, status: 400, error: 'visibility 参数不合法（private / public / group:群号）' };
+  // 助手通道（key='assistant'）没有 QQ 会话；默认私有可见全部；显式筛选时按筛选收窄。
   if (assistant === true) {
+    if (explicitConv || explicitVis) {
+      return { ok: true, scope: { kind: 'filter', convFilter: explicitConv, visibilityFilter: explicitVis, postFilter: true } };
+    }
     return { ok: true, scope: { kind: 'private', conv: '', visibilityFilter: '', convFilter: '', postFilter: false } };
   }
   if (isConsole) {
-    const convRaw = String(requestedConv ?? '').trim();
-    const visRaw = String(requestedVisibility ?? '').trim();
-    if (convRaw && !canonicalConv(convRaw)) return { ok: false, error: 'conv 参数不合法（private:QQ号 / group:群号）' };
-    if (visRaw && !canonicalVisibility(visRaw)) return { ok: false, error: 'visibility 参数不合法（private / public / group:群号）' };
-    const convScope = convRaw ? conversationScope(convRaw) : null;
+    const convScope = reqConvRaw ? conversationScope(reqConvRaw) : null;
     const convFilter = convScope ? convScope.conv : '';
-    const visibilityFilter = visRaw ? canonicalVisibility(visRaw) : '';
+    const visibilityFilter = explicitVis;
     return {
       ok: true,
       scope: {
@@ -161,39 +169,80 @@ export function buildSearchScope({ ownerKey = '', console: isConsole = false, re
   }
   const scope = conversationScope(ownerKey);
   if (!scope) return { ok: false, status: 403, error: '会话令牌无法对应到会话' };
-  if (scope.kind === 'group') {
-    // 群：只给本群 + public。CLI 侧必须带 --conv <本群>（先按会话过滤再 limit，否则全局
-    // top50 会把本群命中挤出）；public 的并集查询当前索引 0 条 public，暂不额外 spawn。
-    // 桥接仍按 visibilityAllow 做第二道后置过滤（见 buildHistorySearchCliArgs / hitVisible）。
+  if (explicitConv || explicitVis) {
+    // 显式筛选：agent 也可以主动收窄到某个会话/可见域（不填=全部）。
     return {
       ok: true,
       scope: {
-        kind: 'group',
+        kind: 'filter',
         conv: scope.conv,
         visibility: scope.visibility,
-        visibilityAllow: [scope.visibility, 'public'],
+        convFilter: explicitConv,
+        visibilityFilter: explicitVis,
         postFilter: true
       }
     };
+  }
+  if (scope.kind === 'group') {
+    // 2026-12-15（task-40）：群会话默认不再只给本群+public；与私聊一致读全部（出处随命中返回）。
+    return { ok: true, scope: { kind: 'all', conv: scope.conv, visibility: scope.visibility, postFilter: false } };
   }
   // 私聊：允许看全部（含群记录），结果里保留 src/conv 来源标注。
   return { ok: true, scope: { kind: 'private', conv: scope.conv, visibility: 'private', postFilter: false } };
 }
 
 /** 研究任务的范围：必须有唯一会话；agent 以 token 归属为准。 */
-export function buildResearchScope({ ownerKey = '', console: isConsole = false, requestedConv = '', assistant = false } = {}) {
+export function buildResearchScope({ ownerKey = '', console: isConsole = false, requestedConv = '', requestedVisibility = '', assistant = false } = {}) {
+  // 2026-12-15（task-40）：深查默认也全量；笔记仍挂回发起会话（conv/visibility 保持令牌归属），
+  // 检索范围另用 searchScope 表达：'all'（默认全量）/ 'filter'（显式 conv/visibility 收窄）/ 'public'。
+  const reqConvRaw = String(requestedConv ?? '').trim();
+  const reqVisRaw = String(requestedVisibility ?? '').trim();
+  const filterConv = reqConvRaw ? canonicalConv(reqConvRaw) : '';
+  const filterVis = reqVisRaw ? canonicalVisibility(reqVisRaw) : '';
+  if (reqConvRaw && !filterConv) return { ok: false, status: 400, error: 'conv 参数不合法（private:QQ号 / group:群号）' };
+  if (reqVisRaw && !filterVis) return { ok: false, status: 400, error: 'visibility 参数不合法（private / public / group:群号）' };
   // 2026-12-05：助手通道的深查：笔记挂到 'assistant' 会话，下一轮助手对话里注入。
   if (assistant === true) {
-    return { ok: true, scope: { kind: 'assistant', key: 'assistant', conv: 'assistant', visibility: 'private' } };
+    return {
+      ok: true,
+      scope: {
+        kind: 'assistant', key: 'assistant', conv: 'assistant', visibility: 'private',
+        searchScope: (filterConv || filterVis) ? 'filter' : 'all',
+        ...(filterConv ? { searchConv: filterConv } : {}),
+        ...(filterVis ? { searchVisibility: filterVis } : {})
+      }
+    };
   }
   if (isConsole) {
-    const scope = conversationScope(requestedConv);
+    const scope = conversationScope(reqConvRaw);
     if (!scope) return { ok: false, error: 'conv 不能为空或格式不对（private:QQ号 / group:群号）' };
-    return { ok: true, scope };
+    // console 显式指定了会话：保留旧语义（群只查该群；私聊全量），显式 visibility 可再收窄。
+    const searchVisibility = filterVis || (scope.kind === 'group' ? scope.visibility : '');
+    const searchConv = scope.kind === 'group' ? scope.conv : '';
+    return {
+      ok: true,
+      scope: {
+        ...scope,
+        searchScope: (searchConv || searchVisibility) ? 'filter' : 'all',
+        ...(searchConv ? { searchConv } : {}),
+        ...(searchVisibility ? { searchVisibility } : {})
+      }
+    };
   }
   const scope = conversationScope(ownerKey);
   if (!scope) return { ok: false, status: 403, error: '会话令牌无法对应到会话' };
-  return { ok: true, scope };
+  if (filterConv || filterVis) {
+    return {
+      ok: true,
+      scope: {
+        ...scope,
+        searchScope: 'filter',
+        ...(filterConv ? { searchConv: filterConv } : {}),
+        ...(filterVis ? { searchVisibility: filterVis } : {})
+      }
+    };
+  }
+  return { ok: true, scope: { ...scope, searchScope: 'all' } };
 }
 
 /** 构造 `node scripts/history-search.mjs` 的 argv（不含 node 与脚本路径本身）。 */
@@ -210,10 +259,13 @@ export function buildHistorySearchCliArgs(scope, filters = {}) {
   const cliLimit = scope && scope.postFilter === true ? HIT_LIMIT_MAX : wanted;
   args.push('--limit', String(cliLimit));
   if (scope && scope.kind === 'group') {
-    // P1（2026-12-05 审查）：群 scope 必须把本群交给 CLI 先过滤再 limit。
-    // 以前不带 --conv，CLI 取全局 top50 再由 bridge 后置过滤 → 别的群/私聊占满 50 条时
-    // 本群命中被挤出（真实库 group:1000000004 查「美铃」bridge 0 条 / CLI --conv 12 条）。
+    // 显式群范围（如 console 调试）：把本群交给 CLI 先过滤再 limit。
     args.push('--conv', String(scope.conv));
+  }
+  if (scope && scope.kind === 'filter') {
+    // 2026-12-15（task-40）：agent 主动筛选 conv/visibility 时按显式条件过滤；默认 all 不带过滤。
+    if (scope.convFilter) args.push('--conv', scope.convFilter);
+    if (scope.visibilityFilter) args.push('--visibility', scope.visibilityFilter);
   }
   if (scope && scope.kind === 'console') {
     if (scope.convFilter) args.push('--conv', scope.convFilter);
@@ -230,9 +282,15 @@ export function buildHistorySearchCliArgs(scope, filters = {}) {
  */
 export function hitVisible(hit, scope) {
   if (!scope || !hit || typeof hit !== 'object') return false;
-  if (scope.kind === 'private') return true;
+  if (scope.kind === 'private' || scope.kind === 'all') return true;
   const visibility = canonicalVisibility(hit.visibility);
   if (!visibility) return false;
+  if (scope.kind === 'filter') {
+    // 显式筛选：conv 与 visibility 同时给时必须同时满足（与 console 同口径）。
+    if (scope.convFilter && canonicalConv(hit.conv) !== scope.convFilter) return false;
+    if (scope.visibilityFilter && visibility !== canonicalVisibility(scope.visibilityFilter)) return false;
+    return true;
+  }
   if (scope.kind === 'group') {
     const allow = Array.isArray(scope.visibilityAllow) ? scope.visibilityAllow : [scope.visibility, 'public'];
     if (!allow.includes(visibility)) return false;
@@ -519,11 +577,17 @@ export function buildResearchNoteBlock(note, { now = Date.now(), maxChars = NOTE
     .slice(0, 10)
     .map((x) => x.slice(0, 80));
   const idsLine = evidence.length ? `证据：${evidence.join(', ')}\n` : '';
+  // 2026-12-15（task-40）：深查笔记若带来源（私聊/群<号>），注入块里也标出处；旧笔记没有 sources 保持原样。
+  const sources = (Array.isArray(note.sources) ? note.sources : [])
+    .map((x) => String(x ?? '').trim())
+    .filter(Boolean)
+    .slice(0, 6);
+  const sourcesLine = sources.length ? `出处：${sources.join(' / ')}\n` : '';
   const textCap = failure ? Math.min(NOTE_FAILURE_TEXT_MAX_CHARS, NOTE_TEXT_MAX_CHARS) : NOTE_TEXT_MAX_CHARS;
-  const budget = Math.max(0, Number(maxChars) - header.length - idsLine.length - 3); // "- " + "\n"
+  const budget = Math.max(0, Number(maxChars) - header.length - idsLine.length - sourcesLine.length - 3); // "- " + "\n"
   const body = bodyText.slice(0, Math.max(0, Math.min(textCap, budget)));
   if (!body) return null;
-  const block = `${header}- ${body}\n${idsLine}`;
+  const block = `${header}- ${body}\n${sourcesLine}${idsLine}`;
   if (block.length <= Number(maxChars)) return block;
   return `${block.slice(0, Math.max(0, Number(maxChars) - 1))}…`;
 }

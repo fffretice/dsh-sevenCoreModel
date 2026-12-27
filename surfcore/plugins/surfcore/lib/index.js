@@ -1062,7 +1062,7 @@ export function apply(ctx) {
       return;
     }
     if (action === 'notify-test') {
-      const result = await notifyOwnerIfNeeded({ callBridge, config });
+      const result = await notifyOwnerIfNeeded({ callBridge, config, manual: true });
       json(res, 200, result);
       return;
     }

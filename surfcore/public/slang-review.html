@@ -56,7 +56,10 @@ const TAG = { confirmed:['t-use','会用'], understand:['t-und','仅理解'], re
 async function load() {
   const r = await api('/api/slang/review').then(x=>x.json());
   if (!r.ok) { $('meta').textContent = '读取失败：' + (r.error||''); return; }
-  all = r.entries || [];
+  // 旧条目以字符串记录用法。统计对象不属于可搜索的语境文字。
+  all = (r.entries || []).map(e => ({
+    ...e, usage: typeof e.usage === 'string' && e.usage.trim() !== '[object Object]' ? e.usage : ''
+  }));
   render();
 }
 function render() {

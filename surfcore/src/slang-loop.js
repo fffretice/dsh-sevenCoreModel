@@ -6,6 +6,9 @@
 //   3) 使用回收：她发出文本命中 → usage；有人引用/复用 → landed；周度按 recency/usage/landed 调权，21 天未用降 understand
 // 所有函数纯函数、不读盘、不写盘；bridge 接线等下个桥接窗口。
 
+import { createHash } from 'node:crypto';
+import { selectResearchEvidence } from './slang-learner.js';
+
 export const SLANG_LOOP_DEFAULTS = {
   review: {
     perDayPrivate: 1,
@@ -140,7 +143,8 @@ export function selectReviewCandidate(entries, {
     const review = e.review && typeof e.review === 'object' ? e.review : {};
     const deferredUntil = Number(review.deferredUntil || 0);
     if (deferredUntil && deferredUntil > now) continue;
-    const lastShown = Math.max(Number(review.lastShownAt || 0), Number(e.suggestedAt || 0), Number(lastShownAt) || 0);
+    // S234：同词冷却只看当前词自己的展示/建议时间；全局 lastShownAt 可能来自另一词，绝不能用它挡当前词。
+    const lastShown = Math.max(Number(review.lastShownAt || 0), Number(e.suggestedAt || 0));
     if (lastShown && now - lastShown < c.review.sameTermCooldownMs) continue; // 同词 14 天冷却
     if (e.rejectedAt && now - Number(e.rejectedAt) < c.review.rejectedCooldownMs) continue;
     const quality = inferQuality(e);
@@ -201,6 +205,276 @@ export function mentionsTerm(text, term) {
 }
 
 /** 机制 2：注入选择器——只带最近消息里出现过的词；use ≤6/understand ≤3/≤1200 字；scope/risk/quality 过滤。 */
+function citedLink(value) {
+  if (typeof value !== 'string') return false;
+  try {
+    const u = new URL(value.trim());
+    const host = u.hostname.replace(/\.$/, '');
+    if (u.protocol !== 'https:' || u.username || u.password || u.port) return false;
+    if (!/^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}$/i.test(host)) return false;
+    if (/\.(?:home|lan|internal|local|localhost|invalid|test|example|onion|arpa)$/i.test(host)) return false;
+    return u.pathname.length > 1;
+  } catch { return false; }
+}
+
+/** 参考行里的词/释义不能夹带链接、@、CQ 码、群/私聊标识或长数字串。 */
+function referenceTextOK(text) {
+  return typeof text === 'string' && text.trim() !== '' && text.isWellFormed()
+    && !/[\p{Cc}\p{Cf}【】<>@]|\d{5,}|(?:[a-z0-9-]+\.)+[a-z]{2,}(?:\b|\/)|(?:https?:|www\.|\[CQ:|\b(?:group|private|sp|ev)[_:])/iu.test(text.normalize('NFKC'));
+}
+
+/** 研究目标提交后有没有被手改/改状态；手改过的条目不允许旧回执覆盖或引用。 */
+export function slangResearchTargetIntact(target, current) {
+  if (!target || !current || typeof target !== 'object' || typeof current !== 'object') return false;
+  // S208 #1 / S216 合法补义：candidate 新研究，confirmed/understand 补义；状态必须原样不变（不升不降）。
+  if (!target.id || current.id !== target.id || current.createdAt !== target.createdAt
+      || current.content !== target.content || !['candidate','confirmed','understand'].includes(target.status)
+      || current.status !== target.status) return false;
+  return target.meaning === current.meaning
+    && target.example === current.example
+    && target.risk === current.risk
+    && JSON.stringify(target.sources ?? []) === JSON.stringify(current.sources ?? [])
+    && (target.origin ?? '') === (current.origin ?? '')
+    && (target.originKey ?? '') === (current.originKey ?? '')
+    && (target.scope ?? 'global') === (current.scope ?? 'global')
+    && JSON.stringify(target.groupKeys ?? []) === JSON.stringify(current.groupKeys ?? [])
+    && (target.researchState ?? 'none') === (current.researchState ?? 'none')
+    && (target.quality ?? '') === (current.quality ?? '');
+}
+
+/**
+ * 把同回合 web_search 调用整理成「词 → 返回网址」。
+ * 只有工具结果真实返回、查询词确实提到该词（中文包含 / ASCII 词边界）才算数。
+ */
+export function slangResearchReturned(targets, calls) {
+  const out = new Map();
+  const list = Array.isArray(targets) ? targets : [];
+  if (!Array.isArray(calls)) return out;
+  for (const target of list) {
+    const term = termOf(target);
+    if (term) out.set(target.content, new Set());
+  }
+  for (const call of calls) {
+    // S218：invalid/冲突/失败/空返回不得再当 ok。
+    if (!call || call.ok !== true || call.invalid === true || call.failed === true) continue;
+    if (!Array.isArray(call.urls) || !call.urls.length || typeof call.query !== 'string' || !call.query.trim()) continue;
+    // S219：有效查询必须来自实际结果块（effectiveQuery）；原提交 input 与有效查询都要唯一归到同一目标。
+    // 缺实际 query（如旧式/未知形状）→ 信息不足，不签；不能拿原 input 冒充实际 query。
+    if (typeof call.effectiveQuery !== 'string' || !call.effectiveQuery.trim()) continue;
+    const inputQ = call.query.trim(); const effectiveQ = call.effectiveQuery.trim();
+    const matchInput = []; const matchEffective = [];
+    for (const target of list) {
+      const term = termOf(target);
+      if (!term) continue;
+      if (mentionsTerm(inputQ, term)) matchInput.push({ target, term });
+      if (mentionsTerm(effectiveQ, term)) matchEffective.push({ target, term });
+    }
+    // 原提交/实际查询各自唯一，且归同一目标；同查询两词或前后不一致均不签。
+    if (matchInput.length !== 1 || matchEffective.length !== 1) continue;
+    if (matchInput[0].target.id !== matchEffective[0].target.id) continue;
+    const { target } = matchInput[0];
+    const urls = out.get(target.content);
+    if (!urls) continue;
+    for (const url of call.urls) if (citedLink(url)) urls.add(url.trim());
+  }
+  for (const [content, urls] of [...out]) if (!urls.size) out.delete(content);
+  return out;
+}
+
+/**
+ * 同轮回执：只有「研究输出与当前条目一致、引用的网址来自同回合真实 web_search 返回、
+ * 研究时看到的两条证据没被改写」才签发。返回临时回执，不写词库、不代替认词。
+ */
+export function buildSlangResearchReceipt(target, current, output, returned, { submittedAt, at } = {}) {
+  if (!target || !current || !Array.isArray(output) || !(returned instanceof Map)) return null;
+  if (!target.id || current.id !== target.id || current.createdAt !== target.createdAt
+      || current.content !== target.content || !['candidate','confirmed','understand'].includes(target.status)
+      || current.status !== target.status) return null;
+  const matches = output.filter((r) => r?.content === target.content);
+  if (matches.length !== 1) return null;
+  const r = matches[0];
+  if (r.confirmed !== true || typeof r.meaning !== 'string' || !r.meaning.trim() || !Array.isArray(r.sources)) return null;
+  if (current.meaning !== r.meaning || JSON.stringify(current.sources ?? []) !== JSON.stringify(r.sources)) return null;
+  const urls = returned.get(r.content);
+  if (!(urls instanceof Set)) return null;
+  // S208 #1：逐网址核同回合真实返回；不能一真带多假——输出里列出的每个来源都必须在同回合返回集合内。
+  if (!r.sources.length || r.sources.some((s) => typeof s !== 'string' || !citedLink(s) || !urls.has(s.trim()))) return null;
+  const url = r.sources[0];
+  if (!Number.isSafeInteger(at) || at <= 0 || !Number.isSafeInteger(submittedAt) || submittedAt <= 0 || submittedAt > at) return null;
+  const created = Date.parse(target.createdAt);
+  if (!(created > 0) || created > submittedAt) return null;
+  // S229：提交上下文、快照、回执/读回共用同一“本轮可核证据”函数（完整证据筛选、同事件判重、最多两条）。
+  const context = selectResearchEvidence(target.evidence);
+  const key = context[0]?.key;
+  if (!context.length || context.length > 2 || !/^group:[1-9]\d*$/.test(String(key ?? ''))
+      || context.some((e) => !e || e.key !== key || !Number.isSafeInteger(e.time) || e.time <= 0 || e.time > submittedAt || !e.text)
+      || !context.some((e) => String(e.text).toLowerCase().includes(r.content.toLowerCase()))) return null;
+  // 当前证据按同一函数取出的上下文必须与提交前一模一样；补写、跨群、手改都不认。
+  const seen = selectResearchEvidence(current.evidence);
+  const sameEv = (a, b) => a && b && a.key === b.key && a.time === b.time && a.text === b.text && a.ref === b.ref && (a.speakerRef || '') === (b.speakerRef || '');
+  if (seen.length !== context.length || seen.some((e, i) => !sameEv(e, context[i]))) return null;
+  return Object.freeze({
+    id: target.id, key: String(key), term: r.content, createdAt: target.createdAt,
+    contextAt: submittedAt, at, meaning: r.meaning,
+    sourceList: JSON.stringify(r.sources), url: String(url).trim(),
+    revision: referenceRevision(current, context, submittedAt, at),
+    context: Object.freeze(context.map(({ time, text }) => Object.freeze({ time, text }))),
+  });
+}
+
+
+// 研究后可以再遇到新证据或摆过认词卡。只核原研究见过的证据与决定词义/权限的字段，
+// 计数、最近提及、认词展示次数不参与。来源滑出保留窗口时不再援引。
+const digestOf = data => createHash('sha256').update(JSON.stringify(data)).digest('hex');
+function referenceRevision(e, context, submittedAt, at) {
+  return digestOf(['reference-v1', submittedAt, at, e.id, e.createdAt, e.content, e.source,
+    e.status, e.researchState, e.meaning, e.sources, e.risk, e.riskLevel, e.example, e.quality,
+    e.origin, e.originKey, e.scope, e.groupKeys, e.aliases, e.selfUsage, e.freshness,
+    context.map(v => [v.key, v.time, v.ref, v.speakerRef, v.sender, v.text])]);
+}
+
+// 与原词条同一次原子提交。磁盘只增两个时间和摘要，不复制群、成员、例句、链接或模型输出。
+// 摘要用于核对本机受信存储版本，不能作为离开该存储后的独立认证。
+export function sealSlangReference(proof, generation) {
+  if (!proof?.revision || !generation) return null;
+  return { v: 1, submittedAt: proof.contextAt, at: proof.at, digest: digestOf([generation, proof.revision]) };
+}
+
+function checkedReference(e, submittedAt, at) {
+  if (e?.status !== 'candidate' || e.researchState !== 'verified' || e.source !== 'ai'
+      || !Number.isSafeInteger(submittedAt) || !Number.isSafeInteger(at)
+      || !(Date.parse(e.createdAt) > 0 && Date.parse(e.createdAt) <= submittedAt && submittedAt <= at
+        && at <= Date.parse(e.updatedAt)) || !Array.isArray(e.evidence)
+      || !Array.isArray(e.sources) || !e.sources.length || !e.sources.every(citedLink)) return null;
+  const context = selectResearchEvidence(e.evidence.filter(v => v?.time <= submittedAt));
+  const key = context[0]?.key;
+  if (!key || context.some(v => v.key !== key)
+      || !context.some(v => mentionsTerm(String(v.text).slice(0, 80), e.content))) return null;
+  return { key, contextAt: submittedAt, at, context, revision: referenceRevision(e, context, submittedAt, at) };
+}
+
+export function restoreSlangReferences(entries, generation) {
+  const receipts = new Map();
+  if (!generation) return receipts;
+  for (const e of entries) {
+    const ref = e?.researchRef;
+    if (ref?.v !== 1) continue;
+    const proof = checkedReference(e, ref.submittedAt, ref.at);
+    if (proof && sealSlangReference(proof, generation).digest === ref.digest) receipts.set(e.id, proof);
+  }
+  return new Map([...receipts].sort((a,b) => a[1].at - b[1].at).slice(-200));
+}
+
+// 只在原词表渲染完且确有空间时附一条。与 use、understand 和使用回收隔离，
+// 不传群名、例句、来源地址或建议用法，不要求回答。由适配器证明新消息确在本轮展示。
+export function selectSlangReference(entries, {
+  receipts, currentKey, now = Date.now(), cfg, selected, incoming, generation,
+} = {}) {
+  const limits = { ...SLANG_LOOP_DEFAULTS.injection, ...cfg?.injection };
+  // 旧配置使用平面键。两种口径并存时只借较小的剩余空间，不改旧表。
+  limits.understandMax = Math.min(limits.understandMax, cfg?.injectUnderstandMax ?? Infinity);
+  limits.maxChars = Math.min(limits.maxChars, cfg?.injectMaxChars ?? Infinity);
+  if (!receipts?.size || !Array.isArray(entries) || !Array.isArray(incoming)
+      || !Number.isSafeInteger(now) || !currentKey || selected?.reason !== 'ok'
+      || !(selected.understand.length < limits.understandMax)
+      || cfg?.mode === 'off' || cfg?.mode === 'shadow') return '';
+  const fresh = incoming.filter(m => Number.isSafeInteger(m?.at) && m.at <= now && now - m.at <= 20 * 60000
+      && typeof m.text === 'string' && m.text.trim() && typeof m.ref === 'string' && m.ref);
+  if (!fresh.length) return '';
+  const allowed = cfg?.risk?.understandAllowed ?? SLANG_LOOP_DEFAULTS.risk.understandAllowed;
+  const normalized = text => normTerm(String(text || '').normalize('NFKC'));
+  let best = null;
+  for (const e of entries) {
+    const proof = receipts.get(e?.id);
+    if (!proof || proof.key !== currentKey || now - proof.at > 45 * 86400e3
+        || !(Date.parse(e.updatedAt) <= now) || e.rejectedAt || e.confirmedAt || e.confirmedBy
+        || e.manualMeaningRef === 'rejected' || e.review?.lastDecision === 'rejected' || !['', 'group', 'search'].includes(e.origin)
+        || (e.originKey && e.originKey !== currentKey) || !['group','global'].includes(e.scope)
+        || !Array.isArray(e.groupKeys) || ((e.scope === 'group' || e.groupKeys.length) && !e.groupKeys.includes(currentKey))) continue;
+    const term = termOf(e);
+    if (term !== e.content || [...term].length < limits.minTermLen || STOP_TERMS.has(term)
+        || !referenceTextOK(term) || !referenceTextOK(e.meaning)
+        || isBlankCard(e) || PLACEHOLDER_MEANING.test(e.meaning) || inferQuality(e) !== 'researched'
+        || !riskAllows(allowed, inferRiskLevel(e)) || !['none','mild'].includes(inferRiskLevel(e))) continue;
+    const trigger = fresh.findLast(m => m.at > proof.at && mentionsTerm(m.text, term));
+    if (!trigger) continue;
+    const bound = checkedReference(e, proof.contextAt, proof.at);
+    if (!bound || bound.revision !== proof.revision || bound.key !== currentKey
+        || bound.context.some(v => v.ref === trigger.ref)) continue;
+    if (generation !== undefined && (!generation || e.researchRef?.digest !== sealSlangReference(bound, generation).digest
+        || e.researchRef.at !== bound.at || e.researchRef.submittedAt !== bound.contextAt)) continue;
+    const forms = new Set([e.content, ...(e.aliases || [])].map(normalized));
+    if (entries.some(x => x && x !== e && (x.id === e.id ||
+        [x.content, ...(x.aliases || [])].some(t => forms.has(normalized(t)))))) continue;
+    // 用完整的短义或完整首句。不要截断否定、条件，避免把原群例句或成员名贴回提示。
+    const meaning = e.meaning.length <= 96 ? e.meaning : e.meaning.match(/^.{1,95}[。！？]/u)?.[0];
+    if (!meaning || bound.context.some(v => {
+      const sender = String(v.sender || '').trim();
+      const quote = String(v.text || '').trim();
+      return (sender && (meaning.includes(sender) || term.includes(sender))) ||
+        (quote !== term && (meaning.includes(quote) || term.includes(quote)));
+    })) continue;
+    const line = '【词义待辨】' + JSON.stringify([term, meaning]) + ' 仅供理解，结合眼前语境辨义，不合就忽略，不主动用。';
+    if (!(selected.text.length + line.length + 2 <= limits.maxChars)) continue;
+    if (!best || trigger.at > best.at || (trigger.at === best.at && term.length > best.length)) {
+      best = { at: trigger.at, length: term.length, line };
+    }
+  }
+  return best?.line || '';
+}
+
+function foldSlangText(t) {
+  return String(t || '').normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{Cf}]/gu, '');
+}
+
+// 控制台明确重写并确认的释义。只覆盖同一词同一版的旧质量/拒绝结论，不覆盖风险或范围。
+export function manualMeaningVersion(e, before) {
+  if (before && (!foldSlangText(e.meaning) || foldSlangText(e.meaning) === foldSlangText(before.meaning))) return '';
+  return createHash('sha256').update(JSON.stringify([e.id, e.createdAt, e.content, e.meaning, e.status,
+    e.source, e.origin, e.originKey, e.scope, e.groupKeys, e.quality,
+    e.rejectedAt, e.rejectedBy, e.review?.lastDecision])).digest('hex');
+}
+
+// 只向模型提供可见字段。先判断词义，再单独判断例句和文字用法，计数不当成文本。
+export function visibleSlangEntry(e, { key, viewer = key, cfg } = {}) {
+  if (!key || !viewer || !['confirmed', 'understand'].includes(e?.status)
+      || e.origin === 'self-room') return null;
+  const taught = e.manualMeaningRef && e.manualMeaningRef === manualMeaningVersion(e);
+  if (!taught && (e.manualMeaningRef === 'rejected' || e.rejectedAt || e.review?.lastDecision === 'rejected'
+      || e.quality === 'self' || !['researched', 'self'].includes(inferQuality(e))
+      || (e.confirmedBy === 'self' && e.selfUsage && !e.sources?.length && e.source !== 'manual'))) return null;
+  const { scope, groupKeys } = inferScope(e);
+  if ([key, viewer].some(k => (e.originKey && e.originKey !== k)
+      || ((scope === 'group' || groupKeys.length) && !groupKeys.includes(k)))) return null;
+  const rule = e.status === 'confirmed' ? 'useAllowed' : 'understandAllowed';
+  const allowed = cfg?.risk?.[rule] ?? SLANG_LOOP_DEFAULTS.risk[rule];
+  if (!riskAllows(allowed, inferRiskLevel(e)) || (e.riskLevel
+      && !riskAllows(allowed, inferRiskLevel({ ...e, riskLevel: '' })))) return null;
+  const context = Array.isArray(e.evidence) ? e.evidence : [];
+  if (context.some(v => !/^group:[1-9]\d*$/.test(v?.key) || !String(v.text || '').trim())) return null;
+  const local = key === viewer && context.length > 0 && context.every(v => v.key === key);
+  const standalone = !context.length && !e.originKey && !groupKeys.length && e.origin !== 'group';
+  const fold = foldSlangText;
+  const term = fold(e.content);
+  // 一条证据可能有多句。只比较原句和完整子句，避免仅重合一个字就屏蔽通用义。
+  const privateParts = [fold(e.selfUsage), ...context.flatMap(v => {
+    const text = String(v.text);
+    return [fold(v.sender), ...[text, ...text.split(/[\p{Sentence_Terminal}，,；;：:\n]+/u)]
+      .map(fold).filter(t => t !== term)];
+  })].filter(t => [...t].length > 1);
+  const safe = text => {
+    if (!referenceTextOK(text)) return false;
+    const value = fold(text);
+    return !privateParts.some(t => value.includes(t));
+  };
+  const meaning = e.meaning;
+  if (!safe(e.content) || !safe(meaning) || PLACEHOLDER_MEANING.test(meaning)) return null;
+  const extra = t => (local || standalone) && safe(t) ? t : '';
+  return { content: e.content, meaning, status: e.status, count: Number(e.count) || 0,
+    example: extra(e.example), usage: typeof e.usage === 'string' ? extra(e.usage) : e.usage,
+    risk: extra(e.risk), riskLevel: inferRiskLevel(e) };
+}
+
 export function selectInjectionEntries(entries, {
   recentMessages = [],
   currentKey = '',
@@ -217,24 +491,15 @@ export function selectInjectionEntries(entries, {
     const term = termOf(e);
     if (!term || [...term].length < c.injection.minTermLen) continue;
     if (!mentionsTerm(recentText, term)) continue;          // 语境过滤：没出现就不带
-    const risk = inferRiskLevel(e);
-    const quality = inferQuality(e);
-    const { scope, groupKeys } = inferScope(e);
-    if (scope === 'group' && currentKey && !groupKeys.includes(String(currentKey))) continue; // 群内专属不外传
+    const visible = visibleSlangEntry(e, { key: currentKey, cfg: c });
+    if (!visible) continue;
     const usage = e.usage && typeof e.usage === 'object' ? e.usage : {};
     const score = 0.35 * recencyScore(Number(e.lastSeenAt) || 0, now)
       + 0.25 * (usage.lastUsedAt ? Math.max(0, 1 - (now - Number(usage.lastUsedAt)) / (14 * 86400e3)) : 0)
       + 0.20 * Math.min(1, Number(usage.landedCount || 0) / Math.max(1, Number(usage.count || 0)) || 0)
       + 0.10 * Math.min(1, Math.max(0, Number(e.confidence ?? 0.5)))
       + 0.10 * Math.min(1, (Number(e.count) || 0) / 10);
-    if (e.status === 'confirmed') {
-      if (!riskAllows(c.risk.useAllowed, risk)) continue;   // 敏感/冒犯永进 use
-      if (quality === 'quote-only' || quality === 'blank') continue; // 占位/空白不进 use
-      pool.push({ e, term, score, mode: 'use' });
-    } else {
-      if (!riskAllows(c.risk.understandAllowed, risk)) continue;
-      pool.push({ e, term, score, mode: 'understand' });
-    }
+    pool.push({ e: visible, term, score, mode: e.status === 'confirmed' ? 'use' : 'understand' });
   }
   pool.sort((a, b) => b.score - a.score);
   const use = pool.filter((p) => p.mode === 'use').slice(0, c.injection.useMax);

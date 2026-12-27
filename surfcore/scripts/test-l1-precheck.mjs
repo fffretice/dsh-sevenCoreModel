@@ -11,7 +11,7 @@ test('三类触发：归属/来源、承诺/回溯、事实回溯', () => {
     ['你答应过教我怎么改价吗', 'promise_recall'],
     ['上次问你的双人曲还没回我呢（', 'promise_recall'],
     ['说好的早点睡呢', 'promise_recall'],
-    ['美铃是不是我', 'fact_retro'],
+    ['示例角色是不是我', 'fact_retro'],
     ['我自己长什么样', 'fact_retro'],
     ['头像是不是变过啦', 'fact_retro'],
   ];

@@ -420,6 +420,17 @@ await test('snapshot feature and tool flags cannot be bypassed through inline re
   assert.equal(h.buildWakeSnapshotV2(KEY), null);
 });
 
+await test('platform image ID wins over local sequence in both buffers, including text-only ID', async ({ h, request, append }) => {
+  h.cfg.socialV2.context.recentLimit = 1;
+  append('message ID matches later sequence', { id: '2', media: [{kind:'image',file:'proper'}] });
+  append('unrelated local sequence', { id:'77', media:[{kind:'image',file:'wrong'}] });
+  const hit = await request('/api/images/message', {query:'&messageId=2'});
+  assert.equal(hit.data.media[0].file,'proper');
+  append('text only',{id:'1'});
+  const empty = await request('/api/images/message', {query:'&messageId=1'});
+  assert.deepEqual(empty.data.media,[]);
+});
+
 await test('a compact image handle still resolves after unread outlives the recent buffer', async ({ h, st, request, append }) => {
   h.cfg.socialV2.context.recentLimit = 1;
   append('old unread image', { id: '900719925474099312345', media: [{ kind: 'image', file: 'fixture-kept-image' }] });
@@ -455,6 +466,15 @@ await test('busy and rate-limited wake attempts preserve the current observation
   assert.equal(h.calls.prompts.length, 0);
 });
 
+// Only successful submissions use the explicit session.prompt receipt.
+function acceptPrompt(h, onSubmit) {
+  h.api.sessions.prompt = async (params) => {
+    h.calls.prompts.push(params);
+    onSubmit?.();
+    return { result: { ok: true, value: { accepted: true } } };
+  };
+}
+
 await test('a rejected prompt does not authorize the undelivered snapshot', async ({ h, st, request, append }) => {
   append('rejected snapshot');
   h.api.sessions.prompt = async (params) => {
@@ -467,13 +487,23 @@ await test('a rejected prompt does not authorize the undelivered snapshot', asyn
   assert.deepEqual(seqs(st.unread), [1]);
 });
 
+await test('an empty, negative or malformed inner receipt never authorizes the snapshot', async ({ h, st, request, append }) => {
+  append('still unread');
+  for (const value of [{}, { accepted: false }, { accepted: 'true' }]) {
+    h.api.sessions.prompt = async (params) => {
+      h.calls.prompts.push(params);
+      return { result: { ok: true, value } };
+    };
+    await h.deliverPrompt(KEY, '', { wakeReason: 'question', silent: true });
+    assert.equal((await request('mark-read', { body: { throughSeq: 1 } })).status, 400);
+    assert.deepEqual(seqs(st.unread), [1]);
+  }
+  assert.equal(h.calls.prompts.length, 3);
+});
+
 await test('a new arrival during prompt acceptance is not implicitly part of the delivered snapshot', async ({ h, st, request, append }) => {
   append('snapshot message');
-  h.api.sessions.prompt = async (params) => {
-    h.calls.prompts.push(params);
-    append('arrived after snapshot construction');
-    return { result: { ok: true, value: {} } };
-  };
+  acceptPrompt(h, () => append('arrived after snapshot construction'));
   await h.sendWakePromptV2(KEY, 'question');
   assert.equal((await request('mark-read', { body: { throughSeq: 2 } })).status, 400);
   assert.equal((await request('wake-config', { body: { throughSeq: 1, config: ACTIVE } })).status, 200);
@@ -482,17 +512,14 @@ await test('a new arrival during prompt acceptance is not implicitly part of the
 
 await test('a retired prompt session cannot grant a receipt when its old acceptance returns', async ({ h, st, request, append }) => {
   append('retired snapshot');
-  h.api.sessions.prompt = async (params) => {
-    h.calls.prompts.push(params);
-    h.retireSession(KEY);
-    return { result: { ok: true, value: {} } };
-  };
+  acceptPrompt(h, () => h.retireSession(KEY));
   await h.sendWakePromptV2(KEY, 'question');
   assert.equal((await request('mark-read', { body: { throughSeq: 1 }, token: st.agentToken })).status, 400);
   assert.deepEqual(seqs(st.unread), [1]);
 });
 
 await test('offline wake replay builds a fresh snapshot with the current session token', async ({ h, st, request, append }) => {
+  acceptPrompt(h);
   await h.ensureSession(KEY);
   const originalToken = st.agentToken;
   append('queued initial message');
@@ -528,6 +555,7 @@ await test('real wake delivery inlines compact messages with exact quote and med
     media: [{ kind: 'image', file: 'fixture-local-image', url: 'https://images.invalid/fixture-secret' }],
     forwards: ['fixture-forward-123'],
   });
+  acceptPrompt(h);
   await h.sendWakePromptV2(KEY, 'question');
   assert.equal(h.calls.prompts.length, 1);
   const text = h.calls.prompts[0].content.filter((part) => part.type === 'text').map((part) => part.text).join('\n');

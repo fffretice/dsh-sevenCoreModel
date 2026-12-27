@@ -1,7 +1,7 @@
 // 媒体观察登记（P1-medialink，2026-11-29）
 //
 // 背景：感知→概念归纳层（experience-core 的 observePerception）已经能登记「图片观察」，
-// 但 500M 视觉 caption 只有粗粒度英文（blue hair / flower），而「美铃」这类名字只出现在
+// 但 500M 视觉 caption 只有粗粒度英文（blue hair / flower），而「示例角色」这类名字只出现在
 // 贴图附文 / 相邻聊天里。相册条目的 note 是模板「看到这张图（来源名）」，与 messageId/md5
 // 没建立关联 → 概念归纳永远拿不到名字。本模块补的就是这条写侧链路：
 //
@@ -127,7 +127,7 @@ export function maskObservationText(text, max = 120) {
     .replace(/(?:https?:\/\/|www\.)\S+/gi, '[链接]')
     .replace(/@[\w\u4e00-\u9fa5·.-]{1,32}/g, '@某人')
     // 手机号先单独抹（11 位、1[3-9] 开头）；再抹任意 5 位以上连续数字（群号/QQ）。
-    // 用「前后不是数字」而不是 \b：群里常见「QQ1000000001」「群1000000002」这种紧贴字母/汉字的写法，
+    // 用「前后不是数字」而不是 \b：群里常见「QQ1000000005」「群1000000002」这种紧贴字母/汉字的写法，
     // \b 在 QQ→4 之间不成立会漏掩码（实测漏过）。
     .replace(/(?<!\d)1[3-9]\d{9}(?!\d)/g, '[号码]')
     .replace(/(?<!\d)\d{5,}(?!\d)/g, '[号码]')
@@ -137,7 +137,7 @@ export function maskObservationText(text, max = 120) {
   return clip(t, max);
 }
 
-/** 消息 id → sourceRef/tag 里的稳定编码（避免被号码掩码：`m1000000008` 不会被当成 QQ 号）。 */
+/** 消息 id → sourceRef/tag 里的稳定编码（避免被号码掩码：`m1508066188` 不会被当成 QQ 号）。 */
 export function encodeIdForRef(value) {
   const s = String(value ?? '').trim();
   if (!s) return '';

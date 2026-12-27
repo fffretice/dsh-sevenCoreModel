@@ -5,6 +5,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { test } from 'node:test';
 import { z } from 'zod';
+import { searchFailureStage } from '../src/web-search.js';
 import { EMOTION_LABELS } from '../src/sticker-semantics.js';
 
 function loadWebTools({ safeFetch, webSearch }) {
@@ -19,6 +20,7 @@ function loadWebTools({ safeFetch, webSearch }) {
   vm.runInNewContext(source, {
     safeFetch,
     webSearch,
+    searchFailureStage,
     McpServer,
     StdioServerTransport: class {},
     z,
@@ -56,10 +58,14 @@ test('MCP fetch uses shared transport and exposes rejection as a tool error', as
     safeFetch: async () => { throw new Error('fixture: internal redirect rejected'); },
     webSearch: async () => { throw new Error('fixture: internal redirect rejected'); },
   });
-  for (const [name, args] of [['web_fetch', { url: 'http://example.com' }], ['web_search', { query: 'fixture' }]]) {
+  for (const [name, args] of [['web_fetch', { url: 'http://example.com' }], ['web_search', { query: 'fixture' }], ['web_image_search', { query: 'fixture' }]]) {
     const result = await callTool(name, args);
     assert.equal(result.isError, true);
-    assert.match(result.content[0].text, /internal redirect rejected/);
+    if (name === 'web_fetch') assert.match(result.content[0].text, /internal redirect rejected/);
+    else {
+      assert.match(result.content[0].text, /搜索失败：本次未取得可用结果/);
+      assert.doesNotMatch(result.content[0].text, /internal redirect rejected/);
+    }
   }
 });
 

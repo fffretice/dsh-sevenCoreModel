@@ -2,8 +2,8 @@
 /**
  * build-history-index.mjs — 记忆Wiki P0：历史索引器（只读 L0 → 写 state/history-index.sqlite）
  *
- * 契约：记忆 Wiki 契约（内部设计文档）§1/§2
- * 施工图：记忆 Wiki 设计（内部设计文档）
+ * 契约：character-pm/knowledge/memory-wiki-contract.md §1/§2
+ * 施工图：character-pm/knowledge/memory-wiki-design.md
  *
  * 只写两个文件：
  *   - state/history-index.sqlite
@@ -27,7 +27,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import crypto from 'node:crypto';
+import {
+  hashId, toMs, normalizeConv, resolveDefaultMemoryDir, restrictedGroup, isCorrection, readExperience, projectExperience,
+} from './history-evidence.mjs';
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
@@ -59,18 +61,7 @@ const DEFAULT_SESSIONS_ROOT = path.join(DSH_HOME, 'sessions');
 const DEFAULT_SESSIONS_DIR = path.join(DEFAULT_SESSIONS_ROOT, SESSION_DIR_NAME);
 
 // 记忆目录：优先当前角色的 memory/（bridge 实际用的），退回旧布局 ~/.dsh/surfcore/memory
-function resolveDefaultMemoryDir() {
-  try {
-    const cur = JSON.parse(fs.readFileSync(path.join(DSH_HOME, 'surfcore', 'characters', 'current.json'), 'utf8'));
-    const dir = String(cur?.dir || '').trim();
-    if (dir) {
-      const mem = path.join(dir, 'memory');
-      if (fs.existsSync(path.join(mem, 'memory-card-full.jsonl')) || fs.existsSync(path.join(mem, 'memory-inbox.jsonl'))) return mem;
-    }
-  } catch { /* 没有角色系统就走旧布局 */ }
-  return path.join(DSH_HOME, 'surfcore', 'memory');
-}
-const DEFAULT_MEMORY_DIR = resolveDefaultMemoryDir();
+const DEFAULT_MEMORY_DIR = resolveDefaultMemoryDir(DSH_HOME);
 
 const ZSTD = process.env.ZSTD_BIN || (fs.existsSync('/opt/homebrew/bin/zstd') ? '/opt/homebrew/bin/zstd' : 'zstd');
 
@@ -95,11 +86,6 @@ const SHANGHAI_OFFSET = 8 * 3600e3; // Asia/Shanghai 固定 +08:00（无夏令�
 // ────────────────────────────────────────────────────────────── 小工具
 function nowMs() { return Date.now(); }
 
-function hashId(srcTag, parts) {
-  const h = crypto.createHash('sha1').update(parts.map((x) => String(x ?? '')).join('\u0000')).digest('hex');
-  return `${srcTag}:${h.slice(0, 20)}`;
-}
-
 /** 本地日（Asia/Shanghai）→ YYYY-MM-DD；at<=0 返回 null。 */
 function dayOf(at) {
   if (!Number.isFinite(Number(at)) || Number(at) <= 0) return null;
@@ -111,15 +97,6 @@ function dayStartMs(day) {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(day));
   if (!m) return null;
   return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) - SHANGHAI_OFFSET;
-}
-
-function toMs(v) {
-  if (v == null || v === '') return 0;
-  if (typeof v === 'number') return Number.isFinite(v) ? Math.round(v) : 0;
-  const n = Number(v);
-  if (Number.isFinite(n) && n > 1e11) return Math.round(n);
-  const p = Date.parse(String(v));
-  return Number.isFinite(p) ? p : 0;
 }
 
 function truncateText(t) { return String(t ?? '').slice(0, MAX_TEXT); }
@@ -456,12 +433,6 @@ function visibilityOfConv(conv) {
   if (typeof conv === 'string' && /^group:\d+$/.test(conv)) return conv;       // group:<群号>
   if (typeof conv === 'string' && /^private:\d+$/.test(conv)) return 'private';
   return 'private'; // 无会话/自己写的东西一律按私密处理（fail-closed）
-}
-
-/** 契约定死的 conv 只有 private:<qq> / group:<群号> / unknown；其它一律归 unknown。 */
-function normalizeConv(conv) {
-  const c = String(conv ?? '').trim();
-  return /^(private|group):\d+$/.test(c) ? c : 'unknown';
 }
 
 const PROMPT_TIME_RE = /【当前时间】\s*(\d{4})\/(\d{1,2})\/(\d{1,2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?/;
@@ -1107,6 +1078,7 @@ function indexMemoryFull({ memoryDir, writer, stats }) {
     if (!rec || !rec.text) continue;
     const conv = String(rec.conversationKey || '').trim()
       || (rec.groupId ? `group:${rec.groupId}` : 'unknown');
+    if (restrictedGroup(rec, conv)) { s.skipped++; continue; }
     const speaker = ({ 'qq-owner': 'owner', 'qq-self': 'self', 'qq-group': 'other' })[String(rec.source)] || 'system';
     const at = toMs(rec.createdAt) || toMs(rec.lastSeenAt);
     const r = writer.add({
@@ -1158,29 +1130,19 @@ function indexInbox({ memoryDir, writer, stats }) {
 }
 
 /** 4. experience/records.jsonl：负向/被纠正 → correction。 */
-function indexExperience({ stateDir, writer, stats }) {
+function indexExperience({ stateDir, writer, stats, db }) {
   const s = stats.experience;
   const file = path.join(stateDir, 'experience', 'records.jsonl');
-  if (!fs.existsSync(file)) { stats.warnings.push(`缺 experience/records.jsonl（${file}）`); return; }
-  s.files = 1;
-  const lines = fs.readFileSync(file, 'utf8').split('\n');
-  for (const line of lines) {
-    if (!line.trim()) continue;
+  const available = fs.existsSync(file);
+  if (!available) stats.warnings.push(`缺 experience/records.jsonl（${file}）`);
+  s.files = Number(available);
+  const current = available ? readExperience(file, (rec, line) => {
     s.lines++;
-    let rec;
-    try { rec = JSON.parse(line); } catch { stats.parseErrors++; s.errors++; continue; }
-    if (!rec) continue;
-    const fb = rec.outcome?.feedback;
-    let negative = false;
-    if (fb && typeof fb === 'object') {
-      const valence = Number(fb.valence);
-      const type = String(fb.type || '');
-      const direct = fb.direct === true;
-      negative = (Number.isFinite(valence) && valence < 0) || type === 'corrected' || ((direct) && type === 'corrected');
-    }
-    if (!negative) continue;
+    if (!rec) { stats.parseErrors++; s.errors++; return; }
+    if (!isCorrection(rec)) return;
+    if (restrictedGroup(rec, rec.env?.key)) { s.skipped++; return; }
     const text = String(rec.situation || '').trim();
-    if (!text) continue;
+    if (!text) return;
     const conv = String(rec.env?.key || '').trim() || 'unknown';
     const at = toMs(rec.at) || toMs(rec.observedAt) || toMs(rec.updatedAt);
     const r = writer.add({
@@ -1191,6 +1153,17 @@ function indexExperience({ stateDir, writer, stats }) {
     });
     s.docs++;
     if (r === 'inserted') s.inserted++; else if (r === 'duplicate') s.duplicates++; else s.skipped++;
+  }) : new Map();
+
+  // The immutable history and FTS rowids stay intact. Sync only the derived kind
+  // of experience entries, even if this pass inserted no new documents.
+  const change = db.prepare("UPDATE docs SET kind = ? WHERE rowid = ? AND src = 'experience'");
+  const rows = db.prepare("SELECT rowid, id, at, conv, visibility, srcRef, kind FROM docs WHERE src = 'experience'").all();
+  for (const row of rows) {
+    const { kind } = projectExperience(row, current);
+    if (current.incomplete) continue;
+    const stored = kind === 'withheld' ? 'archive' : kind;
+    if (row.kind !== stored) change.run(stored, row.rowid);
   }
 }
 
@@ -1366,7 +1339,7 @@ async function main() {
     if (on('memory')) indexMemoryFull({ memoryDir, writer, stats });
     if (on('inbox')) indexInbox({ memoryDir, writer, stats });
     if (on('session')) await indexSessions({ sessionsDir, writer, stats, opts, rules });
-    if (on('experience')) indexExperience({ stateDir, writer, stats });
+    if (on('experience')) indexExperience({ stateDir, writer, stats, db });
     if (on('notes')) indexMarkdownNotes({ stateDir, writer, stats });
     if (on('teaching')) indexTeachings({ stateDir, writer, stats });
     writer.commit();

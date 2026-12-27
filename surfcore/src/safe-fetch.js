@@ -132,6 +132,14 @@ function orderAddresses(addresses) {
   return ordered;
 }
 
+async function lookupAll(h) {
+  try {
+    return await withTimeout(dnsLookup(h, { all: true, verbatim: true }), 5000, `DNS 解析 ${h}`);
+  } catch (error) {
+    throw new Error(`域名解析失败：${error?.message ?? error}`);
+  }
+}
+
 /** 解析主机名并校验**全部**解析结果，返回可尝试的地址列表（IPv4 优先）。 */
 export async function resolveSafeAddresses(hostname) {
   const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
@@ -143,16 +151,15 @@ export async function resolveSafeAddresses(hostname) {
     if (isPrivateIp(h)) throw new Error('禁止访问内网/本机地址');
     return [h];
   }
-  let addresses;
-  try {
-    addresses = await withTimeout(dnsLookup(h, { all: true, verbatim: true }), 5000, `DNS 解析 ${h}`);
-  } catch (error) {
-    throw new Error(`域名解析失败：${error?.message ?? error}`);
-  }
+  const addresses = await lookupAll(h);
   if (!addresses.length) throw new Error('域名没有解析结果');
   for (const { address } of addresses) {
     if (isPrivateIp(address)) {
-      throw new Error('域名解析到内网/本机地址，已阻止');
+      const error = new Error('域名解析到内网/本机地址，已阻止');
+      if (addresses.every(item => net.isIP(item.address) === 4 && /^198\.1[89]\./.test(item.address))) {
+        error.code = 'ERR_DNS_ALL_FAKE_IP';
+      }
+      throw error;
     }
   }
   const ordered = orderAddresses(addresses);
@@ -326,17 +333,16 @@ function attemptOnce(url, address, limit, binary, budgetMs, contentTypeOut = {})
  * 而「第一个地址是坏的 IPv6」不会再白等 20 秒。
  * 所有地址都失败时抛最后一个错误（保留原始错误文案，便于日志排查）。
  */
-async function requestOnce(url, addresses, limit, binary = false) {
+async function requestOnce(url, addresses, limit, binary = false, deadline = Date.now() + REQUEST_TIMEOUT_MS) {
   const list = (Array.isArray(addresses) ? addresses : [addresses]).filter(Boolean);
   if (!list.length) throw new Error(`没有可用地址：${url.hostname}`);
-  const deadline = Date.now() + REQUEST_TIMEOUT_MS;
   let lastError = null;
   const attempts = Math.min(list.length, MAX_ADDRESS_ATTEMPTS);
   for (let i = 0; i < attempts; i += 1) {
     const remaining = deadline - Date.now();
     if (remaining <= 250) break;
     const budget = list.length === 1
-      ? REQUEST_TIMEOUT_MS
+      ? Math.min(REQUEST_TIMEOUT_MS, remaining)
       : Math.min(ATTEMPT_TIMEOUT_MS, remaining);
     const outcome = await attemptOnce(url, list[i], limit, binary, budget);
     if (outcome.ok) return outcome.result;
@@ -357,47 +363,60 @@ const TEXT_CACHE = new Map();
 const TEXT_CACHE_TTL_MS = 5 * 60e3;
 const TEXT_CACHE_MAX = 8;
 
-function cacheGet(key) {
-  const hit = TEXT_CACHE.get(key);
+function cacheGet(key, cache) {
+  const hit = cache.get(key);
   if (!hit) return null;
-  if (Date.now() - hit.at > TEXT_CACHE_TTL_MS) { TEXT_CACHE.delete(key); return null; }
+  if (Date.now() - hit.at > TEXT_CACHE_TTL_MS) { cache.delete(key); return null; }
   return hit.result;
 }
-function cacheSet(key, result) {
-  TEXT_CACHE.set(key, { at: Date.now(), result });
-  while (TEXT_CACHE.size > TEXT_CACHE_MAX) TEXT_CACHE.delete(TEXT_CACHE.keys().next().value);
+function cacheSet(key, result, cache) {
+  cache.set(key, { at: Date.now(), result });
+  while (cache.size > TEXT_CACHE_MAX) cache.delete(cache.keys().next().value);
 }
 
 export async function safeFetch(urlString, maxChars = 50000) {
+  return fetchText(urlString, maxChars, TEXT_CACHE);
+}
+
+async function fetchText(urlString, maxChars, cache, firstHop) {
   validateLimit(maxChars, 'maxChars');
   // 多字节页面按字节留够余量：默认 1MB，最多 4MB。
   const byteLimit = Math.min(4 * 1024 * 1024, Math.max(1024 * 1024, maxChars * 4));
   const MAX_REDIRECTS = 5;
   const cacheKey = String(urlString);
-  const cached = cacheGet(cacheKey);
-  if (cached) {
+  const cached = cacheGet(cacheKey, cache);
+  // A short preview must never masquerade as the whole article on a longer read.
+  if (cached && (!cached.truncated || Array.from(cached.body).length >= maxChars)) {
     const body = Array.from(cached.body).slice(0, maxChars).join('');
     return { ...cached, body, truncated: Boolean(cached.truncated || body.length < cached.body.length), cached: true };
   }
-  let { url, addresses } = await validateFetchUrl(urlString);
+  let { url, addresses } = firstHop ?? await validateFetchUrl(urlString);
+  // Retries share a single transfer deadline, including later hops.
+  const deadline = Date.now() + REQUEST_TIMEOUT_MS;
   for (let i = 0; i <= MAX_REDIRECTS; i++) {
     let result = null;
     let lastError = null;
     for (let attempt = 0; attempt < MAX_TEXT_ATTEMPTS; attempt++) {
       try {
-        result = await requestOnce(url, addresses, byteLimit);
+        if (deadline - Date.now() <= 250) throw new Error('请求超时');
+        result = await requestOnce(url, addresses, byteLimit, false, deadline);
         break;
       } catch (error) {
         lastError = error;
         const retryable = /超时|中断|ECONN|socket|EPIPE/i.test(String(error?.message || ''));
-        if (!retryable || attempt >= MAX_TEXT_ATTEMPTS - 1) throw error;
+        if (!retryable || deadline - Date.now() <= 250 || attempt >= MAX_TEXT_ATTEMPTS - 1) throw error;
       }
     }
     if (!result) throw lastError || new Error(`请求失败：${url.hostname}`);
+    if (firstHop?.noRedirect && result.statusCode >= 300 && result.statusCode < 400) {
+      throw new Error('搜索结果不跟随重定向');
+    }
     if ([301, 302, 303, 307, 308].includes(result.statusCode)) {
       if (!result.redirect) throw new Error(`重定向缺少 Location: ${result.statusCode}`);
-      const next = new URL(result.redirect, url).toString();
-      ({ url, addresses } = await validateFetchUrl(next));
+      const next = new URL(result.redirect, url);
+      // 搜索首跳的复核资格不能传递给跳转目标，包括重新跳回原站。
+      if (firstHop && next.protocol !== 'https:') throw new Error('搜索重定向必须是 HTTPS');
+      ({ url, addresses } = await validateFetchUrl(next.toString()));
       continue;
     }
     const decoded = decodeBody(result.buffer || Buffer.alloc(0), result.contentType);
@@ -412,7 +431,7 @@ export async function safeFetch(urlString, maxChars = 50000) {
       contentType: result.contentType || '',
       body,
     };
-    if (out.statusCode >= 200 && out.statusCode < 300) cacheSet(cacheKey, out);
+    if (out.statusCode >= 200 && out.statusCode < 300) cacheSet(cacheKey, out, cache);
     return out;
   }
   throw new Error('重定向次数过多，已停止');
@@ -428,21 +447,232 @@ export function looksLikeImageBuffer(buf) {
   return false;
 }
 
+// 仅限四个 QQ 图床首跳及指定的表情分发跳转。系统全给了代理占位地址时，用本机已有的 AliDNS 加密复查。
+// 查询只含域名，禁止跳转，绝不连接占位地址或把 URL 交给解析器。
+const QQ_CDN = new Set(['multimedia.nt.qq.com.cn', 'gchat.qpic.cn', 'gxh.vip.qq.com', 'p.qpic.cn']);
+const CDN_DNS = '223.5.5.5';
+const cdnLookups = new Map();
+const cdnAnswers = new Map();
+async function readCdnA(host, { answers = cdnAnswers, strict = false, resultPage = false } = {}) {
+  const cached = !resultPage && answers.get(host);
+  if (cached && cached.until > Date.now()) return cached.addresses;
+  const target = new URL(`https://${CDN_DNS}/resolve?name=${host}&type=A`);
+  // 同一个 3 秒窗口内最多三次，仅重试瞬时传输失败，不重试拒绝、无效回答或证书错误。
+  let out;
+  for (const budget of [850, 950, 1200]) {
+    if (resultPage) requireLocalResolver();
+    out = await attemptOnce(target, CDN_DNS, 16384, false, budget);
+    if (out.ok || !out.retryable) break;
+    const err = out.error;
+    if (!['ECONNRESET', 'ETIMEDOUT', 'EPIPE'].includes(err?.code) &&
+        !/^(请求超时|响应体读取中断)/.test(err?.message || '')) break;
+  }
+  const res = out.result;
+  if (!out.ok || res.statusCode !== 200 || res.truncated) throw new Error('图床解析失败');
+  const data = JSON.parse(res.buffer.toString('utf8'));
+  // 搜索只使用 A 记录，允许同一回答中出现 CNAME，不追查别名，不接收混入其他记录的回答。
+  if (strict && data.Answer?.some(row => ![1, 5].includes(row.type))) {
+    throw new Error('搜索解析结果无效');
+  }
+  const a = data.Answer?.filter(row => row.type === 1);
+  if (data.Status !== 0 || data.TC || data.Question?.name !== host + '.' ||
+      data.Question.type !== 1 || !a?.length || a.some(row =>
+        net.isIP(row.data) !== 4 || isPrivateIp(row.data) || (strict && /^192\.88\.99\./.test(row.data)) ||
+        /^(?:192\.0\.2|198\.51\.100|203\.0\.113)\./.test(row.data))) {
+    throw new Error('图床解析结果无效');
+  }
+  const addresses = [...new Set(a.map(row => row.data))];
+  if (resultPage) {
+    requireLocalResolver();
+    checkResultAnswer(host, data);
+    return addresses;
+  }
+  // 按整条 CNAME/A 链最短 TTL，最多缓存一分钟，过期绝不沿用。
+  const ttl = Math.min(60, ...data.Answer.map(row => Number.isInteger(row.TTL) ? row.TTL : 0));
+  if (ttl > 0) answers.set(host, { addresses, until: Date.now() + ttl * 1000 });
+  return addresses;
+}
+
+// 搜索入口独立于通用抓取与 QQ 取图。复核只收固定域名，不接触查询、请求正文和凭据。
+const searchAnswers = new Map();
+const searchLookups = new Map();
+const searchTextCache = new Map();
+async function resolveFixedSearchHost(host) {
+  try {
+    const addresses = await resolveSafeAddresses(host);
+    if (addresses.some(ip => /^(?:192\.0\.2|192\.88\.99|198\.51\.100|203\.0\.113)\./.test(ip))) {
+      throw new Error('搜索地址不可用');
+    }
+    return addresses;
+  }
+  catch (error) {
+    if (error.code !== 'ERR_DNS_ALL_FAKE_IP' || !dns.getServers().includes(CDN_DNS)) throw error;
+    if (!searchLookups.has(host)) {
+      searchLookups.set(host, readCdnA(host, { answers: searchAnswers, strict: true })
+        .finally(() => searchLookups.delete(host)));
+    }
+    // 调用方不应持有或改写短缓存中的地址数组。
+    try { return [...await searchLookups.get(host)]; }
+    catch {
+      throw Object.assign(new Error('搜索加密解析未通过，已停止请求'), { code: 'ERR_SEARCH_RESOLUTION' });
+    }
+  }
+}
+
+/** 仅供内建搜索 API 使用。自定义端点沿用普通地址校验。 */
+export async function resolveSearchAddresses(url) {
+  if (String(url) !== 'https://api.deepseek.com/anthropic/v1') throw new Error('非内建搜索端点');
+  return resolveFixedSearchHost('api.deepseek.com');
+}
+
+/** 只允许内建的 Bing 文字和图片搜索首跳，其他页面照常走 safeFetch。 */
+export async function safeSearchFetch(urlString, maxChars = 50000) {
+  validateLimit(maxChars, 'maxChars');
+  const raw = String(urlString);
+  const url = new URL(raw);
+  // www 文字页仅接受内建的两种请求形状。后续跳转仍逐跳走普通检查。
+  const text = 'https://www.bing.com/search?q=' + encodeURIComponent(url.searchParams.get('q') || '');
+  if (/[\x00-\x1f\x7f#]/.test(raw) || !url.searchParams.get('q')?.trim() ||
+      (raw !== text && raw !== text + '&format=rss' &&
+       !['https://cn.bing.com/search', 'https://www.bing.com/images/search'].includes(raw.split('?')[0]))) {
+    throw new Error('非内建搜索页面');
+  }
+  // 短缓存、合并在途请求与页面缓存前都要先核当前系统地址及解析器。
+  const addresses = await resolveFixedSearchHost(url.hostname);
+  return fetchText(raw, maxChars, searchTextCache, { url, addresses });
+}
+
+// 动态域名只来自同次 web_search 选中的公开结果。通用网页、固定搜索与取图不使用此入口。
+function checkResultHost(host) {
+  if (typeof host !== 'string' || host.length > 253 || net.isIP(host) ||
+      !/^[a-z0-9.-]+$/.test(host) || !/\.[a-z]{2,63}$/.test(host) ||
+      host.split('.').some(s => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(s)) ||
+      /\.(?:localhost|local|localdomain|internal|intranet|private|corp|lan|home|localnet|arpa|onion|alt|test|invalid|example)$/.test(host) ||
+      /(?:^|\.)example\.(?:com|org|net)$/.test(host)) {
+    throw new Error('搜索结果域名不符合要求');
+  }
+}
+
+function requireLocalResolver() {
+  const servers = dns.getServers();
+  if (!Array.isArray(servers) || !servers.includes(CDN_DNS)) throw new Error('本机未使用指定解析器');
+}
+
+// 只认可同一回答里从原主机连续指向最终 A 记录的链，不再解析别名。
+function checkResultAnswer(host, data) {
+  const fail = () => { throw new Error('搜索解析结果无效'); };
+  if (data.TC !== false || !Array.isArray(data.Answer)) fail();
+  for (const extra of [data.Authority, data.Additional]) {
+    if (extra !== undefined && (!Array.isArray(extra) || extra.length)) fail();
+  }
+  const name = raw => {
+    if (typeof raw !== 'string' || !/^[a-zA-Z0-9.-]+$/.test(raw)) fail();
+    const h = raw.toLowerCase().replace(/\.$/, '');
+    checkResultHost(h);
+    return h;
+  };
+  const aliases = new Map();
+  const owners = new Set();
+  for (const row of data.Answer) {
+    const owner = name(row.name);
+    if (row.TTL !== undefined && (!Number.isSafeInteger(row.TTL) || row.TTL < 0)) fail();
+    if (row.type === 1) owners.add(owner);
+    else if (row.type === 5 && !aliases.has(owner)) aliases.set(owner, name(row.data));
+    else fail();
+  }
+  if (owners.size !== 1) fail();
+  let end = host;
+  while (aliases.has(end)) {
+    if (owners.has(end)) fail();
+    const target = aliases.get(end);
+    aliases.delete(end);
+    end = target;
+  }
+  if (aliases.size || !owners.has(end)) fail();
+}
+
+function publicResultAddress(address, family) {
+  if (isPrivateIp(address)) return false;
+  if (family === 4) return !/^(?:192\.0\.2|192\.88\.99|198\.51\.100|203\.0\.113)\./.test(address);
+  // 仅接受原生全球单播，另排除特殊用途、文档及过渡前缀。
+  const ip = new URL('http://[' + address + ']/').hostname.slice(1, -1);
+  return /^[23][0-9a-f]{3}:/.test(ip) &&
+    !/^(?:2001:(?:[0-9a-f]{0,2}|1[0-9a-f]{2}):|2002:|3fff:(?:[0-9a-f]{0,3}):|2620:4f:8000:)/.test(ip);
+}
+
+async function resolveResultAddresses(host) {
+  // 绝对域名，不拼接本机搜索后缀。只有完整、全为代理占位的系统回答才有复核资格。
+  const rows = await lookupAll(host + '.');
+  if (!Array.isArray(rows) || !rows.length) throw new Error('搜索结果缺少地址');
+  let placeholders = 0;
+  for (const row of rows) {
+    if (!row || ![4, 6].includes(row.family) || net.isIP(row.address) !== row.family) {
+      throw new Error('搜索结果地址无效');
+    }
+    if (row.family === 4 && /^198\.1[89]\./.test(row.address)) placeholders++;
+    else if (!publicResultAddress(row.address, row.family)) throw new Error('搜索结果地址不可用');
+  }
+  if (!placeholders) return orderAddresses(rows);
+  if (placeholders !== rows.length) throw new Error('搜索结果地址混杂');
+  try {
+    return await readCdnA(host, { answers: null, strict: true, resultPage: true });
+  } catch {
+    throw new Error('搜索结果加密解析未通过');
+  }
+}
+
+/** 只供内建 web_search 当次新结果首跳。调用方核实来源。禁止共享正文与解析缓存。 */
+export async function safeSearchResultFetch(urlString, maxChars = 500000) {
+  validateLimit(maxChars, 'maxChars');
+  if (typeof urlString !== 'string' || /[\x00-\x20\x7f\\#]|%(?![a-f\d]{2})/i.test(urlString)) {
+    throw new Error('搜索结果 URL 无效');
+  }
+  const url = new URL(urlString);
+  if (url.href !== urlString || url.protocol !== 'https:' || url.port || url.username || url.password) {
+    throw new Error('只允许规范的 HTTPS 搜索结果');
+  }
+  checkResultHost(url.hostname);
+  const addresses = await resolveResultAddresses(url.hostname);
+  return fetchText(urlString, maxChars, new Map(), { url, addresses, noRedirect: true });
+}
+
+async function validateImageUrl(raw, from = null) {
+  try { return await validateFetchUrl(raw); }
+  catch (error) {
+    if (error.code !== 'ERR_DNS_ALL_FAKE_IP') throw error;
+    const url = new URL(String(raw).trim());
+    const host = url.hostname;
+    const expected = from
+      ? from.origin === 'https://gxh.vip.qq.com' && host === 'p.qpic.cn'
+      : QQ_CDN.has(host);
+    if (!expected || url.port || url.username || url.password ||
+        (url.protocol !== 'https:' && !(url.protocol === 'http:' && host === 'gchat.qpic.cn')) ||
+        !dns.getServers().includes(CDN_DNS)) throw error;
+    url.protocol = 'https:';
+    // 合并在途请求。每次先检查系统结果和解析器，只有满足条件才能使用短缓存。
+    if (!cdnLookups.has(host)) {
+      cdnLookups.set(host, readCdnA(host).finally(() => cdnLookups.delete(host)));
+    }
+    try { return { url, addresses: await cdnLookups.get(host) }; }
+    catch { throw new Error('图床加密解析未通过，已停止取图'); }
+  }
+}
+
 /** 抓取图片字节并返回 Buffer（带 SSRF 防护，且校验确实为图片）。 */
 export async function safeFetchBuffer(urlString, maxBytes = 8 * 1024 * 1024) {
   validateLimit(maxBytes, 'maxBytes');
   const MAX_REDIRECTS = 5;
-  let { url, addresses } = await validateFetchUrl(urlString);
+  let { url, addresses } = await validateImageUrl(urlString);
   for (let i = 0; i <= MAX_REDIRECTS; i++) {
     const result = await requestOnce(url, addresses, maxBytes, true);
     if ([301, 302, 303, 307, 308].includes(result.statusCode)) {
       if (!result.redirect) throw new Error(`重定向缺少 Location: ${result.statusCode}`);
       const next = new URL(result.redirect, url).toString();
-      ({ url, addresses } = await validateFetchUrl(next));
+      ({ url, addresses } = await validateImageUrl(next, url));
       continue;
     }
     if (result.statusCode < 200 || result.statusCode >= 300) {
-      throw new Error(`图片抓取失败：HTTP ${result.statusCode}`);
+      throw Object.assign(new Error(`图片抓取失败：HTTP ${result.statusCode}`), { statusCode: result.statusCode });
     }
     if (result.truncated) {
       throw new Error(`图片超过大小限制（${maxBytes} 字节）`);

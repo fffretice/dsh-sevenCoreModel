@@ -17,7 +17,7 @@ const res = (status, json) => ({ ok: status >= 200 && status < 300, status, json
   check('L3 非 status 链接忽略', !links.some((x) => x.statusId === 'foo'));
 }
 // 注解
-check('F1 注解含作者与正文', formatTweetAnnotation({ author: 'Kurage_8210', text: 'これには燐羽もびっくり🦋 #氷渡香名江実装決定' }).includes('@Kurage_8210') && formatTweetAnnotation({ author: 'a', text: 'x' }).includes('推文'));
+check('F1 注解含作者与正文', formatTweetAnnotation({ author: 'Kurage_8210', text: 'これには燐羽もびっくり🦋 #阿某実装決定' }).includes('@Kurage_8210') && formatTweetAnnotation({ author: 'a', text: 'x' }).includes('推文'));
 check('F2 正文截断 ≤200 且去 URL', formatTweetAnnotation({ author: 'a', text: 'https://t.co/x ' + '字'.repeat(500) }, 200).replace(/^［.*：/, '').length <= 201);
 check('F3 失败注解明确别猜', /别猜/.test(formatPreviewFailure()));
 // 开关/隐私
@@ -25,12 +25,12 @@ check('P1 默认 ownerOnly 只处理 owner', shouldPreviewLink({ isOwner: true }
 check('P2 ownerOnly=false 放开', shouldPreviewLink({ isOwner: false, cfg: { ...DEFAULT_LINK_PREVIEW, ownerOnly: false } }) === true);
 check('P3 enabled=false 全关', shouldPreviewLink({ isOwner: true, cfg: { ...DEFAULT_LINK_PREVIEW, enabled: false } }) === false);
 // 抓取：fx 成功
-const fxJson = { code: 200, tweet: { text: 'これには燐羽もびっくり🦋\n#氷渡香名江実装決定', author: { name: '倉〜下', screen_name: 'Kurage_8210' } } };
+const fxJson = { code: 200, tweet: { text: 'これには燐羽もびっくり🦋\n#阿某実装決定', author: { name: '倉〜下', screen_name: 'Kurage_8210' } } };
 const link = { statusId: '2119432571281158628', user: 'kurage_8210' };
 {
   const calls = [];
   const r = await fetchStatusPreview(link, { timeoutMs: 500, fetchImpl: async (url) => { calls.push(url); return res(200, fxJson); } });
-  check('F4 fx 成功返回作者/正文/来源', r.ok === true && r.author === 'Kurage_8210' && r.text.includes('氷渡香名江') && r.source === 'fx', JSON.stringify(r).slice(0, 100));
+  check('F4 fx 成功返回作者/正文/来源', r.ok === true && r.author === 'Kurage_8210' && r.text.includes('阿某') && r.source === 'fx', JSON.stringify(r).slice(0, 100));
   check('F5 只请求固定域', calls.length === 1 && calls[0].startsWith('https://api.fxtwitter.com/'), calls[0]);
 }
 // 抓取：fx 404 → vx 回退

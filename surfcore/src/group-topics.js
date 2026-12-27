@@ -10,7 +10,7 @@
 
 const HOUR = 3600 * 1000;
 
-// 通用兴趣词表：命中就算一次（可被 config 的 groupInterests 覆盖/补充）
+// 通用兴趣词表，可由 config 的 groupInterests 补充。
 const DEFAULT_TOPICS = {
   '手办/模型': ['手办', '景品', '高达', '拼装', '模型', '万代', '寿屋', 'MG', 'HG', 'RG', 'PG', 'GK', '雕像', '粘土人', 'figma', '手涂', '喷涂', '渗线', '水贴'],
   'PCR': ['PCR', '公主连结', '公主连接', '公会战', '抽卡', '井', '妈', '可可萝', '佩可', '凯露', '优衣'],
@@ -36,18 +36,42 @@ function normalizeTopicMap(cfg) {
   return map;
 }
 
-/** 数一条消息命中了哪些主题。 */
+// 简称可紧挨汉字，但落在更长的拉丁单词或编号里不能单独作证。
+function hasTopicWord(s, word) {
+  const part = /[\p{Script=Latin}\p{N}_]/u;
+  for (let i = s.indexOf(word); i !== -1; i = s.indexOf(word, i + 1)) {
+    if (part.test(word[0]) && part.test(s.charAt(i - 1))) continue;
+    // 保留简称后的独立数字（型号、版本）；数字后又连字母的仍是较长标识。
+    if (part.test(word.at(-1)) && /^\p{N}*[\p{Script=Latin}_]/u.test(s.slice(i + word.length))) continue;
+    return true;
+  }
+  return false;
+}
+
+/** 一条消息每类最多记一次，单字、跨类共用词都需同类的明确线索。 */
 function topicsOf(text, topicMap) {
-  const s = String(text || '');
+  // 只识别有明确前缀或路径的链接，避免吞掉编号后的术语。保留紧随链接的中文说明。
+  const link = /(?:https?:\/\/|www\.|(?<![a-z0-9.-])[a-z][a-z0-9.-]*\.[a-z]{2,}[/?#])[^\s<>"'，。！？；、：,;【】（）\[\]]*/gu;
+  const s = String(text || '').toLowerCase().replace(link, url => {
+    if (/[?#=&]/.test(url)) return ' ';
+    const caption = url.search(/(?<=[a-z0-9)])\p{Script=Han}/u);
+    return caption < 0 ? ' ' : ' ' + url.slice(caption);
+  });
   if (s.length < 2) return [];
-  const hit = [];
+  const owners = new Map();
   for (const [name, words] of Object.entries(topicMap)) {
     for (const w of words) {
-      if (!w) continue;
-      if (s.toLowerCase().includes(String(w).toLowerCase())) { hit.push(name); break; }
+      const word = String(w || '').trim().toLowerCase();
+      if ([...word].length < 2) continue;
+      if (!owners.has(word)) owners.set(word, name);
+      else if (owners.get(word) !== name) owners.set(word, null);
     }
   }
-  return hit;
+  const hit = new Set();
+  for (const [word, name] of owners) {
+    if (name !== null && !hit.has(name) && hasTopicWord(s, word)) hit.add(name);
+  }
+  return [...hit];
 }
 
 /** store: { groups: { [groupId]: { topic: [{n, lastAt}] } } } */

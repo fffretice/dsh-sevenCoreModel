@@ -175,8 +175,7 @@
   },
   "socialV2": {
     "promptCacheOrder": {
-      "enabled": true,
-      "timeBucketMs": 300000
+      "enabled": false
     },
     "enabled": true,
     "autoReplyCheckMs": 30000,
@@ -235,9 +234,6 @@
       "recommendedSleepMinMs": 300000,
       "recommendedSleepMaxMs": 7200000,
       "recommendedProbability": 0.05,
-      "answerWake": {
-        "enabled": "off"
-      },
       "recommendedKeywords": [],
       "recommendedAtMention": true,
       "recommendedNameMention": true,
@@ -249,6 +245,9 @@
       "maxWakePerHour": 12,
       "noActionLimit": 3,
       "maxWakeConfigReminders": 2,
+      "answerWake": {
+        "enabled": "off"
+      },
       "replyCheckSurviveMs": 600000
     },
     "closure": {
@@ -480,6 +479,37 @@
       "enabled": false,
       "note": "群聊静音：enabled=true 且 groups=[] 时会静音所有群；只想静音指定群请填 groups；要全部开放请保持 enabled=false",
       "groups": []
+    },
+    "topicOwnership": {
+      "enabled": true,
+      "mode": "live",
+      "holdCooldownMin": 10,
+      "windowMin": 10,
+      "maxHoldsPerWindow": 2
+    },
+    "socialInitiative": {
+      "enabled": true,
+      "mode": "shadow",
+      "policy": {},
+      "stateFile": "state/social-initiative.json",
+      "auditFile": "state/social-initiative-audit.jsonl"
+    },
+    "promptCompose": {
+      "enabled": false,
+      "shadow": true,
+      "dedupe": true,
+      "order": "attention",
+      "budget": {
+        "enabled": true,
+        "targetChars": 25900,
+        "warnChars": 26000,
+        "relevanceWeight": 40,
+        "stabilityBonus": 0,
+        "contextChars": 6000
+      }
+    },
+    "textObservations": {
+      "enabled": false
     }
   },
   "webSearch": {
@@ -773,12 +803,6 @@
         "max": 2000,
         "retentionDays": 60
       },
-      "textObservations": {
-        "enabled": false,
-        "judge": {
-          "dailyCallCap": 120
-        }
-      },
       "concepts": {
         "enabled": true,
         "batchMax": 12,
@@ -806,6 +830,12 @@
           "retryDelayMs": 1500,
           "staleLockMs": 900000,
           "compactMinConcepts": 500
+        }
+      },
+      "textObservations": {
+        "enabled": true,
+        "judge": {
+          "dailyCallCap": 120
         }
       }
     }
@@ -887,11 +917,6 @@
       "presendTokenCap": 60000,
       "prefetchTotalTimeoutMs": 6000,
       "presendModel": "deepseek-flash",
-      "actionFit": {
-        "enabled": true,
-        "minConfidence": 0.75,
-        "timeoutMs": 1800
-      },
       "killSwitch": false,
       "preferredFacts": 3,
       "minFactChars": 8,
@@ -908,12 +933,6 @@
       "qualityGate": true,
       "presendGlobalScope": true,
       "presendCrossWindowSimilarity": 0.8
-    }
-  },
-  "languageCore": {
-    "presendLookup": {
-      "enabled": "off",
-      "sampleRate": 1
     }
   },
   "pendingTriage": {
@@ -1012,5 +1031,11 @@
     "maxRecords": 5000,
     "warnChars": 350000,
     "attributionMode": "enforce"
+  },
+  "languageCore": {
+    "presendLookup": {
+      "enabled": "shadow",
+      "sampleRate": 0.5
+    }
   }
 }

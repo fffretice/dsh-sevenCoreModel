@@ -64,7 +64,7 @@ test('写回分类：管理员原话/约定/偏好不误杀，闲聊/问题/日�
   const date = '2026-11-10';
   const accept = [
     { text: '以后学马氏的东西丢我的群里就够了', source: 'qq-owner', date, createdAt: `${date}T12:00:00+08:00` },
-    { text: '我喜欢的是美铃', source: 'qq-owner', date, createdAt: `${date}T12:00:00+08:00` },
+    { text: '我喜欢的是示例角色', source: 'qq-owner', date, createdAt: `${date}T12:00:00+08:00` },
     { text: '说好我发呆的时候找你要音乐听的', source: 'qq-owner', date, createdAt: `${date}T12:00:00+08:00` },
     { text: '主要是这一点：不要让人觉得你有求必应', source: 'qq-owner', date, createdAt: `${date}T12:00:00+08:00` },
     { text: '记得是要发消息的图，而不是只说一声', source: 'qq-owner', date, createdAt: `${date}T12:00:00+08:00` },

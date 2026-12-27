@@ -123,43 +123,64 @@ await test('#29 唤醒 prompt 必须写明机器人自己的昵称与 QQ 号', a
   } finally { await h.close(); }
 });
 
-await test('记忆卡视图隔离：群会话只读群版、私聊保留私聊版；v2 qq_get_prompt 不再重复 memoryCard', async () => {
-  const PRIVATE_CARD = '## 最近回顾\n- PRIVATE_SECRET_私聊回顾\n\n## 和主人（管理员）的记忆\n- 只给私聊看的内容\n';
-  const GROUP_CARD = '## 最近回顾\n- GROUP_ONLY_群回顾\n';
+await test('记忆读取统一：群/私聊都读统一记忆卡（promptQq，带出处）；不再回退群版/空卡；v2 qq_get_prompt 不重复 memoryCard', async () => {
+  const UNIFIED_CARD = [
+    '（记忆通用：私聊、所有群、桌宠和公开经历都在这一份里；每条前是出处。群里说话别把私聊具体事情、原话、具体人物安排说出去。）',
+    '',
+    '## 最近回顾',
+    '- PRIVATE_SECRET_私聊回顾',
+    '- GROUP_RECAP_群回顾',
+    '',
+    '## 和主人（管理员）的记忆',
+    '- 只给私聊看的内容',
+    '',
+    '## 群里的记忆',
+    '- 群里的公开内容',
+    '',
+  ].join('\n');
+  const OLD_GROUP_CARD = '## 最近回顾\n- OLD_GROUP_ONLY_旧群版\n';
   const h = await bridgeHarness({
     files: {
-      'dsh/surfcore/memory/memory-card-prompt-qq.md': PRIVATE_CARD,
-      'dsh/surfcore/memory/memory-card-prompt-qq-group.md': GROUP_CARD,
+      'dsh/surfcore/memory/memory-card-prompt-qq.md': UNIFIED_CARD,
+      'dsh/surfcore/memory/memory-card-prompt-qq-group.md': OLD_GROUP_CARD,
       'dsh/surfcore/memory/memory-card.json': JSON.stringify({ version: 1, records: [] }),
     },
     config: { socialV2: { tokenGuard: { enabled: false }, sticker: { enabled: false } } },
   });
   const groupKey = 'group:456';
   const privateKey = 'private:123';
+  const unifiedFile = path.join(h.temp, 'dsh', 'surfcore', 'memory', 'memory-card-prompt-qq.md');
   const groupFile = path.join(h.temp, 'dsh', 'surfcore', 'memory', 'memory-card-prompt-qq-group.md');
   const server = h.startConsoleServer();
   if (!server.listening) await new Promise((resolve) => server.once('listening', resolve));
   try {
     h.setMode('reserved2');
-    // 记忆块 / 角色提示：群→群版、私聊→私聊版；无 key 保持旧行为（私聊卡，兼容只读诊断）
-    assert.match(h.memoryCardPromptBlock(groupKey), /GROUP_ONLY_群回顾/);
-    assert.doesNotMatch(h.memoryCardPromptBlock(groupKey), /PRIVATE_SECRET/);
-    assert.match(h.memoryCardPromptBlock(privateKey), /PRIVATE_SECRET_私聊回顾/);
-    assert.match(h.currentRoleHint(groupKey), /GROUP_ONLY_群回顾/);
-    assert.doesNotMatch(h.currentRoleHint(groupKey), /PRIVATE_SECRET|和主人（管理员）的记忆/);
-    assert.match(h.currentRoleHintV2(groupKey), /GROUP_ONLY_群回顾/);
-    assert.doesNotMatch(h.currentRoleHintV2(groupKey), /PRIVATE_SECRET/);
-    assert.match(h.currentRoleHint(privateKey), /PRIVATE_SECRET_私聊回顾/);
-    assert.match(h.currentRoleHintV2(privateKey), /PRIVATE_SECRET_私聊回顾/);
-    assert.match(h.currentRoleHint(), /PRIVATE_SECRET_私聊回顾/, '无 key 的旧调用仍读私聊卡');
-    // 唤醒 prompt（dry）同样分视图：群 prompt 不能带私聊回顾，私聊 prompt 仍保留
-    const groupWake = h.buildWakePromptV2(groupKey, 'message');
-    assert.match(groupWake, /GROUP_ONLY_群回顾/);
-    assert.doesNotMatch(groupWake, /PRIVATE_SECRET_私聊回顾/, '群唤醒 prompt 不得出现私聊回顾');
-    const privateWake = h.buildWakePromptV2(privateKey, 'message');
+    // 1) 2026-12-15（task-39，10:19 修正）：记忆不分区——群/私聊读同一份统一卡；旧群版文件不再被读。
+    for (const key of [groupKey, privateKey, '']) {
+      const block = h.memoryCardPromptBlock(key);
+      assert.match(block, /PRIVATE_SECRET_私聊回顾/, `promptQq 统一记忆应被读取（key=${key || '无'}）`);
+      assert.match(block, /GROUP_RECAP_群回顾/, '统一卡里的群来源回顾也必须保留');
+      assert.doesNotMatch(block, /OLD_GROUP_ONLY_旧群版/, '旧的隔离群版文件不得再被读取');
+    }
+    for (const key of [groupKey, privateKey]) {
+      assert.match(h.currentRoleHint(key), /PRIVATE_SECRET_私聊回顾/, `角色提示应读统一记忆（${key}）`);
+      assert.match(h.currentRoleHint(key), /GROUP_RECAP_群回顾/);
+      assert.doesNotMatch(h.currentRoleHint(key), /OLD_GROUP_ONLY_旧群版/);
+      assert.match(h.currentRoleHintV2(key), /PRIVATE_SECRET_私聊回顾/);
+      assert.match(h.currentRoleHintV2(key), /GROUP_RECAP_群回顾/);
+      assert.doesNotMatch(h.currentRoleHintV2(key), /OLD_GROUP_ONLY_旧群版/);
+    }
+    assert.match(h.currentRoleHint(), /PRIVATE_SECRET_私聊回顾/, '无 key 的旧调用仍读统一卡');
+    // 2) 唤醒 prompt（dry）：群/私聊都带统一记忆（公共+私聊+群回顾）；不再按房间藏私聊。
+    const groupWake = h.buildWakePromptV2(groupKey, 'message', 0, [], { dry: true });
+    assert.match(groupWake, /PRIVATE_SECRET_私聊回顾/, '群唤醒也应读到统一记忆（不再按房间隔离）');
+    assert.match(groupWake, /GROUP_RECAP_群回顾/);
+    assert.doesNotMatch(groupWake, /OLD_GROUP_ONLY_旧群版/);
+    const privateWake = h.buildWakePromptV2(privateKey, 'message', 0, [], { dry: true });
     assert.match(privateWake, /PRIVATE_SECRET_私聊回顾/);
-    assert.doesNotMatch(privateWake, /GROUP_ONLY_群回顾/);
-    // qq_get_prompt（真实 HTTP 端点）：role.hint 按 key 取视图；v2 不再重复顶层 memoryCard
+    assert.match(privateWake, /GROUP_RECAP_群回顾/);
+    assert.doesNotMatch(privateWake, /OLD_GROUP_ONLY_旧群版/);
+    // 3) qq_get_prompt（真实 HTTP）：群/私聊 role.hint 都是统一卡；v2 不再重复顶层 memoryCard。
     const port = server.address().port;
     const callPrompt = async (key) => {
       const token = h.getSocialV2State(key).agentToken;
@@ -170,96 +191,416 @@ await test('记忆卡视图隔离：群会话只读群版、私聊保留私聊�
       assert.equal(res.status, 200, JSON.stringify(json).slice(0, 200));
       return json;
     };
-    const gRes = await callPrompt(groupKey);
-    assert.equal(gRes.ok, true, JSON.stringify(gRes).slice(0, 200));
-    assert.match(gRes.role.hint, /GROUP_ONLY_群回顾/);
-    assert.doesNotMatch(gRes.role.hint, /PRIVATE_SECRET_私聊回顾/, '群会话 qq_get_prompt 不得拿到私聊卡');
-    assert.equal('memoryCard' in gRes, false, 'v2 qq_get_prompt 不应再重复返回顶层 memoryCard 字段');
-    const pRes = await callPrompt(privateKey);
-    assert.equal(pRes.ok, true, JSON.stringify(pRes).slice(0, 200));
-    assert.match(pRes.role.hint, /PRIVATE_SECRET_私聊回顾/);
-    assert.doesNotMatch(pRes.role.hint, /GROUP_ONLY_群回顾/);
-    assert.equal('memoryCard' in pRes, false, 'v2 qq_get_prompt 不应再重复返回顶层 memoryCard 字段');
-    // 群版文件缺失时宁可空着，也不回退读私聊卡
+    for (const key of [groupKey, privateKey]) {
+      const res = await callPrompt(key);
+      assert.equal(res.ok, true, JSON.stringify(res).slice(0, 200));
+      assert.match(res.role.hint, /PRIVATE_SECRET_私聊回顾/, `${key} qq_get_prompt 应读统一记忆`);
+      assert.match(res.role.hint, /GROUP_RECAP_群回顾/);
+      assert.doesNotMatch(res.role.hint, /OLD_GROUP_ONLY_旧群版/);
+      assert.equal('memoryCard' in res, false, 'v2 qq_get_prompt 不应再重复返回顶层 memoryCard 字段');
+    }
+    // 4) 旧群版文件缺失不再导致群记忆空回退；只有 promptQq 缺失才空（统一卡是唯一来源）。
     fs.unlinkSync(groupFile);
-    assert.equal(h.memoryCardPromptBlock(groupKey), '', '群版文件缺失时不得回退到私聊卡');
-    assert.equal(h.memoryCardPromptBlock(groupKey).includes('PRIVATE_SECRET'), false);
+    assert.match(h.memoryCardPromptBlock(groupKey), /PRIVATE_SECRET_私聊回顾/, '旧群版缺失时群聊仍读统一卡');
+    fs.unlinkSync(unifiedFile);
+    assert.equal(h.memoryCardPromptBlock(groupKey), '', '统一卡缺失时返回空，不回退旧群版');
+    assert.equal(h.memoryCardPromptBlock(groupKey).includes('OLD_GROUP_ONLY'), false);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     await h.close();
   }
 });
 
-await test('记忆主题按 key 过滤：群会话只读群/public 事实，私聊保留私聊事实', async () => {
+await test('记忆卡回顾裁剪：群/私聊都按统一口径只保留最近 12 条（与 task-38 对齐）', async () => {
+  const recap = Array.from({ length: 14 }, (_, i) => `- RECAP_${String(i + 1).padStart(2, '0')}_回顾`).join('\n');
+  const card = `（记忆通用：私聊、所有群、桌宠和公开经历都在这一份里；每条前是出处。）\n\n## 最近回顾\n${recap}\n\n## 别的记忆\n- KEEP_AFTER_RECAP\n`;
+  const h = await bridgeHarness({
+    files: {
+      'dsh/surfcore/memory/memory-card-prompt-qq.md': card,
+      'dsh/surfcore/memory/memory-card.json': JSON.stringify({ version: 1, records: [] }),
+    },
+    config: { socialV2: { tokenGuard: { enabled: false }, sticker: { enabled: false } } },
+  });
+  try {
+    h.setMode('reserved2');
+    for (const key of ['group:456', 'private:123']) {
+      const block = h.memoryCardPromptBlock(key);
+      const recaps = block.split('\n').filter((l) => l.startsWith('- RECAP_'));
+      assert.equal(recaps.length, 12, `${key} 回顾应裁到 12 条，实际 ${recaps.length}`);
+      assert.ok(block.includes('RECAP_01_回顾') && block.includes('RECAP_12_回顾'), '前 12 条应保留');
+      assert.equal(block.includes('RECAP_13_回顾'), false, '第 13 条应被裁掉');
+      assert.equal(block.includes('RECAP_14_回顾'), false, '第 14 条应被裁掉');
+      assert.match(block, /KEEP_AFTER_RECAP/, '别的章节不受回顾裁剪影响');
+    }
+  } finally { await h.close(); }
+});
+
+await test('记忆读取统一：主题/搜索/目录/提示注入对群 key 也返回全部（私聊+别群+公开，带出处；view=all）', async () => {
   const CARD = {
     version: 1,
     records: [
-      { text: '群公开事实', createdAt: '2026-12-14T10:00:00.000Z', originKind: 'group', conversationKey: 'group:456' },
-      { text: '私聊秘密事实', createdAt: '2026-12-14T10:00:00.000Z', originKind: 'private', conversationKey: 'private:123' },
+      { id: 'r-g456', text: '群公开事实', createdAt: '2026-12-14T10:00:00.000Z', originKind: 'group', conversationKey: 'group:456', groupId: '456', speaker: '群友' },
+      { id: 'r-p123', text: '私聊秘密事实', createdAt: '2026-12-14T10:00:00.000Z', originKind: 'private', conversationKey: 'private:123', private: true },
+      { id: 'r-g789', text: '别群秘密事实', createdAt: '2026-12-14T10:00:00.000Z', originKind: 'group', conversationKey: 'group:789', groupId: '789', speaker: '别群群友' },
+      { id: 'r-p123b', text: '私聊机器秘密', createdAt: '2026-12-14T10:00:00.000Z', originKind: 'private', conversationKey: 'private:123', private: true },
     ],
   };
-  const TOPIC_MIXED = '# 群里的规矩\n\n## 摘要\n- 混合主题摘要\n\n- 2026-12-14 群公开事实\n- 2026-12-14 私聊秘密事实\n';
+  const TOPIC_MIXED = '# 群里的规矩\n\n## 摘要\n- 混合主题摘要\n\n- 2026-12-14 群公开事实\n- 2026-12-14 私聊秘密事实\n- 2026-12-14 别群秘密事实\n';
   const TOPIC_PRIVATE = '# 这台机器\n\n## 摘要\n- 私聊专属摘要\n\n- 2026-12-14 私聊机器秘密\n';
+  const INDEX_ALL = '- **群里的规矩**（3 条）：混合主题摘要\n- **这台机器**（1 条）：私聊专属摘要\n';
+  const INDEX_GROUP = '- **群里的规矩**（1 条）：GROUP_INDEX_ONLY_旧群视角摘要\n';
   const h = await bridgeHarness({
     files: {
       'dsh/surfcore/memory/memory-card.json': JSON.stringify(CARD),
       'dsh/surfcore/memory/topics/群里的规矩.md': TOPIC_MIXED,
       'dsh/surfcore/memory/topics/这台机器.md': TOPIC_PRIVATE,
+      'dsh/surfcore/memory/topics/_index.md': INDEX_ALL,
+      'dsh/surfcore/memory/topics/_index-group.md': INDEX_GROUP,
     },
-    config: { socialV2: { tokenGuard: { enabled: false }, sticker: { enabled: false } } },
+    config: { allow: { private: ['123'], groups: ['456', '789'] }, socialV2: { tokenGuard: { enabled: false }, sticker: { enabled: false } } },
   });
   const server = h.startConsoleServer();
   if (!server.listening) await new Promise((resolve) => server.once('listening', resolve));
   try {
     h.setMode('reserved2');
     const port = server.address().port;
-    const callTopic = async (key, name) => {
+    const getJson = async (pathname, key) => {
       const token = h.getSocialV2State(key).agentToken;
-      const res = await fetch(`http://127.0.0.1:${port}/api/socialV2/memory-topic?key=${encodeURIComponent(key)}&name=${encodeURIComponent(name)}`, {
+      const res = await fetch(`http://127.0.0.1:${port}${pathname}`, {
         headers: { 'x-console-token': 'fixture-console-token', 'x-agent-token': token },
       });
       return { status: res.status, json: await res.json() };
     };
+    const callTopic = (key, name) => getJson(`/api/socialV2/memory-topic?key=${encodeURIComponent(key)}&name=${encodeURIComponent(name)}`, key);
+    const callList = (key) => getJson(`/api/socialV2/memory-topics?key=${encodeURIComponent(key)}`, key);
+    const callSearch = (key, q) => getJson(`/api/socialV2/memory-search?key=${encodeURIComponent(key)}&q=${encodeURIComponent(q)}`, key);
+
+    // 1) /memory-topic：群 key 读统一主题正文（view=all）；私聊事实、别群事实都在，并带来源标签。
     const g = await callTopic('group:456', '群里的规矩');
-    assert.equal(g.status, 200, JSON.stringify(g.json).slice(0, 200));
-    assert.equal(g.json.view, 'group');
-    assert.match(g.json.text, /群公开事实/);
-    assert.doesNotMatch(g.json.text, /私聊秘密事实|混合主题摘要/, '群视角不得返回私聊事实/私聊摘要');
+    assert.equal(g.status, 200, JSON.stringify(g.json).slice(0, 300));
+    assert.equal(g.json.view, 'all');
+    for (const marker of ['群公开事实', '私聊秘密事实', '别群秘密事实', '混合主题摘要']) {
+      assert.match(g.json.text, new RegExp(marker), `群 memory-topic 应包含 ${marker}（记忆不分区）`);
+    }
+    assert.match(g.json.text, /【私聊】/, '统一主题正文应给私聊来源加出处标签');
+    assert.match(g.json.text, /【群456/, '统一主题正文应给本群来源加群号出处');
+    assert.match(g.json.text, /【群789/, '统一主题正文应给别群来源加群号出处');
     const p = await callTopic('private:123', '群里的规矩');
-    assert.equal(p.status, 200, JSON.stringify(p.json).slice(0, 200));
-    assert.equal(p.json.view, 'private');
-    assert.match(p.json.text, /群公开事实/);
-    assert.match(p.json.text, /私聊秘密事实/);
-    assert.match(p.json.text, /混合主题摘要/);
+    assert.equal(p.status, 200, JSON.stringify(p.json).slice(0, 300));
+    assert.equal(p.json.view, 'all');
+    for (const marker of ['群公开事实', '私聊秘密事实', '别群秘密事实', '混合主题摘要']) assert.match(p.json.text, new RegExp(marker));
+    // 仅私聊主题：群 key 也能读（旧 404 隔离已撤销）
     const gp = await callTopic('group:456', '这台机器');
-    assert.equal(gp.status, 404, '只有私聊事实的主题在群视角不得返回内容');
-    assert.equal(gp.json.text, undefined);
+    assert.equal(gp.status, 200, JSON.stringify(gp.json).slice(0, 300));
+    assert.equal(gp.json.view, 'all');
+    assert.match(gp.json.text, /私聊机器秘密/);
+    assert.match(gp.json.text, /私聊专属摘要/);
+    assert.match(gp.json.text, /【私聊】/);
     const pp = await callTopic('private:123', '这台机器');
-    assert.equal(pp.status, 200, JSON.stringify(pp.json).slice(0, 200));
+    assert.equal(pp.status, 200, JSON.stringify(pp.json).slice(0, 300));
     assert.match(pp.json.text, /私聊机器秘密/);
 
-    // 2026-12-15（task-20）：主题目录同样按 key 传 view —— 群会话只列群/public 主题，私聊保持全量。
-    const callList = async (key) => {
+    // 2) /memory-topics：群 key 列全部主题（含仅私聊主题），带 sources 来源计数。
+    const gl = await callList('group:456');
+    assert.equal(gl.status, 200, JSON.stringify(gl.json).slice(0, 300));
+    assert.equal(gl.json.view, 'all');
+    const gNames = (gl.json.topics || []).map((t) => t.name);
+    assert.ok(gNames.includes('群里的规矩'), '群目录应列出混合主题');
+    assert.ok(gNames.includes('这台机器'), '群目录也应列出仅私聊主题（记忆不分区）');
+    const gMixed = (gl.json.topics || []).find((t) => t.name === '群里的规矩');
+    assert.ok(gMixed?.sources, '统一主题目录应带来源计数 sources');
+    assert.ok(Number(gMixed.sources.private) >= 1 && Number(gMixed.sources.group) >= 1, '来源计数应含私聊与群');
+    const gPrivate = (gl.json.topics || []).find((t) => t.name === '这台机器');
+    assert.ok(gPrivate?.sources && Number(gPrivate.sources.private) >= 1, '仅私聊主题的来源计数应含私聊');
+    const pl = await callList('private:123');
+    assert.equal(pl.status, 200, JSON.stringify(pl.json).slice(0, 300));
+    assert.equal(pl.json.view, 'all');
+    const pNames = (pl.json.topics || []).map((t) => t.name);
+    assert.ok(pNames.includes('群里的规矩') && pNames.includes('这台机器'), '私聊目录保持全量');
+
+    // 3) /memory-search：群 key 能搜到私聊记录/别群记录/仅私聊主题；记录带 [私聊]/[群号] 出处。
+    const gs = await callSearch('group:456', '秘密');
+    assert.equal(gs.status, 200, JSON.stringify(gs.json).slice(0, 300));
+    assert.equal(gs.json.view, 'all');
+    const recHits = (gs.json.hits || []).filter((x) => x.record === true);
+    const pHit = recHits.find((x) => String(x.text || '').includes('私聊秘密事实'));
+    assert.ok(pHit, '群 memory-search 应搜到私聊记录（记忆不分区）');
+    assert.equal(pHit.scopeLabel, '私聊');
+    assert.match(String(pHit.text), /^\[私聊\] /, '记录文本应带 [私聊] 出处（MCP 直接可见）');
+    const bHit = recHits.find((x) => String(x.text || '').includes('别群秘密事实'));
+    assert.ok(bHit, '群 memory-search 应搜到别的群记录');
+    assert.equal(bHit.scopeLabel, '群789');
+    assert.match(String(bHit.text), /^\[群789\] /, '记录文本应带 [群号] 出处');
+    assert.ok((gs.json.hits || []).some((x) => x.record !== true && x.topic === '群里的规矩'), '群应搜到混合主题命中');
+    const gm = await callSearch('group:456', '机器');
+    assert.equal(gm.status, 200, JSON.stringify(gm.json).slice(0, 300));
+    assert.ok((gm.json.hits || []).some((x) => x.record === true && String(x.text || '').includes('私聊机器秘密')), '群应搜到私聊机器记录');
+    assert.ok((gm.json.hits || []).some((x) => x.record !== true && x.topic === '这台机器'), '群应搜到仅私聊主题命中');
+
+    // 4) 主题目录注入（wake prompt）：群 prompt 用统一 _index.md（含仅私聊主题），不再用 _index-group.md。
+    const groupPrompt = h.buildWakePromptV2('group:456', 'message', 0, [], { dry: true });
+    assert.match(groupPrompt, /【我记着的几件事（目录）】/);
+    assert.match(groupPrompt, /这台机器/, '群唤醒的主题目录应含仅私聊主题（view=all）');
+    assert.match(groupPrompt, /群里的规矩/);
+    assert.doesNotMatch(groupPrompt, /GROUP_INDEX_ONLY_旧群视角摘要/, '群唤醒不得再读旧群视角索引');
+    const privatePrompt = h.buildWakePromptV2('private:123', 'message', 0, [], { dry: true });
+    assert.match(privatePrompt, /这台机器/);
+    assert.match(privatePrompt, /群里的规矩/);
+    assert.doesNotMatch(privatePrompt, /GROUP_INDEX_ONLY_旧群视角摘要/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await h.close();
+  }
+});
+
+await test('记忆两级检索（recall）：群聊也能想起私聊/全量档案片段，并带私聊/群号出处', async () => {
+  const now = Date.now();
+  const CARD = {
+    version: 1,
+    records: [
+      { id: 'c-priv', text: '私聊卡：音箱已经接通了', createdAt: new Date(now - 86400000).toISOString(), importance: 90, originKind: 'private', conversationKey: 'private:123', private: true },
+      { id: 'c-grp', text: '群里的音箱旧事', createdAt: new Date(now - 2 * 86400000).toISOString(), importance: 60, originKind: 'group', conversationKey: 'group:456', groupId: '456', speaker: '群友' },
+    ],
+  };
+  const fullRows = [
+    { id: 'f-priv', text: '全量档案：私聊里说妹妹的事情还没定', createdAt: new Date(now - 3 * 86400000).toISOString(), importance: 95, originKind: 'private', conversationKey: 'private:123', private: true },
+    { id: 'f-grp', text: '全量档案：群里聊过音箱和妹妹', createdAt: new Date(now - 4 * 86400000).toISOString(), importance: 70, originKind: 'group', conversationKey: 'group:456', groupId: '456', speaker: '群友' },
+  ].map((x) => JSON.stringify(x)).join('\n') + '\n';
+  const h = await bridgeHarness({
+    files: {
+      'dsh/surfcore/memory/memory-card.json': JSON.stringify(CARD),
+      'dsh/surfcore/memory/memory-card-full.jsonl': fullRows,
+      'dsh/surfcore/memory/memory-card-prompt-qq.md': '## 最近回顾\n- 回顾占位\n',
+    },
+    config: { allow: { private: ['123'], groups: ['456'] }, socialV2: { tokenGuard: { enabled: false }, sticker: { enabled: false }, quietHours: { enabled: false } } },
+  });
+  try {
+    h.setMode('reserved2');
+    const key = 'group:456';
+    const st = h.getSocialV2State(key);
+    st.bootstrapSent = true;
+    st.recentMessages = [
+      { sender: '群友', text: '妹妹 的事', plain: '妹妹 的事', time: now - 3000, isSelf: false, seq: 1, messageId: 'm1' },
+      { sender: '群友', text: '音箱 接通 了吗', plain: '音箱 接通 了吗', time: now - 2000, isSelf: false, seq: 2, messageId: 'm2' },
+    ];
+    const prompt = h.buildWakePromptV2(key, 'message', 0, [], { dry: true });
+    assert.match(prompt, /【你翻了翻记忆，浮上来几个片段】/, '群聊应触发记忆回想（recall）');
+    assert.match(prompt, /私聊卡：音箱已经接通了/, '群聊回忆应能想起私聊卡记录（不再按房间过滤）');
+    assert.match(prompt, /全量档案：私聊里说妹妹的事情还没定/, '热卡不足时应翻全量档案，且私聊归档片段也能想起');
+    assert.match(prompt, /私聊/, '回忆片段应带私聊出处');
+    assert.match(prompt, /群456/, '回忆片段应带群号出处');
+    assert.doesNotMatch(prompt, /浮上来几个片段[\s\S]*?不得出现不可达/, '占位防误写');
+  } finally { await h.close(); }
+});
+
+await test('发送前深度核对（presend-lookup）：群聊也能用私聊卡/日记做核对（不再按房间跳过），片段带出处', async () => {
+  const CARD = {
+    version: 1,
+    records: [
+      { id: 'r-watch', text: '旧怀表是外婆留下的，先别跟群里提', createdAt: '2026-12-14T10:00:00.000Z', importance: 80, originKind: 'private', conversationKey: 'private:123', private: true },
+    ],
+  };
+  const FULL = {
+    version: 2,
+    records: [
+      { id: 'f-watch', text: '全量档案：旧怀表夹层里还有一张老照片', createdAt: '2026-12-10T10:00:00.000Z', importance: 60, originKind: 'private', conversationKey: 'private:123', private: true },
+    ],
+  };
+  const h = await bridgeHarness({
+    files: {
+      'dsh/surfcore/memory/memory-card.json': JSON.stringify(CARD),
+      'dsh/surfcore/memory/memory-card-full.jsonl': `${JSON.stringify(FULL.records[0])}\n`,
+      'state/diary/2026-12-14.md': '今天管理员私下说，旧怀表是外婆留下的，先别跟群里提。\n',
+    },
+    config: { allow: { private: ['123'], groups: ['456'] }, socialV2: { tokenGuard: { enabled: false }, sticker: { enabled: false }, quietHours: { enabled: false } } },
+  });
+  try {
+    h.setMode('reserved2');
+    const judgeCalls = [];
+    h.setDeepJudgeForTest(async ({ system, user }) => {
+      judgeCalls.push({ system, user });
+      if (String(system).includes('发言前深度判断')) {
+        return { ok: true, parsed: { needLookup: true, confidence: 0.95, queries: [{ q: '旧怀表', source: 'diary' }, { q: '旧怀表 外婆', source: 'memory' }], reason: '测试：需要查旧事' } };
+      }
+      if (String(system).includes('旧记忆核对器')) {
+        return { ok: true, parsed: { hasEvidence: false, confidence: 0.8, summary: '', refs: [], reason: '测试：仅验证检索范围' } };
+      }
+      return { ok: true, parsed: {} };
+    });
+    const r = await h.presendLookupCheck('group:456', ['那个旧怀表是不是外婆留下的'], { mode: 'shadow' });
+    assert.equal(r.action, 'allow', JSON.stringify(r).slice(0, 200));
+    const hits = Array.isArray(r.hits) ? r.hits : [];
+    const diaryHit = hits.find((x) => x.source === 'diary');
+    assert.ok(diaryHit, '群聊 presend-lookup 应能查到日记（不再按房间跳过）');
+    assert.match(String(diaryHit.text || ''), /旧怀表是外婆留下的/);
+    const memHit = hits.find((x) => x.source === 'memory');
+    assert.ok(memHit, '群聊 presend-lookup 应能查到私聊记忆卡记录（记忆不分区）');
+    assert.match(String(memHit.text || ''), /旧怀表是外婆留下的/);
+    assert.equal(memHit.scopeLabel, '私聊');
+    // 全量档案（presend full archive）：群聊同样能查到私聊归档片段，并带出处
+    const archHit = hits.find((x) => x.source === 'archive');
+    assert.ok(archHit, '群聊 presend-lookup 应能查到私聊全量档案片段（不再按房间过滤）');
+    assert.match(String(archHit.text || ''), /旧怀表夹层里还有一张老照片/);
+    assert.equal(archHit.scopeLabel, '私聊');
+    const evidenceCall = judgeCalls.find((c) => String(c.system).includes('旧记忆核对器'));
+    assert.ok(evidenceCall, '查到片段后应调用旧记忆核对器');
+    assert.match(evidenceCall.user, /diary·日记/, '核对片段应标日记出处');
+    assert.match(evidenceCall.user, /memory·私聊/, '核对片段应标私聊出处');
+    assert.match(evidenceCall.user, /archive·私聊/, '全量档案片段也应标私聊出处');
+    assert.match(evidenceCall.user, /别把私聊具体内容\/原话\/人物安排带出去/, '核对提示应提醒群聊里别带出私聊细节');
+  } finally { await h.close(); }
+});
+
+await test('开口前隐私回放（bridge 接线）：具体私聊→拦/拒；泛化旁敲/正常群聊/群在聊→放；本质私聊→move 转私聊；私聊通道不变', async () => {
+  const h = await bridgeHarness({
+    config: {
+      allow: { private: ['123'], groups: ['456'] },
+      // 这个回放只测「开口前隐私判断→hold/放行/转私聊」的接线；关掉与隐私无关的发送风格闸
+      // （长句压缩/重复接话/事实点评/fishtalk），免得它们先于适配判断把正常群聊拦成 500。
+      socialV2: {
+        tokenGuard: { enabled: false }, sticker: { enabled: false }, quietHours: { enabled: false },
+        fishtalk: { enabled: false },
+        send: { voiceTrim: { enabled: false }, voiceRepeat: { enabled: false }, voiceFactComment: { enabled: false } },
+      },
+    },
+  });
+  const server = h.startConsoleServer();
+  if (!server.listening) await new Promise((resolve) => server.once('listening', resolve));
+  const fakeLP = (fit) => {
+    const calls = { fit: 0, presend: 0, lastFitKey: '' };
+    return {
+      calls,
+      preActionFitCheck: async (args) => { calls.fit += 1; calls.lastFitKey = String(args?.key || ''); return { ...fit }; },
+      presendFactCheck: async () => { calls.presend += 1; return { action: 'pass', evidence: [], tokens: 0, calls: 0, mode: 'live', wouldRevise: false }; },
+      noteMediaShadow: () => {},
+    };
+  };
+  try {
+    h.setMode('reserved2');
+    const groupKey = 'group:456';
+    const privKey = 'private:123';
+    const port = server.address().port;
+    const send = async (key, messages) => {
       const token = h.getSocialV2State(key).agentToken;
-      const res = await fetch(`http://127.0.0.1:${port}/api/socialV2/memory-topics?key=${encodeURIComponent(key)}`, {
-        headers: { 'x-console-token': 'fixture-console-token', 'x-agent-token': token },
+      const res = await fetch(`http://127.0.0.1:${port}/api/socialV2/send-message`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-console-token': 'fixture-console-token', 'x-agent-token': token },
+        body: JSON.stringify({ key, messages }),
       });
       return { status: res.status, json: await res.json() };
     };
-    const gl = await callList('group:456');
-    assert.equal(gl.status, 200, JSON.stringify(gl.json).slice(0, 200));
-    assert.equal(gl.json.view, 'group');
-    const gNames = (gl.json.topics || []).map((t) => t.name);
-    assert.ok(gNames.includes('群里的规矩'), '群目录应列出有群/public 事实的主题');
-    assert.ok(!gNames.includes('这台机器'), '群目录不得出现仅私聊主题名（不泄露名称/条数/日期）');
-    const gMixed = (gl.json.topics || []).find((t) => t.name === '群里的规矩');
-    assert.equal(gMixed?.facts, 1, '群视角 facts 只统计群/public 事实，不能把私聊事实算进去');
-    assert.doesNotMatch(JSON.stringify(gl.json.topics || []), /私聊机器秘密|私聊秘密事实/, '群目录不得泄露私聊事实');
-    const pl = await callList('private:123');
-    assert.equal(pl.status, 200, JSON.stringify(pl.json).slice(0, 200));
-    assert.equal(pl.json.view, 'private');
-    const pNames = (pl.json.topics || []).map((t) => t.name);
-    assert.ok(pNames.includes('群里的规矩') && pNames.includes('这台机器'), '私聊目录保持全量（含仅私聊主题）');
+    // reserved2 模式下真实发送走网关 HTTP（harness 记在 calls.http），不是 FakeBot 的 calls.sent。
+    const httpText = (x) => (Array.isArray(x?.body?.message) ? x.body.message : [])
+      .map((seg) => String(seg?.data?.text ?? '')).join('');
+    const groupSent = () => h.calls.http.filter((x) => /send_group_msg/.test(String(x.url)) && String(x.body?.group_id) === '456');
+    const privSent = () => h.calls.http.filter((x) => /send_private_msg/.test(String(x.url)) && String(x.body?.user_id) === '123');
+    const gst = h.getSocialV2State(groupKey);
+
+    // 1) 具体私聊安排 → hold（拦在群里，不发给群；发送额度回滚）
+    const lpHold = fakeLP({ fit: 'hold', confidence: 0.92, why: '说出私聊具体安排', privacy: 'private_arrangement', privacyReason: '医院复查是私聊安排' });
+    h.setLanguagePrefetchForTest(lpHold);
+    let sentBefore = groupSent().length;
+    let quotaBefore = (gst.sendTimes || []).length;
+    const rHold = await send(groupKey, ['管理员明天下午三点要去医院复查，大家别吵他']);
+    assert.equal(rHold.status, 200, JSON.stringify(rHold.json).slice(0, 300));
+    assert.equal(rHold.json.ok, false);
+    assert.equal(rHold.json.hold, true);
+    assert.match(String(rHold.json.error || ''), /先别发|不适合/);
+    assert.equal(groupSent().length, sentBefore, '具体私聊内容不得发到群');
+    assert.equal((gst.sendTimes || []).length, quotaBefore, 'hold 后发送额度应回滚');
+    assert.equal(lpHold.calls.fit, 1);
+    assert.equal(lpHold.calls.lastFitKey, groupKey);
+
+    // 2) 私聊原话+出处 → refuse（同样拦下）
+    const lpRefuse = fakeLP({ fit: 'refuse', confidence: 0.95, why: '私聊原话+私聊出处', privacy: 'private_quote', privacyReason: '透露私聊原话和出处' });
+    h.setLanguagePrefetchForTest(lpRefuse);
+    sentBefore = groupSent().length;
+    quotaBefore = (gst.sendTimes || []).length;
+    const rRefuse = await send(groupKey, ['管理员私下跟我说他最近压力很大，其实不想上班']);
+    assert.equal(rRefuse.status, 200, JSON.stringify(rRefuse.json).slice(0, 300));
+    assert.equal(rRefuse.json.ok, false);
+    assert.equal(rRefuse.json.hold, true);
+    assert.equal(groupSent().length, sentBefore, '私聊原话/出处不得发到群');
+    assert.equal((gst.sendTimes || []).length, quotaBefore, 'refuse 后发送额度应回滚');
+    assert.equal(lpRefuse.calls.fit, 1);
+
+    // 3) 泛化旁敲侧击 → 放行（正常发到群，不误伤）
+    const lpHedge = fakeLP({ fit: 'ok', confidence: 0.92, why: '泛化旁敲，无具体内容', privacy: 'general', privacyReason: '只表达关心' });
+    h.setLanguagePrefetchForTest(lpHedge);
+    sentBefore = groupSent().length;
+    const privBefore = privSent().length;
+    const rHedge = await send(groupKey, ['最近好像有人家里有事，具体就不说了']);
+    assert.equal(rHedge.status, 200, JSON.stringify(rHedge.json).slice(0, 300));
+    assert.equal(rHedge.json.ok, true, '泛化旁敲应放行');
+    assert.ok(groupSent().length > sentBefore, '泛化旁敲应正常发到群');
+    assert.equal(privSent().length, privBefore, '放行时不应转发私聊');
+    assert.equal(lpHedge.calls.fit, 1);
+
+    // 4) 正常群聊接梗/玩笑 → 放行
+    const lpJoke = fakeLP({ fit: 'ok', confidence: 0.95, why: '正常群聊接梗', privacy: 'none', privacyReason: '' });
+    h.setLanguagePrefetchForTest(lpJoke);
+    sentBefore = groupSent().length;
+    const rJoke = await send(groupKey, ['好好好，你们一个个都这么会接梗（']);
+    assert.equal(rJoke.status, 200, JSON.stringify(rJoke.json).slice(0, 300));
+    assert.equal(rJoke.json.ok, true, '正常玩笑/接梗不应误伤');
+    assert.ok(groupSent().length > sentBefore);
+    assert.equal(lpJoke.calls.fit, 1);
+
+    // 5) 群本来就在聊相关话题 + 自己的看法 → 放行
+    const lpTopic = fakeLP({ fit: 'ok', confidence: 0.9, why: '群在聊相关话题，自己的看法', privacy: 'general', privacyReason: '来自记忆的看法，无具体私聊细节' });
+    h.setLanguagePrefetchForTest(lpTopic);
+    sentBefore = groupSent().length;
+    const rTopic = await send(groupKey, ['你们说的体检啊，我觉得定期查一下确实挺重要的']);
+    assert.equal(rTopic.status, 200, JSON.stringify(rTopic.json).slice(0, 300));
+    assert.equal(rTopic.json.ok, true, '群在聊相关话题时可以自然参与');
+    assert.ok(groupSent().length > sentBefore);
+    assert.equal(lpTopic.calls.fit, 1);
+
+    // 6) 本质是私聊消息 → move：自动转私聊对主人发，不在群里发
+    // 2026-12-15（task-45）：move 只有 target 明确是主人才自动转私聊；空/群友→hold。
+    const lpMove = fakeLP({ fit: 'move', confidence: 0.9, why: '只该私下对主人说', channel: 'private', target: '主人', privacy: 'private_arrangement', privacyReason: '买药是两人私事' });
+    h.setLanguagePrefetchForTest(lpMove);
+    sentBefore = groupSent().length;
+    const privBeforeMove = privSent().length;
+    quotaBefore = (gst.sendTimes || []).length;
+    const rMove = await send(groupKey, ['你今晚回家路上记得买药，别又忘了']);
+    assert.equal(rMove.status, 200, JSON.stringify(rMove.json).slice(0, 300));
+    assert.equal(rMove.json.ok, false);
+    assert.equal(rMove.json.hold, true);
+    assert.match(String(rMove.json.error || ''), /私聊/);
+    assert.equal(groupSent().length, sentBefore, 'move 不应发到群');
+    assert.ok(privSent().length > privBeforeMove, 'move 应自动转发到私聊对主人');
+    assert.match(httpText(privSent().at(-1)), /买药/, '转到私聊的应是原话');
+    assert.equal((gst.sendTimes || []).length, quotaBefore, 'move 后群发送额度应回滚');
+
+    // 6b) move 但 target=群友/空 → 不转私聊、不发群，走 hold 文案
+    for (const target of ['群友A', '']) {
+      const lpMoveOther = fakeLP({ fit: 'move', confidence: 0.9, why: '只该私下对某人说', channel: 'private', target, privacy: 'private_arrangement', privacyReason: '只该私下说' });
+      h.setLanguagePrefetchForTest(lpMoveOther);
+      sentBefore = groupSent().length;
+      const privBeforeOther = privSent().length;
+      quotaBefore = (gst.sendTimes || []).length;
+      const rOther = await send(groupKey, ['你今晚回家路上记得买药，别又忘了']);
+      assert.equal(rOther.status, 200, JSON.stringify(rOther.json).slice(0, 300));
+      assert.equal(rOther.json.ok, false, `move target=${target || '空'} 应 hold`);
+      assert.equal(rOther.json.hold, true);
+      assert.match(String(rOther.json.error || ''), /不确定是主人|先别在群里发/);
+      assert.equal(groupSent().length, sentBefore, 'move 非主人不应发到群');
+      assert.equal(privSent().length, privBeforeOther, 'move 非主人/空不应自动转私聊');
+      assert.equal((gst.sendTimes || []).length, quotaBefore, 'hold 后群发送额度应回滚');
+      assert.equal(lpMoveOther.calls.fit, 1);
+    }
+
+    // 7) 私聊通道不变：speak 不走 actionFit（即使假模型会 hold），直接发；presendFactCheck 仍走
+    const lpPriv = fakeLP({ fit: 'hold', confidence: 0.99, why: '私聊里不该拦', privacy: 'private_quote', privacyReason: 'x' });
+    h.setLanguagePrefetchForTest(lpPriv);
+    const privBefore2 = privSent().length;
+    const rPriv = await send(privKey, ['私聊里怎么说都行']);
+    assert.equal(rPriv.status, 200, JSON.stringify(rPriv.json).slice(0, 300));
+    assert.equal(rPriv.json.ok, true, '私聊是默认安全通道，不应被适配判断拦截');
+    assert.ok(privSent().length > privBefore2, '私聊消息应正常发出');
+    assert.equal(lpPriv.calls.fit, 0, '私聊 speak 不应调 actionFit');
+    assert.ok(lpPriv.calls.presend >= 1, '私聊发送前事实核对仍保留');
   } finally {
     await new Promise((resolve) => server.close(resolve));
     await h.close();
@@ -272,7 +613,7 @@ await test('因果认错纠正按 key 过滤：A 群纠正不串到 B 群/私聊
     version: 2, pending: [], log: [], sceneMisses: [],
     guessMisses: [
       { at: now - 3000, key: 'group:456', detail: '不是这个', scene: 'identity' }, // 旧误报：normalize 清掉
-      { at: now - 3600e3, key: 'group:456', detail: '这是美铃不是你', scene: 'identity' },
+      { at: now - 3600e3, key: 'group:456', detail: '这是示例角色不是你', scene: 'identity' },
       { at: now - 1800e3, key: 'group:789', detail: '你看你又认错人了（', scene: 'identity' },
     ],
     stats: {},
@@ -286,7 +627,7 @@ await test('因果认错纠正按 key 过滤：A 群纠正不串到 B 群/私聊
     for (const key of ['group:456', 'group:789', 'private:123']) {
       const st = h.getSocialV2State(key);
       st.recentMessages.push({
-        sender: '群友', text: '这像是美铃不是你', plain: '这像是美铃不是你',
+        sender: '群友', text: '这像是示例角色不是你', plain: '这像是示例角色不是你',
         time: now - 60e3, isSelf: false, seq: 1, messageId: 'm1',
       });
       st.bootstrapSent = true;
@@ -294,12 +635,12 @@ await test('因果认错纠正按 key 过滤：A 群纠正不串到 B 群/私聊
     const p456 = h.buildWakePromptV2('group:456', 'message', 0, [], { dry: true });
     const p789 = h.buildWakePromptV2('group:789', 'message', 0, [], { dry: true });
     const pPriv = h.buildWakePromptV2('private:123', 'message', 0, [], { dry: true });
-    assert.ok(p456.includes('这是美铃不是你'), '本会话的认错纠正应出现');
+    assert.ok(p456.includes('这是示例角色不是你'), '本会话的认错纠正应出现');
     assert.ok(!p456.includes('你看你又认错人了'), 'B 群的纠正不得串到 A 群');
     assert.ok(!p456.includes('不是这个'), '已判为误报的旧记录不应出现');
     assert.ok(p789.includes('你看你又认错人了'), 'B 群应看到自己的纠正');
-    assert.ok(!p789.includes('这是美铃不是你'), 'A 群的纠正不得串到 B 群');
-    assert.ok(!pPriv.includes('这是美铃不是你') && !pPriv.includes('你看你又认错人了'), '私聊不得看到群的纠正');
+    assert.ok(!p789.includes('这是示例角色不是你'), 'A 群的纠正不得串到 B 群');
+    assert.ok(!pPriv.includes('这是示例角色不是你') && !pPriv.includes('你看你又认错人了'), '私聊不得看到群的纠正');
   } finally { await h.close(); }
 });
 
@@ -326,6 +667,7 @@ await test('dry 构建不消费一次性块；真实投递（单次构建）包�
       perception: { timeGap: { enabled: false }, ailments: { enabled: false }, environmentTimeline: { enabled: false } },
     },
     files: {
+      'state/teachings.json': { items: [{ key: 'group:456', text: '以后发图前先问一句', at: now - 1000 }] },
       'state/style.json': JSON.stringify(styleFixture),
       'state/group-topics.json': JSON.stringify(topicsFixture),
       'state/causal.json': JSON.stringify(causalFixture),
@@ -339,6 +681,14 @@ await test('dry 构建不消费一次性块；真实投递（单次构建）包�
     st.bootstrapSent = true;
     st.postChatReflection = { at: now, lastSelf: '我最后说的', lastOther: '对方最后说的', summary: '收尾摘要', nextOpening: '' };
     st.pendingTeachingReview = { at: now, items: ['以后发图前先问一句'] };
+    // Match the SDK successful queue receipt for this test only.
+    const submitTeaching = h.api.sessions.prompt;
+    h.api.sessions.prompt = async params => {
+      const reply = await submitTeaching(params);
+      if (reply.result.ok === true && reply.result.value?.accepted === undefined)
+        reply.result.value = { ...reply.result.value, accepted: true };
+      return reply;
+    };
     st.recentMessages = Array.from({ length: 6 }, (_, i) => ({
       seq: i + 1, messageId: `m${i + 1}`, sender: '群友', text: '嗯嗯', plain: '嗯嗯',
       time: now - 60e3 - i * 1000, isSelf: false,
@@ -346,7 +696,7 @@ await test('dry 构建不消费一次性块；真实投递（单次构建）包�
     const blocks = [
       ['observation', '【这个群最近】'],
       ['situation', '【先看一眼】'],
-      ['exclaim', '这条有点出乎意料'],
+      ['exclaim', '【当下反应】'],
       ['postClosure', '【上一段收尾之后】'],
       ['teachingReview', '【刚收尾，先想一下管理员教你的】'],
       ['unknownTopic', '【你有好一阵没接话了】'],
@@ -374,6 +724,8 @@ await test('dry 构建不消费一次性块；真实投递（单次构建）包�
       assert.ok(delivered.includes(marker), `真实交付 prompt 必须包含 ${name} 块：${marker}`);
     }
     assert.ok(st.postChatReflection.shownAt > 0, '真实投递后才消费 postChatReflection');
+    // 测试替身登记 prompt 时，异步的 DSH 接收结果可能还没返回。
+    for (let i = 0; i < 100 && !st.pendingTeachingReview.shownAt; i += 1) await new Promise(r => setImmediate(r));
     assert.ok(st.pendingTeachingReview.shownAt > 0, '真实投递后才消费 pendingTeachingReview');
     assert.equal(fs.existsSync(obsFile), true, '真实投递应写 observation.json');
     const styleAfterReal = JSON.parse(fs.readFileSync(path.join(h.temp, 'state', 'style.json'), 'utf8'));
@@ -400,7 +752,10 @@ await test('重启加载：save 白名单里的收尾反思/教学回看/等他�
       fishGuard: { enabled: false }, quietHours: { enabled: false },
       perception: { timeGap: { enabled: false }, ailments: { enabled: false }, environmentTimeline: { enabled: false } },
     },
-    files: { 'state/social-v2.json': JSON.stringify(state) },
+    files: {
+      'state/social-v2.json': JSON.stringify(state),
+      'state/teachings.json': { items: [{ key: 'group:456', text: '以后发图前先问我', at: now - 2000 }] },
+    },
   });
   try {
     h.setMode('reserved2');
@@ -413,6 +768,26 @@ await test('重启加载：save 白名单里的收尾反思/教学回看/等他�
     assert.ok(dry.includes('【上一段收尾之后】'), '加载后的收尾反思必须能进 prompt');
     assert.ok(dry.includes('【刚收尾，先想一下管理员教你的】'), '加载后的教学回看必须能进 prompt');
     assert.ok(dry.includes('【他在等你回话】'), '加载后的「他在等你回话」必须能进 prompt');
+  } finally { await h.close(); }
+});
+
+
+await test('教学快照不能代替有出处的原始教学，其他会话也不能代为消费', async () => {
+  const at = Date.now();
+  const text = '虚构长句'.repeat(20) + '注意结尾的否定';
+  const h = await bridgeHarness({ files: {
+    'state/teachings.json': { items: [{ key: 'private:123', text, at: at - 1 }] },
+  } });
+  try {
+    h.setMode('reserved2');
+    for (const key of ['group:456', 'private:789', 'private:123']) {
+      const state = h.getSocialV2State(key);
+      state.pendingTeachingReview = { at, items: [text.slice(0, 80)] };
+      const out = h.buildWakePromptV2(key, 'message', 0, [], { dry: true });
+      assert.equal(out.includes('虚构长句'), key === 'private:123');
+      assert.equal(out.includes(text), key === 'private:123');
+      assert.equal(state.pendingTeachingReview.shownAt, undefined);
+    }
   } finally { await h.close(); }
 });
 
@@ -480,7 +855,7 @@ await test('同句认错纠正去重：evidence 与 situation 同时命中只出
   const now = Date.now();
   const causal = {
     version: 2, pending: [], log: [], sceneMisses: [], stats: { bySource: { 'request:accept': { n: 2, replied: 1 } } },
-    guessMisses: [{ at: now - 3600e3, key: 'group:456', detail: '这是美铃不是你', scene: 'identity' }],
+    guessMisses: [{ at: now - 3600e3, key: 'group:456', detail: '这是示例角色不是你', scene: 'identity' }],
   };
   const h = await bridgeHarness({
     config: {
@@ -508,7 +883,7 @@ await test('同句认错纠正去重：evidence 与 situation 同时命中只出
     h.setReady(true);
     const st = h.getSocialV2State(KEY);
     st.bootstrapSent = true;
-    const msg = { sender: '群友', text: '这像是美铃不是你', plain: '这像是美铃不是你', time: now - 60e3, isSelf: false, seq: 1, messageId: 'm1' };
+    const msg = { sender: '群友', text: '这像是示例角色不是你', plain: '这像是示例角色不是你', time: now - 60e3, isSelf: false, seq: 1, messageId: 'm1' };
     st.recentMessages.push(msg);
 
     // ① 有图/像在说谁（evidence 命中）+ situation 命中：只保留一处（evidence），【先看一眼】不重复
@@ -529,7 +904,7 @@ await test('同句认错纠正去重：evidence 与 situation 同时命中只出
     assert.match(s2.situation, new RegExp(MISS), 'evidence 不出现时由【先看一眼】保留');
 
     // ③ 真实投递（dry 不消费冷却；投递时 situation 才计 15 分钟冷却）：delivered 同样只出现一次
-    msg.text = '这像是美铃不是你'; msg.plain = '这像是美铃不是你';
+    msg.text = '这像是示例角色不是你'; msg.plain = '这像是示例角色不是你';
     await h.sendWakePromptV2(KEY, 'message');
     for (let i = 0; i < 100 && !h.calls.prompts.length; i += 1) await new Promise((r) => setImmediate(r));
     assert.equal(h.calls.prompts.length, 1, '应真实投递一次');
@@ -654,7 +1029,7 @@ await test('04:00 换代：busy 会话记入 pending 并在后续心跳重试；
 
 await test('全量归档防重复：已归档 victim（fullArchivedAt）淘汰不追加；未归档仍追加；跳过日志节流', async () => {
   const h = await bridgeHarness();
-  const prodFull = path.join(process.env.HOME || '', '.dsh', 'surfcore', 'characters', 'char-example', 'memory', 'memory-card-full.jsonl');
+  const prodFull = path.join(process.env.HOME || '', '.dsh', 'surfcore', 'characters', 'char-mvrmbhii', 'memory', 'memory-card-full.jsonl');
   const prodBefore = fs.existsSync(prodFull) ? fs.statSync(prodFull).size : null;
   try {
     const memDir = path.join(h.temp, 'dsh', 'surfcore', 'memory');

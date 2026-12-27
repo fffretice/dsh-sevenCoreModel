@@ -1,32 +1,47 @@
-// 主题页 ## 摘要 写入工具的单测（task-9 B3，2026-11-09）。
+// 主题页 ## 摘要 写入工具的纯函数测试；13 个例子都是公开虚构数据，不写用户主题页。
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { upsertSummary, APPROVED_SUMMARIES } from './memory-apply-summaries.mjs';
 
-const BODY = ['# 头像', '', '> 自动从记忆卡整理。', '> 想改的话直接改这个文件。', '', '- 2026-11-06 旧事实一', '- 2026-11-05 旧事实二', ''].join('\n');
+const BODY = ['# 示例主题', '', '> 自动整理示例。', '> 可直接修改。', '', '- 旧事实一', '- 旧事实二', '', '## 独立标题', '', '正文保留。', ''].join('\n');
+const EXAMPLES = Object.freeze(Object.fromEntries(Array.from({ length: 13 }, (_, i) => [`示例主题${String(i + 1).padStart(2, '0')}`, `虚构摘要${String(i + 1).padStart(2, '0')}：仅用于纯函数测试。`])));
 
-test('摘要写入：插在标题/引言之后、事实之前，其余内容逐字节保留', () => {
-  const out = upsertSummary(BODY, '现在用蓝发那张。');
-  assert.match(out, /^# 头像\n\n> 自动从记忆卡整理。\n> 想改的话直接改这个文件。\n\n## 摘要\n- 现在用蓝发那张。\n\n- 2026-11-06 旧事实一/);
-  assert.ok(out.includes('- 2026-11-05 旧事实二'));
+test('摘要写入：插在标题/引言之后、事实之前，后续正文和独立标题逐字保留', () => {
+  const out = upsertSummary(BODY, '现在用示例版本。');
+  assert.match(out, /^# 示例主题\n\n> 自动整理示例。\n> 可直接修改。\n\n## 摘要\n- 现在用示例版本。\n\n- 旧事实一/);
+  assert.ok(out.includes('- 旧事实二'));
+  assert.ok(out.includes('## 独立标题\n\n正文保留。'));
   assert.equal((out.match(/## 摘要/g) || []).length, 1);
 });
 
-test('摘要写入：幂等（重复执行只保留一个摘要段，内容更新为最新）', () => {
-  const once = upsertSummary(BODY, '第一版摘要。');
-  const twice = upsertSummary(once, '第二版摘要。');
-  assert.equal((twice.match(/## 摘要/g) || []).length, 1);
-  assert.match(twice, /## 摘要\n- 第二版摘要。/);
-  assert.doesNotMatch(twice, /第一版摘要/);
-  assert.equal(upsertSummary(twice, '第二版摘要。'), twice, '同样内容再跑应完全一致');
+test('摘要写入：同一摘要重复两次后正文与首次完全一样；换新摘要保留两条事实和后续标题', () => {
+  const once = upsertSummary(BODY, '第一版示例摘要。');
+  const twice = upsertSummary(once, '第一版示例摘要。');
+  assert.equal(twice, once);
+  const changed = upsertSummary(once, '第二版示例摘要。');
+  assert.match(changed, /## 摘要\n- 第二版示例摘要。/);
+  assert.doesNotMatch(changed, /第一版示例摘要/);
+  assert.ok(changed.includes('- 旧事实一\n- 旧事实二\n\n## 独立标题\n\n正文保留。'));
 });
 
-test('摘要写入：13 条已审摘要齐备且不含 QQ 号/群号等隐私', () => {
-  assert.equal(Object.keys(APPROVED_SUMMARIES).length, 13);
-  for (const [name, text] of Object.entries(APPROVED_SUMMARIES)) {
+test('摘要写入：CRLF 保持；缺摘要正文保留；非规范旧块保守插入；拒绝多行/标题摘要', () => {
+  const crlf = BODY.replace(/\n/g, '\r\n');
+  const out = upsertSummary(crlf, 'CRLF 示例摘要。');
+  assert.ok(out.includes('\r\n## 摘要\r\n- CRLF 示例摘要。\r\n\r\n- 旧事实一'));
+  assert.ok(out.includes('- 旧事实一\r\n- 旧事实二\r\n\r\n## 独立标题'));
+  const noHead = '# 示例主题\n\n- 旧事实一\n- 旧事实二\n';
+  assert.ok(upsertSummary(noHead, '缺省示例摘要。').includes('- 旧事实一\n- 旧事实二'));
+  const weird = '# 示例主题\n\n## 摘要\n\n- 旧事实一\n\n## 独立标题\n\n正文保留。\n';
+  const kept = upsertSummary(weird, '保守示例摘要。');
+  assert.ok(kept.includes('- 旧事实一') && kept.includes('正文保留。') && kept.includes('## 独立标题'));
+  assert.throws(() => upsertSummary(BODY, '第一行\n## 注入标题'), /单行/);
+});
+
+test('默认批准清单为零；13 个公开虚构例子长度合规、无长号码且不随包写入', () => {
+  assert.equal(Object.keys(APPROVED_SUMMARIES).length, 0, '默认批准清单必须为空');
+  assert.equal(Object.keys(EXAMPLES).length, 13);
+  for (const [name, text] of Object.entries(EXAMPLES)) {
     assert.ok(text.length >= 10 && text.length <= 90, `${name} 摘要长度异常：${text.length}`);
-    assert.doesNotMatch(text, /\d{8,}/, `${name} 摘要不应含长数字（QQ/群号）：${text}`);
+    assert.doesNotMatch(text, /\d{8,}/, `${name} 摘要不应含长数字：${text}`);
   }
-  assert.match(APPROVED_SUMMARIES['B站和兴趣'], /先私聊管理员/);
-  assert.match(APPROVED_SUMMARIES['这台机器'], /别在群里聊运维/);
 });

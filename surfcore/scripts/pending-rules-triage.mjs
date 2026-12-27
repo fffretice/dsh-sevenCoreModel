@@ -22,7 +22,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  TRIAGE_KINDS, TRIAGE_DEFAULTS, runPendingRulesTriage, pickSamples,
+  TRIAGE_KINDS, TRIAGE_DEFAULTS, runPendingRulesTriage, pickSamples, createStateWriters,
 } from '../src/pending-rules-triage.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -105,10 +105,6 @@ function buildEnvResolver(config = {}) {
 }
 
 function makeWritersWithCore({ coreModule, root, stateDir, log }) {
-  const expDir = path.join(stateDir, 'experience');
-  const ruleInboxFile = path.join(expDir, 'rule-inbox.jsonl');
-  const lessonsFile = path.join(expDir, 'lessons.jsonl');
-  const append = (file, row) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.appendFileSync(file, `${JSON.stringify(row)}\n`, { encoding: 'utf8', mode: 0o600 }); };
   let core = null;
   try {
     const cfg = readJson(path.join(root, 'config.json')) || {};
@@ -134,27 +130,7 @@ function makeWritersWithCore({ coreModule, root, stateDir, log }) {
       try { if (core && coreModule?.drain) await coreModule.drain(); } catch {}
       try { coreModule?.resetExperienceCore?.(); } catch {}
     },
-    writers: {
-      writeRuleInbox(entry) { append(ruleInboxFile, entry); return { ok: true, path: ruleInboxFile }; },
-      writeLesson(lesson) { append(lessonsFile, lesson); return { ok: true, id: lesson.id }; },
-      writeCulture(culture) {
-        if (!coreModule?.upsertCulture) return { ok: false, reason: 'experience_core_unavailable' };
-        const r = coreModule.upsertCulture({
-          topic: culture.topic,
-          impression: culture.impression,
-          detail: culture.detail,
-          scope: culture.scope,
-          source: culture.source,
-          priority: culture.priority,
-          status: culture.status || 'candidate',
-          ownerTeaching: Boolean(culture.ownerTeaching),
-          evidence: culture.evidence,
-          at: culture.source?.at,
-        });
-        if (!r?.ok) return { ok: false, reason: r?.reason || 'upsert_culture_failed' };
-        return { ok: true, id: r.entry?.id || '' };
-      },
-    },
+    writers: createStateWriters({ stateDir, upsertCulture: coreModule?.upsertCulture }),
   };
 }
 
@@ -210,7 +186,7 @@ async function main() {
 
   if (args.dryRun) {
     const result = await runPendingRulesTriage({
-      rootDir: args.root, stateDir, mode: 'dry-run', maxItems: limit, days: args.days,
+      ownerQQ: config.ownerQQ, rootDir: args.root, stateDir, mode: 'dry-run', maxItems: limit, days: args.days,
       model, apiKey, baseURL, concurrency: args.concurrency, batchSize: args.batchSize,
       minConfidence: args.minConfidence, pricing: conf.pricing, log,
       resolveEnvKey: buildEnvResolver(config),
@@ -244,7 +220,7 @@ async function main() {
   const w = makeWritersWithCore({ coreModule, root: args.root, stateDir, log });
   try {
     const result = await runPendingRulesTriage({
-      rootDir: args.root, stateDir, mode: 'apply', maxItems: limit, days: args.days,
+      ownerQQ: config.ownerQQ, rootDir: args.root, stateDir, mode: 'apply', maxItems: limit, days: args.days,
       model, apiKey, baseURL, concurrency: args.concurrency, batchSize: args.batchSize,
       minConfidence: args.minConfidence, pricing: conf.pricing, log,
       resolveEnvKey: buildEnvResolver(config),

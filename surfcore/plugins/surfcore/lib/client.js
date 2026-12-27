@@ -448,7 +448,7 @@ window.__ModuleLoader__.load({
           h("label", { className: "qbw-admin-field" },
             h("span", null, "管理员 QQ"),
             h("input", {
-              className: "qbw-input", inputMode: "numeric", placeholder: "例如 1000000017",
+              className: "qbw-input", inputMode: "numeric", placeholder: "例如 1000000001",
               value: value.qq ?? "",
               onChange: (e) => set("qq", digits(e.target.value)),
             }),
@@ -3590,7 +3590,7 @@ F("socialV2.voice.ffmpegPath", "ffmpeg 路径", "留空走 PATH", "text", { wide
               h("span", { className: "qbw-badge" }, "优先于群名片 / B站昵称 / 人格卡称呼表")),
             h("div", { className: "qbw-hint" }, "填了称呼：QQ 和 B站 都只用它叫这个人。只有 QQ 或只有 B站 也可以填（那个人只会出现在有账号的那一侧）。留空 = 不设称呼，照旧按昵称叫。"),
             h("input", {
-              className: "qbw-input", placeholder: "例如 群友D",
+              className: "qbw-input", placeholder: "例如 小零",
               value: form.label,
               disabled: !labelsReady,
               onChange: (e) => setForm((s) => ({ ...s, label: e.target.value })),
@@ -4001,7 +4001,7 @@ F("socialV2.voice.ffmpegPath", "ffmpeg 路径", "留空走 PATH", "text", { wide
         showCreate ? h("div", { className: "qbw-card", style: { marginTop: "10px" } },
           h("h4", null, "新建角色"),
           h("div", { className: "qbw-hint" }, "可以只填名字（空人格卡/空记忆卡），也可以把你自己预设的人格卡、记忆卡 JSON 一起导入。"),
-          h("div", { className: "qbw-row" }, h("span", { className: "qbw-label" }, "角色名"), h("input", { className: "qbw-input", value: name, placeholder: "例如 角色", onChange: (e) => setName(e.target.value) })),
+          h("div", { className: "qbw-row" }, h("span", { className: "qbw-label" }, "角色名"), h("input", { className: "qbw-input", value: name, placeholder: "例如 示例角色", onChange: (e) => setName(e.target.value) })),
           h("div", { className: "qbw-hint", style: { marginTop: "8px" } }, "人格卡（Markdown）"),
           h("input", { type: "file", accept: ".md,.txt,text/markdown,text/plain", onChange: async (e) => {
             const file = e.target.files && e.target.files[0];

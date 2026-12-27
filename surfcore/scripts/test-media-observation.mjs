@@ -174,13 +174,13 @@ function makeObserver({ dir, albumDir, state, album, cfg = {}, enabled = true, c
   makeCore(dir);
   const sticker = {
     kind: 'sticker', emojiId: '1000000005_0_0_0_ABC', file: '', url: 'https://p.qpic.cn/qq_expression/x',
-    summary: '美铃（学园偶像大师）同款紫灰短发少女，戴白花发饰和蓝丝带',
+    summary: '示例角色（学园偶像大师）同款紫灰短发少女，戴白花发饰和蓝丝带',
   };
   const msg = {
     messageId: '-999001', seq: 7, time: AT, sender: '群友B', isOwner: false,
     plain: '[表情]', text: '[表情]', media: [sticker],
   };
-  const prev = { messageId: '1', sender: '群友A', plain: '这是美铃吧', text: '这是美铃吧', media: [] };
+  const prev = { messageId: '1', sender: '群友A', plain: '这是示例角色吧', text: '这是示例角色吧', media: [] };
   const next = { messageId: '2', sender: '群友A', plain: '对，之前发过', text: '对，之前发过', media: [] };
   const state = { conversations: { 'group:456': { recentMessages: [prev, msg, next] } } };
   const observer = makeObserver({ dir, state, album: [] });
@@ -188,9 +188,9 @@ function makeObserver({ dir, albumDir, state, album, cfg = {}, enabled = true, c
   await observer.flush();
   const obs = readJsonl(path.join(dir, 'experience/observations.jsonl'));
   assert.equal(obs.length, 1, '贴纸到达应直接登记一条 observation');
-  assert.ok(obs[0].caption.includes('美铃'), 'caption 应带摘要里的名字「美铃」');
+  assert.ok(obs[0].caption.includes('示例角色'), 'caption 应带摘要里的名字「示例角色」');
   // experience-core 的 perceptionScrub 会做 NFKC（既有行为），断言词干即可
-  assert.ok(obs[0].context.includes('这是美铃吧') && obs[0].context.includes('之前发过'), `context 应含前后文：${obs[0].context}`);
+  assert.ok(obs[0].context.includes('这是示例角色吧') && obs[0].context.includes('之前发过'), `context 应含前后文：${obs[0].context}`);
   assert.ok(obs[0].tags.some((t) => t.startsWith('emoji:')), 'tags 应带 emojiId');
   assert.equal(obs[0].kind, 'image');
   // 重复到达幂等
@@ -285,7 +285,7 @@ function makeObserver({ dir, albumDir, state, album, cfg = {}, enabled = true, c
   assert.deepEqual(tags, ['md5:ab', 'album:pm1', 'mid:n5', 'seq:3', 'sub:1', 'emoji:e', 'sender:甲']);
 
   assert.equal(composeObservationCaption({ albumCaption: 'blue hair girl', summary: '[图片]' }), 'blue hair girl', '裸占位摘要不重复塞');
-  assert.ok(composeObservationCaption({ albumCaption: 'blue hair girl', summary: '美铃同款' }).includes('表情摘要：美铃同款'));
+  assert.ok(composeObservationCaption({ albumCaption: 'blue hair girl', summary: '示例角色同款' }).includes('表情摘要：示例角色同款'));
 
   const cfg = normalizeMediaObservationConfig({ contextWindow: 99, maxContextChars: 9999, maxLinks: 1, maxPerMessage: 9 });
   assert.equal(cfg.contextWindow, 6);

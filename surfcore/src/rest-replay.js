@@ -5,7 +5,8 @@
  * 只给「人 + 大致时间 + 半句话线索」，让她自己想起，而不是被塞结论。
  *
  * 节奏：每会话每天 ≤2 次、间隔 ≥3 小时；与 recent-events/首轮兜底同轮互斥（同轮只出一个记忆提示）。
- * 视图：群上下文只取 group/public 记录；私聊可取 private+public；不跨会话串条。
+ * 视图（2026-12-15 task-40，10:19 修正）：记忆不分区——群/私聊都可取全部记录（私聊+所有群+公开）；
+ * 线索里标出出处（私聊/群<号>/公开）；群里怎么说仍由开口前红线把关。
  */
 
 export const REST_REPLAY_VERSION = 1;
@@ -24,14 +25,15 @@ function norm(s) { return String(s || '').replace(/\s+/g, ' ').trim(); }
 function dayOf(iso) { return String(iso || '').slice(0, 10); }
 function ageDays(at, now) { return (now - Number(at)) / 86400_000; }
 
-/** 记录视图安全：群上下文只允许 group/public；私聊允许 private/public。 */
+/**
+ * 记录是否可进当前会话的重放（读取层）：2026-12-15（task-40，10:19 修正）记忆不分区——
+ * 群/私聊都可取全部来源（私聊+所有群+公开+旧记录）；只有非法会话 key 不放。
+ * 出处由 renderRestReplayClue 标出；群里是否说具体内容由开口前红线判断。
+ */
 export function recordVisibleIn(record, convKey) {
+  if (!record || typeof record !== 'object') return false;
   const key = String(convKey || '');
-  const isGroup = key.startsWith('group:');
-  const origin = String(record?.originKind || 'unknown');
-  if (isGroup) return origin === 'group' || origin === 'public';
-  if (key.startsWith('private:')) return origin === 'private' || origin === 'public' || origin === 'unknown';
-  return false;
+  return key.startsWith('group:') || key.startsWith('private:');
 }
 
 /** 取记录里的「线索词」：中文 2–4 字片段（去停用词）用于「近 3 天是否被提过」判断。 */
@@ -64,7 +66,6 @@ export function mentionedRecently(record, recentTexts, { windowHours = REST_REPL
 /** 选一条重放记录（纯函数）：旧 ≥7 天、中高 salience、近 3 天未被提过、视图安全、不重复。 */
 export function selectRestReplay({ records = [], convKey = '', now = Date.now(), recentTexts = [], excludeIds = [], preferSpeakers = [] } = {}) {
   const key = String(convKey || '');
-  const isGroup = key.startsWith('group:');
   const scored = [];
   for (const r of Array.isArray(records) ? records : []) {
     if (!r || !r.text) continue;
@@ -79,10 +80,7 @@ export function selectRestReplay({ records = [], convKey = '', now = Date.now(),
     const importance = Number(r.importance) || 0;
     if (importance < 45 && r.pinned !== true) continue;
     if (mentionedRecently(r, recentTexts, { now })) continue;
-    // 群记录不能来自私聊会话（防串会话）；私聊允许 private+public+unknown
-    const conv = String(r.conversationKey || '');
-    if (conv.startsWith('private:') && isGroup) continue;
-    if (conv.startsWith('private:') && key.startsWith('group:')) continue;
+    // 2026-12-15（task-40）：不再按房间/来源排除；出处由 renderRestReplayClue 标注。
     const speaker = String(r.speaker || '');
     const prefer = preferSpeakers.includes(speaker) ? 8 : 0;
     const score = importance + Math.min(age, 60) * 0.6 + prefer;
@@ -106,10 +104,29 @@ export function renderRestReplayClue(record, { convKey = '', now = Date.now(), m
   if (!text) return '';
   const age = ageDays(Date.parse(String(record.createdAt || '')), now);
   const time = roughTime(age);
-  const isGroup = String(convKey || '').startsWith('group:');
-  const speaker = String(record.speaker || '');
-  const who = isGroup && speaker ? `${speaker}在群里` : (isGroup ? '群里' : (speaker || '你和管理员'));
-  const head = isGroup ? `${time}${who}聊过一件事，开头是「${text.slice(0, 18)}…」` : `${time}你和管理员聊过一件事，开头是「${text.slice(0, 18)}…」`;
+  const curKey = String(convKey || '');
+  const recConv = String(record.conversationKey || '').trim();
+  const origin = String(record.originKind || 'unknown');
+  const speaker = String(record.speaker || '').trim();
+  // 出处：私聊 / 群<号>（同群可写「群里」）/ 公开 / 旧记忆；跨群/私聊记录明确标来源，避免当成当前群的事。
+  let head;
+  if (recConv.startsWith('private:') || (origin === 'private' && !recConv.startsWith('group:'))) {
+    // 2026-12-15（task-45）：群上下文里的私聊线索不带原话开头，避免把私聊原话直接摊进群 prompt；
+    // 私聊上下文仍可给半句当提示。
+    head = curKey.startsWith('group:')
+      ? `${time}私聊里你和管理员聊过一件事（私聊内容先不展开）`
+      : `${time}私聊里你和管理员聊过一件事，开头是「${text.slice(0, 18)}…」`;
+  } else if (recConv.startsWith('group:') || origin === 'group') {
+    const gid = recConv.startsWith('group:') ? recConv.slice(6) : '';
+    const sameGroup = gid && curKey === `group:${gid}`;
+    const place = sameGroup ? '群里' : (gid ? `群${gid}里` : '群里');
+    const who = speaker ? `${speaker}在${place}` : place;
+    head = `${time}${who}聊过一件事，开头是「${text.slice(0, 18)}…」`;
+  } else if (origin === 'public') {
+    head = `${time}公开记录里有一件事，开头是「${text.slice(0, 18)}…」`;
+  } else {
+    head = `${time}记忆里有一件事，开头是「${text.slice(0, 18)}…」`;
+  }
   let out = `${head}——想得起后来怎样了吗？（想不起就说想不起，不用硬编）`;
   if (out.length > maxChars) out = `${out.slice(0, maxChars - 1)}…`;
   return out;

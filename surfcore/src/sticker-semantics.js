@@ -494,18 +494,10 @@ export function rankStickers(entries, context, opts = {}) {
   const queryVec = encodeText(`${text} ${hits.map((h) => h.label).join(' ')}`);
   const lowered = text.toLowerCase();
 
-  // 2026-11-02：#32 那种「标注写着禁止再发」的条目还会被推荐出来——语义打分只看文字，
-  // 不看标签。凡是 tags 带「禁用/误标」、或 content 里明写「禁止再发/标注和图片对不上」的，
-  // 一律不进推荐。
-  const isBanned = (e) => {
-    const tags = Array.isArray(e.tags) ? e.tags.map((t) => String(t)) : [];
-    if (tags.some((t) => /禁用|误标/.test(t))) return true;
-    return /禁止再发|标注和图片对不上/.test(`${e.content || ''} ${e.localNote || ''} ${e.usage || ''}`);
-  };
   const ranked = [];
   for (const entry of list) {
     if (exclude.has(entry.id)) continue;
-    if (isBanned(entry)) continue;
+    if (!canSuggestSticker(entry)) continue;
     const vec = stickerVector(entry);
     // 余弦范围大致 [-0.2, 0.9]；线性拉伸到 0~1，负相关按 0 处理
     const contentScore = clamp01((dot(queryVec, vec) - 0.02) / 0.5);
@@ -549,25 +541,27 @@ export function buildStickerMatchHint(ranked, opts = {}) {
   if (!list.length) return '';
   const max = Math.max(1, Math.min(5, Number(opts.max) || 2));
   const mood = Array.isArray(opts.moods) && opts.moods.length
-    ? `当前语境情绪：${opts.moods.slice(0, 3).join(' / ')}。`
+    ? `检索线索：${opts.moods.slice(0, 3).join(' / ')}。`
     : '';
-  const top = list[0];
-  const topRef = `#${String(top.no).padStart(2, '0')}`;
-  const strongScore = Number.isFinite(Number(opts.strongScore)) ? Number(opts.strongScore) : 0.55;
-  const strong = Number(top.score) >= strongScore;
   const lines = list.slice(0, max).map((item) => {
     const label = `#${String(item.no).padStart(2, '0')}`;
     return `- ${label} ${item.emotionLabel}｜${item.content || item.desc || '无描述'}`;
   });
-  // 措辞跟着匹配分走：0.72 以上算「很贴合」，把「可以发」写成更强的建议。
-  // 2026-10-24 实测：只写「真的贴合才发」，模型看到 0.83 的 #06 仍然自我审查
-  // （日志原话「sending #06 might read as mocking/repeating」）→ 最后只发了文字。
-  const tail = strong
-    ? `（${topRef} 和当前语境很贴合（${Number(top.score).toFixed(2)}）：发它用 qq_send_sticker stickerId="${topRef}"。接梗、被吐槽/撒娇时发这张本身就自然，不是只有文字才叫回复；严肃/敏感话题、对方真的在生气时才别发。）`
-    : '（差不多对得上就发一张：qq_send_sticker stickerId="#编号"。不用挑到完美，也别每轮都发；情绪明显不对才跳过。）';
+  // 检索分只用于挑候选。原话相同也可能是引用或否定，是否接话由当下语境决定。
   return [
-    `【表情匹配】${mood}本地语义索引最贴合：`,
+    `【表情匹配】${mood}备选图（标签仅供参考）：`,
     ...lines,
-    tail
+    '（图比话传神时可以只发图，不合适就略过。qq_send_sticker stickerId="#编号"。）'
   ].join('\n');
+}
+
+  // 2026-11-02：#32 那种「标注写着禁止再发」的条目还会被推荐出来——语义打分只看文字，
+  // 不看标签。凡是 tags 带「禁用/误标」、或 content 里明写「禁止再发/标注和图片对不上」的，
+  // 一律不进推荐。
+export function canSuggestSticker(e) {
+    // Editorial flags affect automatic suggestions only. A later decision can restore the entry.
+    if (!e || e.herNoteVerdict === 'skip') return false;
+    const tags = Array.isArray(e.tags) ? e.tags.map((t) => String(t)) : [];
+    if (tags.some((t) => ['禁用','误标'].includes(t.trim()))) return false;
+    return !/禁止再发|标注和图片对不上/.test(`${e.content || ''} ${e.localNote || ''} ${e.usage || ''}`);
 }

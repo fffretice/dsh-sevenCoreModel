@@ -2211,7 +2211,7 @@ button:active:not(:disabled) {
         <label style="flex:1">推荐普通消息概率</label><input type="number" id="v2RecProb" step="0.05" min="0" max="1" style="width:80px">
       </div>
       <div class="row">
-        <label style="flex:1">推荐关键词（逗号分隔）</label><input type="text" id="v2RecKeywords" placeholder="群友A鱼, DeepSeek" style="flex:1">
+        <label style="flex:1">推荐关键词（逗号分隔）</label><input type="text" id="v2RecKeywords" placeholder="招牌词, DeepSeek" style="flex:1">
       </div>
       <div class="row">
         <label style="flex:1">推荐 @ 唤醒</label><input type="checkbox" id="v2RecAt" style="width:auto">
@@ -2524,7 +2524,7 @@ button:active:not(:disabled) {
         <input type="text" id="slangMeaning" placeholder="含义，如：很好、很棒" style="flex:1">
       </div>
       <div class="row" style="margin-top:6px">
-        <input type="text" id="slangUsage" placeholder="用法（可选）" style="flex:1">
+        <input type="text" id="slangUsage" readonly placeholder="当前版本暂不支持手填用法" style="flex:1">
         <input type="text" id="slangExample" placeholder="示例（可选）" style="flex:1">
       </div>
       <div class="row" style="margin-top:8px">
@@ -2762,8 +2762,8 @@ button:active:not(:disabled) {
         <div class="meta" id="slangModalContent" style="margin-bottom:6px"></div>
         <label>含义 *</label>
         <input type="text" id="slangModalMeaning" placeholder="必须填写，确认后才会注入 AI 上下文">
-        <label>用法（可选）</label>
-        <input type="text" id="slangModalUsage" placeholder="使用场景 / 语气">
+        <label>用法（暂时只读）</label>
+        <input type="text" id="slangModalUsage" readonly placeholder="当前版本暂不支持手填用法">
         <label>示例（可选）</label>
         <input type="text" id="slangModalExample" placeholder="自然短句示例">
         <label>风险/慎用说明（可选）</label>
@@ -4215,8 +4215,6 @@ document.getElementById('sStateIdle').addEventListener('click', () => setSocialP
 let slangEntriesCache = [];
 let slangSelected = new Set();
 let slangActiveTab = 'candidate';
-let slangModalId = null;
-let slangModalMode = 'confirm'; // confirm | edit
 
 function slangStatusLabel(status) {
   return { candidate: '候选', confirmed: '已确认', rejected: '已拒绝' }[status] || esc(status);
@@ -4239,8 +4237,11 @@ function slangSourcesHtml(e) {
     ? e.sources.slice(0, 5).map((s) => `<span class="meta">🔗 ${esc(s)}</span>`).join('<br>')
     : '';
 }
+function slangUsageText(e) {
+  return typeof e.usage === 'string' && e.usage.trim() !== '[object Object]' ? e.usage : '';
+}
 function slangSearchFields(e) {
-  return [e.content, e.meaning, e.usage, e.example, e.risk, Array.isArray(e.sources) ? e.sources.join(' ') : '', Array.isArray(e.evidence) ? e.evidence.map((x) => x.text || '').join(' ') : ''].join(' ').toLowerCase();
+  return [e.content, e.meaning, slangUsageText(e), e.example, e.risk, Array.isArray(e.sources) ? e.sources.join(' ') : '', Array.isArray(e.evidence) ? e.evidence.map((x) => x.text || '').join(' ') : ''].join(' ').toLowerCase();
 }
 function getSlangLimit() {
   const id = slangActiveTab === 'candidate' ? 'slangLimitCand' : slangActiveTab === 'confirmed' ? 'slangLimitConfirmed' : 'slangLimitRejected';
@@ -4312,7 +4313,7 @@ function renderSlangPanel() {
       <td><b>${esc(e.content)}</b><br><span class="${slangStatusClass(status)}">${slangStatusLabel(status)}</span></td>
       <td>${esc(e.count)}</td>
       <td>${esc(slangSourceLabel(e))}</td>
-      <td>${meaning}${e.usage ? '<br><span class="meta">用法：' + esc(e.usage) + '</span>' : ''}${e.example ? '<br><span class="meta">例：' + esc(e.example) + '</span>' : ''}${e.risk ? '<br><span class="meta">风险：' + esc(e.risk) + '</span>' : ''}</td>
+      <td>${meaning}${slangUsageText(e) ? '<br><span class="meta">用法：' + esc(slangUsageText(e)) + '</span>' : ''}${e.example ? '<br><span class="meta">例：' + esc(e.example) + '</span>' : ''}${e.risk ? '<br><span class="meta">风险：' + esc(e.risk) + '</span>' : ''}</td>
       <td>${slangSourcesHtml(e) || '<span class="meta">—</span>'}</td>
       <td>${slangEvidenceHtml(e)}</td>
       <td class="row">${actions.join('')}</td>
@@ -4352,42 +4353,77 @@ function renderSlangPanel() {
 }
 
 async function refreshSlang() {
+  const request = ++slangRefreshSequence;
   try {
     const r = await api('/api/slang');
-    slangEntriesCache = r.entries || [];
+    if (request < slangRefreshApplied) return;
+    slangRefreshApplied = request;
+    if ((Object.hasOwn(r, 'ok') && r.ok !== true) || !Array.isArray(r.entries) ||
+        r.entries.some(e => !e || typeof e.id !== 'string' || !e.id)) throw new Error('未取得词库列表');
+    slangEntriesCache = r.entries;
+    slangAwaitingList.clear();
+    if (slangModalDraft && !slangDraftCurrent(slangModalDraft)) slangModalDraft.stale = true;
     renderSlangPanel();
   } catch (e) {
+    if (request < slangRefreshApplied) return;
     const box = document.getElementById('slangCandidateList');
     if (box) box.innerHTML = '<span class="meta">加载失败</span>';
   }
 }
 
+let slangRefreshSequence = 0, slangRefreshApplied = 0;
+let slangModalDraft = null;
+const slangSavingIds = new Set();
+const slangAwaitingList = new Set();
+
+function slangEditorVersion(e) {
+  // 只比较身份、语义和使用边界。正常的使用统计与时间更新不打断编辑。
+  return JSON.stringify([e.id, e.createdAt, e.content, e.status, e.meaning, e.example, e.risk, e.sources,
+    e.aliases, e.source, e.scope, e.groupKeys, e.origin, e.originKey, e.riskLevel, e.quality,
+    e.manualMeaningRef, e.researchState, e.researchRef, e.rejectedAt, e.review?.lastDecision]);
+}
+function slangDraftCurrent(draft) {
+  const entry = slangEntriesCache.find(x => x.id === draft.id);
+  return !draft.stale && !slangAwaitingList.has(draft.id) && entry && slangEditorVersion(entry) === draft.version;
+}
+function invalidateSlangWrite(id) {
+  // 写入成功或结果未知，写入前的列表和同项旧草稿都不能再用于提交。
+  slangRefreshApplied = ++slangRefreshSequence;
+  slangAwaitingList.add(id);
+  if (slangModalDraft?.id === id) slangModalDraft.stale = true;
+}
+function setSlangModalBusy(busy) {
+  for (const name of ['Meaning', 'Example', 'Risk', 'Sources', 'DirectConfirm', 'SendResearch']) {
+    document.getElementById('slangModal' + name).disabled = busy;
+  }
+}
 function openSlangModal(id, mode) {
   const e = slangEntriesCache.find((x) => x.id === id);
   if (!e) return;
-  slangModalId = id;
-  slangModalMode = mode;
+  setSlangModalBusy(false);
   document.getElementById('slangModalTitle').textContent = mode === 'confirm' ? `确认黑话：${e.content}` : `编辑黑话：${e.content}`;
   document.getElementById('slangModalContent').textContent = mode === 'confirm'
-    ? '你可以直接填写含义/用法并转正，也可以先送 DSH 深度联网研究，研究结果回来后在此处删改再确认。'
+    ? '你可以直接填写含义并转正，也可以先送 DSH 深度联网研究，研究结果回来后在此处删改再确认。'
     : '修改后保存；候选不会转正，已确认仍保持已确认。';
   document.getElementById('slangModalMeaning').value = e.meaning || '';
-  document.getElementById('slangModalUsage').value = e.usage || '';
+  document.getElementById('slangModalUsage').value = slangUsageText(e);
   document.getElementById('slangModalExample').value = e.example || '';
   document.getElementById('slangModalRisk').value = e.risk || '';
   document.getElementById('slangModalSources').value = Array.isArray(e.sources) ? e.sources.join('\n') : '';
+  // 单行输入可能丢失换行。只比较此弹窗实际显示的可提交值。
+  slangModalDraft = { id, mode, version: slangEditorVersion(e), initial: readSlangModalPayload() };
   document.getElementById('slangModalDirectConfirm').textContent = mode === 'confirm' ? '直接确认（转正）' : '保存修改';
   document.getElementById('slangModalSendResearch').style.display = mode === 'confirm' && e.status === 'candidate' ? '' : 'none';
   document.getElementById('slangModalOverlay').classList.add('open');
 }
 function closeSlangModal() {
   document.getElementById('slangModalOverlay').classList.remove('open');
-  slangModalId = null;
+  slangModalDraft = null;
 }
 function readSlangModalPayload() {
   return {
     meaning: document.getElementById('slangModalMeaning').value.trim(),
-    usage: document.getElementById('slangModalUsage').value.trim(),
+    // 旧接口与使用次数共用 usage。独立文字字段接通前，编辑和确认均不回传它。
     example: document.getElementById('slangModalExample').value.trim(),
     risk: document.getElementById('slangModalRisk').value.trim(),
     sources: document.getElementById('slangModalSources').value.split(/\n/).map((s) => s.trim()).filter(Boolean)
@@ -4480,36 +4516,72 @@ document.getElementById('slangBatchRestore').addEventListener('click', async () 
   setSlangMsg(`✅ 已恢复 ${okCount}/${ids.length} 条为候选`);
   if (okCount) { slangSelected.clear(); refreshSlang(); }
 });
-document.getElementById('slangModalDirectConfirm').addEventListener('click', async () => {
-  if (!slangModalId) return;
-  const payload = readSlangModalPayload();
-  if (!payload.meaning) { alert('请先填写含义，确认后才会注入 AI 上下文'); return; }
-  const e = slangEntriesCache.find((x) => x.id === slangModalId);
-  if (!e) return;
-  const path = slangModalMode === 'confirm' ? `/api/slang/${e.id}/confirm` : `/api/slang/${e.id}`;
-  const r2 = await api(path, slangModalMode === 'confirm' ? 'POST' : 'PATCH', payload);
-  if (!r2.ok) alert(r2.error || '保存失败');
-  setSlangMsg(r2.ok ? (slangModalMode === 'confirm' ? '✅ 已确认转正' : '✅ 已保存') : ('❌ ' + (r2.error || '失败')), r2.ok);
-  closeSlangModal();
-  refreshSlang();
-});
-document.getElementById('slangModalSendResearch').addEventListener('click', async () => {
-  if (!slangModalId) return;
-  const r = await api('/api/slang/research', 'POST', { ids: [slangModalId] });
-  setSlangMsg(r.ok ? `✅ 已送「${slangEntriesCache.find((x) => x.id === slangModalId)?.content || ''}」到 DSH 深度联网研究，稍后刷新查看结果` : ('❌ ' + (r.error || '失败')), r.ok);
-  closeSlangModal();
-  refreshSlang();
-});
+document.getElementById('slangModalDirectConfirm').addEventListener('click', () => submitSlangModal(false));
+document.getElementById('slangModalSendResearch').addEventListener('click', () => submitSlangModal(true));
+async function submitSlangModal(research) {
+  const draft = slangModalDraft;
+  if (!draft || draft.saving) return;
+  const editing = !research && draft.mode === 'edit';
+  const payload = research ? { ids: [draft.id] } : readSlangModalPayload();
+  if (!research && !payload.meaning) { alert('请先填写含义，确认后才会注入 AI 上下文'); return; }
+  if (editing) {
+    // 普通 PATCH 会撤销研究凭据。仅在有修改时提交改过的字段，明确确认仍发完整表单。
+    for (const key of Object.keys(payload)) {
+      if (JSON.stringify(payload[key]) === JSON.stringify(draft.initial[key])) delete payload[key];
+    }
+    if (!Object.keys(payload).length) {
+      closeSlangModal();
+      setSlangMsg('没有修改，未提交');
+      return;
+    }
+  }
+  if (slangSavingIds.has(draft.id)) {
+    alert('这个词条还在保存，请稍后再试。');
+    return;
+  }
+  if (!slangDraftCurrent(draft)) {
+    alert('词条已更新或移除。请先复制需要保留的修改，再重新打开词条核对。');
+    return;
+  }
+  const path = research ? '/api/slang/research' : '/api/slang/' + draft.id + (editing ? '' : '/confirm');
+  let writeUncertain = !research;
+  draft.saving = true;
+  if (!research) slangSavingIds.add(draft.id);
+  setSlangModalBusy(true);
+  try {
+    const result = await api(path, editing ? 'PATCH' : 'POST', payload);
+    if (typeof result?.ok !== 'boolean') throw new Error('未收到明确结果');
+    writeUncertain = false;
+    if (result.ok && !research) invalidateSlangWrite(draft.id);
+    if (slangModalDraft !== draft) {
+      if (result.ok && !research) refreshSlang();
+      return;
+    }
+    if (!result.ok) {
+      alert(result.error || '提交失败');
+      return;
+    }
+    setSlangMsg(research ? '✅ 已送 DSH 深度联网研究，稍后刷新查看结果' : editing ? '✅ 已保存' : '✅ 已确认转正');
+    closeSlangModal();
+    refreshSlang();
+  } catch {
+    if (writeUncertain) invalidateSlangWrite(draft.id);
+    if (slangModalDraft === draft) alert('未收到提交结果，请先复制修改，再刷新核对。');
+  } finally {
+    if (!research) slangSavingIds.delete(draft.id);
+    draft.saving = false;
+    if (slangModalDraft === draft) setSlangModalBusy(false);
+  }
+}
 document.getElementById('slangModalCancel').addEventListener('click', closeSlangModal);
 document.getElementById('slangModalOverlay').addEventListener('click', (e) => { if (e.target.id === 'slangModalOverlay') closeSlangModal(); });
 
 document.getElementById('slangAdd').addEventListener('click', async () => {
   const content = document.getElementById('slangContent').value.trim();
   const meaning = document.getElementById('slangMeaning').value.trim();
-  const usage = document.getElementById('slangUsage').value.trim();
   const example = document.getElementById('slangExample').value.trim();
   if (!content) { alert('词条不能为空'); return; }
-  const r = await api('/api/slang', 'POST', { content, meaning, usage, example });
+  const r = await api('/api/slang', 'POST', { content, meaning, example });
   document.getElementById('slangMsg').textContent = r.ok ? '✅ 已添加' : ('❌ ' + (r.error || '失败'));
   document.getElementById('slangMsg').className = r.ok ? 'meta ok' : 'meta err';
   if (r.ok) {

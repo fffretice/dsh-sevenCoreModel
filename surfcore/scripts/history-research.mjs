@@ -378,11 +378,29 @@ export function normalizeJob(raw, fallbackId = '') {
     .trim();
   if (!question) throw new Error('missing_question');
   const conv = normalizeConv(raw.conv);
-  // 可见域以 conv 为准：群会话的笔记只能落在本群，私聊会话就是 private。
+  // 笔记归属以 conv 为准：群会话的笔记仍落在本群、私聊会话就是 private（用于唤醒/注入隔离）。
   // （bridge 传的 visibility 正常一致；这里防御调用方传错导致笔记被注入到错误的会话。）
   let visibility = normalizeVisibility(raw.visibility, conv);
   if (conv.startsWith('group:')) visibility = conv;
   else if (conv.startsWith('private:')) visibility = 'private';
+  // 2026-12-15（task-40，10:19 修正）：记忆不分区——检索范围与笔记归属分离：
+  //   scope='all'（默认，含群 key）：检索不限房间/可见域；
+  //   scope='filter'：显式 conv/visibility 收窄（MCP/console 主动筛选）；
+  //   scope='public'：conversation 未知时保守只查 public。
+  const scopeRaw = String(raw.scope ?? raw.searchScope ?? '').trim().toLowerCase();
+  const rawSearchConv = String(raw.searchConv ?? raw.filterConv ?? '').trim();
+  const rawSearchVis = String(raw.searchVisibility ?? raw.filterVisibility ?? '').trim();
+  let searchConv = '';
+  if (rawSearchConv) {
+    const c = normalizeConv(rawSearchConv);
+    if (c !== 'unknown') searchConv = c;
+  }
+  let searchVisibility = '';
+  if (rawSearchVis === 'private' || rawSearchVis === 'public') searchVisibility = rawSearchVis;
+  else if (/^group:\d{3,25}$/.test(rawSearchVis)) searchVisibility = rawSearchVis;
+  let scope = 'all';
+  if (conv === 'unknown') scope = 'public';
+  else if (scopeRaw === 'filter' || scopeRaw === 'public' || searchConv || searchVisibility) scope = scopeRaw === 'public' ? 'public' : 'filter';
   const createdAtRaw = Number(raw.createdAt);
   const createdAt = Number.isFinite(createdAtRaw) && createdAtRaw > 0 ? createdAtRaw : nowMs();
   const id = sanitizeId(raw.id) || sanitizeId(fallbackId) || `job_${createdAt.toString(36)}`;
@@ -391,6 +409,9 @@ export function normalizeJob(raw, fallbackId = '') {
     question: clipText(question, LIMITS.maxQuestionChars),
     conv,
     visibility,
+    scope,
+    ...(searchConv ? { searchConv } : {}),
+    ...(searchVisibility ? { searchVisibility } : {}),
     createdAt
   };
 }
@@ -528,6 +549,9 @@ function diceCoefficient(a, b) {
 
 /** 单条检索命中 → 内部候选（带可见域闸门；不合法/越权返回 null）。 */
 export function normalizeHit(hit, job) {
+  // A withdrawn judgment or a source without a verifiable version is still
+  // available by direct lookup, but cannot support a new synthesized answer.
+  if (hit?.kind === 'archive') return null;
   if (!hit || typeof hit !== 'object' || Array.isArray(hit)) return null;
   const id = stripControl(String(hit.id ?? '')).replace(/\s+/g, ' ').trim();
   if (!id || id.length > 200) return null;
@@ -536,9 +560,22 @@ export function normalizeHit(hit, job) {
   const conv = normalizeConv(hit.conv);
   const visibility = normalizeVisibility(hit.visibility, conv);
   const jobConv = job?.conv || 'unknown';
-  if (jobConv.startsWith('group:')) {
-    // 群查询只能看本群，跨群/私聊一律丢（契约 §6 可见域隔离）。
-    // 双校验：conv 与 visibility 任一越域都丢（索引异常行 fail-closed，不因 conv 匹配就放行）。
+  const scopeMode = String(job?.scope || '').trim();
+  if (scopeMode === 'all') {
+    // 2026-12-15（task-40）：默认全量可读（私聊+所有群+公开）；来源保留在 conv/visibility，合并 prompt 标出处。
+  } else if (scopeMode === 'filter') {
+    // 显式 conv/visibility 收窄：给了哪个条件就按哪个过滤（原权限模型下的主动筛选）。
+    const wantConv = normalizeConv(job?.searchConv || '');
+    if (wantConv !== 'unknown' && conv !== wantConv) return null;
+    const wantVis = String(job?.searchVisibility || '').trim();
+    if (wantVis) {
+      const want = normalizeVisibility(wantVis, wantConv);
+      if (visibility !== want) return null;
+    }
+  } else if (scopeMode === 'public') {
+    if (visibility !== 'public') return null;
+  } else if (jobConv.startsWith('group:')) {
+    // 旧 job（无 scope 字段）兼容：群查询只能看本群 + public（双校验 conv/visibility）。
     const visibilityOk = visibility === jobConv || visibility === 'public';
     const convOk = conv === jobConv || (conv === 'unknown' && visibilityOk);
     if (!convOk || !visibilityOk) return null;
@@ -704,9 +741,11 @@ const CONV_LABELS = { private: '私聊', group: '群聊', unknown: '未知来源
 const SPEAKER_LABELS = { self: '她', owner: '管理员', other: '群友', system: '系统' };
 
 function convLabelOf(conv) {
+  // 2026-12-15（task-40）：出处标到「私聊 / 群<号>」，不再只写笼统「群聊」；合并 prompt 与笔记出处共用。
   const s = String(conv || '');
   if (s.startsWith('private:')) return CONV_LABELS.private;
-  if (s.startsWith('group:')) return CONV_LABELS.group;
+  if (s.startsWith('group:')) return `群${s.slice(6)}`;
+  if (s === 'assistant') return '助手通道';
   return CONV_LABELS.unknown;
 }
 
@@ -1236,6 +1275,11 @@ export async function runResearch(inputJob, options = {}) {
         0,
         LIMITS.maxEvidenceIds
       ),
+      // 2026-12-15（task-40）：来源出处（私聊/群<号>），供注入块标「出处：…」；旧笔记没有该字段。
+      ...(() => {
+        const src = [...new Set((Array.isArray(extra?.sources) ? extra.sources : []).map((x) => String(x ?? '').trim()).filter(Boolean))].slice(0, 8);
+        return src.length ? { sources: src } : {};
+      })(),
       stats: {
         queries: stats.queries,
         candidates: stats.candidates,
@@ -1350,11 +1394,16 @@ export async function runResearch(inputJob, options = {}) {
 
     // ── ② 多轮检索（≤6 次，每次 limit 30）──────────────────────────────
     const plan = buildQueryPlan(keywords, job.question, job);
-    const searchScope = job.conv.startsWith('group:')
-      ? { conv: job.conv }
-      : job.conv === 'unknown'
+    // 2026-12-15（task-40）：默认 all（含群 key）= 不限 conv/visibility 全量检索；
+    // 显式筛选（scope=filter）才收窄；conversation 未知时保守只查 public。
+    const searchScope = job.scope === 'filter'
+      ? {
+          ...(job.searchConv ? { conv: job.searchConv } : {}),
+          ...(job.searchVisibility ? { visibility: job.searchVisibility } : {})
+        }
+      : job.scope === 'public'
         ? { visibility: 'public' }
-        : {}; // private / assistant：不限 conv（私聊可见全部）
+        : {};
     const rawHits = [];
     const searchErrors = [];
     for (const item of plan) {
@@ -1497,8 +1546,10 @@ export async function runResearch(inputJob, options = {}) {
       });
     }
     const evidenceIds = candidates.map((c) => c.id).filter(Boolean);
-    log(`note chars=${note.length} evidence=${evidenceIds.length}`);
-    return finish('ok', note, evidenceIds);
+    // 2026-12-15（task-40）：把候选来源写进 note.sources（去重、按群号/私聊标），注入块可带出处。
+    const sources = [...new Set(candidates.map((c) => convLabelOf(c.conv)).filter(Boolean))];
+    log(`note chars=${note.length} evidence=${evidenceIds.length} sources=${sources.join('/')}`);
+    return finish('ok', note, evidenceIds, { sources });
   } catch (error) {
     const message = redactSecrets(error?.message || error).slice(0, 160);
     log(`fatal ${message}`);

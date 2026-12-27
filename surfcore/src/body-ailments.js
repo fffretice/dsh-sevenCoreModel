@@ -211,6 +211,7 @@ function renderLine(item, now) {
  * @returns {{id:string,line:string,item:object}|null}
  */
 export function pickAilment({
+  key,
   now,
   stateDir,
   file,
@@ -237,6 +238,7 @@ export function pickAilment({
     }
 
     const candidates = alive.filter((x) => {
+      if (key && x.key && x.key !== key) return false;
       if (!KIND_LABEL[x.kind]) return false;        // 未来加的 kind：只存不显示
       if (x.at - t > tolerance) return false;       // 时间戳明显在未来（时钟漂移）→ 跳过，不崩
       return true;
@@ -257,14 +259,15 @@ export function buildAilmentLine(opts = {}) {
 }
 
 /** 注入成功（prompt 真的被 DSH 接受）后调用，把这一条清掉 = 她已经知道了。 */
-export function clearAilment(id, { stateDir, file } = {}) {
+export function clearAilment(id, { stateDir, file, expected } = {}) {
   try {
     const target = String(id ?? '').trim();
     if (!target) return false;
     const resolved = resolveFile({ stateDir, file });
     const state = readState(resolved);
     const items = (state.items || []).map(normalizeItem).filter(Boolean);
-    const next = items.filter((x) => x.id !== target);
+    const next = items.filter(x => x.id !== target ||
+      (expected && JSON.stringify(x) !== JSON.stringify(expected)));
     if (next.length === items.length) return false;
     writeState(resolved, next);
     return true;

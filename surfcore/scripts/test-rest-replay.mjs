@@ -15,10 +15,10 @@ const rec = (id, daysAgo, text, extra = {}) => ({
 
 test('视图安全：群只允许 group/public；私聊允许 private/public/unknown', () => {
   const g = { originKind: 'group' }, p = { originKind: 'private' }, pub = { originKind: 'public' }, unk = { originKind: 'unknown' };
-  assert.equal(recordVisibleIn(g, 'group:860'), true);
-  assert.equal(recordVisibleIn(p, 'group:860'), false);
-  assert.equal(recordVisibleIn(pub, 'group:860'), true);
-  assert.equal(recordVisibleIn(unk, 'group:860'), false);
+  assert.equal(recordVisibleIn(g, 'group:1000000002'), true);
+  assert.equal(recordVisibleIn(p, 'group:1000000002'), false);
+  assert.equal(recordVisibleIn(pub, 'group:1000000002'), true);
+  assert.equal(recordVisibleIn(unk, 'group:1000000002'), false);
   assert.equal(recordVisibleIn(p, 'private:1'), true);
   assert.equal(recordVisibleIn(g, 'private:1'), false);
 });
@@ -45,7 +45,7 @@ test('线索渲染：人+大致时间+半句，≤120 字，不给结论/全文'
   assert.match(line, /想得起后来怎样了吗/);
   assert.match(line, /不用硬编/);
   assert.ok(!line.includes('后来真的加上了并且用了一周'), '不能给结论/全文');
-  const gl = renderRestReplayClue({ ...r, speaker: '群友A', originKind: 'group', conversationKey: 'group:860' }, { convKey: 'group:860', now: NOW });
+  const gl = renderRestReplayClue({ ...r, speaker: '群友A', originKind: 'group', conversationKey: 'group:1000000002' }, { convKey: 'group:1000000002', now: NOW });
   assert.match(gl, /群友A在群里聊过一件事/);
 });
 

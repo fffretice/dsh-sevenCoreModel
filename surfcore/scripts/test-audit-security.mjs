@@ -166,14 +166,15 @@ test('image byte limits and signatures are checked', async (t) => {
 });
 
 test('text and image requests have a total deadline despite continuous incoming data', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
   const { requests, responses } = mockTransport(t, [{ produce() {} }, { produce() {} }]);
   for (const fetcher of [safeFetch, safeFetchBuffer]) {
-    const pending = fetcher('http://93.184.216.34/');
+    const pending = fetcher('http://93.184.216.34/deadline');
     const rejected = assert.rejects(pending, /请求超时/);
     // Let URL validation and the mocked response callback complete.
     for (let i = 0; i < 8; i++) await Promise.resolve();
-    t.mock.timers.tick(19000);
+    t.mock.timers.tick(14000);
+    assert.equal(responses.at(-1).destroyed, false);
     responses.at(-1).write(Buffer.from('a'));
     t.mock.timers.tick(1000);
     await rejected;
@@ -183,8 +184,9 @@ test('text and image requests have a total deadline despite continuous incoming 
 });
 
 test('aborted bodies reject instead of leaving the operation pending', async (t) => {
-  mockTransport(t, [{ produce: (res) => res.emit('aborted') }]);
-  await assert.rejects(safeFetch('http://93.184.216.34/'), /中断/);
+  const {requests} = mockTransport(t, Array.from({length:3}, () => ({produce: res => res.emit('aborted')})));
+  await assert.rejects(safeFetch('http://93.184.216.34/abort'), /中断/);
+  assert.equal(requests.length, 3);
 });
 
 test('invalid resource limits are rejected before network access', async (t) => {
@@ -193,4 +195,13 @@ test('invalid resource limits are rejected before network access', async (t) => 
     await assert.rejects(safeFetch('http://93.184.216.34/', limit), /正整数/);
     await assert.rejects(safeFetchBuffer('http://93.184.216.34/', limit), /正整数/);
   }
+});
+
+test('a preview cannot poison a longer read, a full result can still serve a short read', async t => {
+  const url='http://93.184.216.34/read-more';
+  const {requests} = mockTransport(t,[{body:'😀abcd'},{body:'😀abcd'}]);
+  assert.equal((await safeFetch(url,2)).body,'😀a');
+  assert.equal((await safeFetch(url,10)).body,'😀abcd');
+  assert.equal((await safeFetch(url,3)).body,'😀ab');
+  assert.equal(requests.length,2);
 });

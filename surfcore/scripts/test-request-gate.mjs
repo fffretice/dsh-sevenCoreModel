@@ -13,7 +13,7 @@ const req = (t, ctx = {}) => classifyRequest(t, { isDirect: true, ...ctx });
 const resp = (t, ctx = {}) => classifyResponse(t, ctx);
 
 console.log('—— classifyRequest ——');
-ok('「帮我画一张美铃」→ request', () => eq(req('帮我画一张美铃').label, 'request'));
+ok('「帮我画一张示例角色」→ request', () => eq(req('帮我画一张示例角色').label, 'request'));
 ok('「来点表情包」→ request', () => eq(req('来点表情包').label, 'request'));
 ok('「@角色 正在缓冲」→ 不误判 request', () => assert(req('@角色 今天天气不错').label !== 'request'));
 ok('「早啊」→ greeting', () => eq(req('早啊').label, 'greeting'));

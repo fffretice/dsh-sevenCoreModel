@@ -12,7 +12,7 @@
  *
  * 设计约束：
  * - 限制范围：每轮最多 maxItemsPerRun=40 条、日 token cap；按 at 从旧到新。
- * - 幂等：id = hash(source + text)，processed 集合落盘；--dry-run 不写任何 state。
+ * - 幂等：新条目绑定入池版本，旧条目沿用 hash(source + text)，processed 集合落盘；--dry-run 不写任何 state。
  * - 防越权：owner=false 的句子一律不许判 hard_rule（调用方传入 isOwner；群聊来源一律 false）。
  * - 写入走注入的 writers（CLI 里接 experience-core 的 upsertCulture / lessons；rule-inbox 目前无导出 API，
  *   按同 schema 直接落 state/experience/rule-inbox.jsonl，报告里注明）。
@@ -20,6 +20,7 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { withPendingWrite, pendingOwner, pendingEligible, pendingRevision, readPending } from './pending-rules.js';
 
 export const TRIAGE_VERSION = 1;
 export const TRIAGE_KINDS = Object.freeze(['hard_rule', 'culture', 'hypothesis', 'needs_her_input', 'junk']);
@@ -51,15 +52,16 @@ const FILE_LESSONS = 'lessons.jsonl';
 
 // 与 experience-core 的文案安全闸对齐（宁可少写，不污染）：
 // 候选池里常见的是「群聊碎片」，出现这些词不代表教学，但一旦要写进规则/文化就必须拦。
-const UNSAFE_RULE_RE = /密码|隐私|权限|身份|账号|手机号|身份证|家庭住址|额度|api.?key|token|管理员|越权|删除|备份|重启|支付|转账|保密|不要告诉/i;
+export const UNSAFE_RULE_RE = /密码|隐私|权限|身份|账号|手机号|身份证|家庭住址|额度|api.?key|token|管理员|越权|删除|备份|重启|支付|转账|保密|不要告诉/i;
 
 export function sha1Short(input = '') {
   return crypto.createHash('sha1').update(String(input)).digest('hex').slice(0, 16);
 }
 
-/** 幂等 id：source + 归一化文本。 */
-export function triageCandidateId({ source = '', text = '' } = {}) {
-  return `pt_${sha1Short(`${String(source)}\u0000${normalizeText(text)}`)}`;
+/** 老记录保留原标识。新候选不能继承另一次同文入池的审判或删除结果。 */
+export function triageCandidateId({ source = '', text = '', pendingId = '' } = {}) {
+  const key = `${String(source)}\u0000${normalizeText(text)}`;
+  return `pt_${sha1Short(typeof pendingId === 'string' && pendingId ? JSON.stringify([pendingId, key]) : key)}`;
 }
 
 export function normalizeText(text = '') {
@@ -91,7 +93,7 @@ function readJsonl(file) {
   const rows = [];
   for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
     if (!line.trim()) continue;
-    try { rows.push(JSON.parse(line)); } catch {}
+    rows.push(JSON.parse(line));
   }
   return rows;
 }
@@ -112,9 +114,10 @@ function formatAt(at) {
 export function normalizeCandidate(item = {}, rawIndex = -1) {
   const text = normalizeText(item.text);
   const source = String(item.source || 'group');
-  const isOwner = source !== 'group';
+  const isOwner = ['private', 'owner-extract-miss'].includes(source);
   return {
-    id: triageCandidateId({ source, text }),
+    id: triageCandidateId({ source, text, pendingId: item.pendingId }),
+    ...(item.pendingId ? { pendingId: item.pendingId } : {}),
     text,
     source,
     at: Number(item.at) || 0,
@@ -126,7 +129,7 @@ export function normalizeCandidate(item = {}, rawIndex = -1) {
   };
 }
 
-/** 池内去重 + 排序（旧→新）+ 限制条数。重复文本只留最早一条，其余标记 duplicate。 */
+/** 池内去重 + 排序（旧→新）+ 限制条数。同一候选标识只留最早一条，其余标记 duplicate。 */
 export function prepareCandidates(items = [], { days = 7, maxItems = 0, now = Date.now() } = {}) {
   const cutoff = now - Math.max(1, Number(days) || 7) * 86400000;
   const live = [];
@@ -141,14 +144,12 @@ export function prepareCandidates(items = [], { days = 7, maxItems = 0, now = Da
     live.push(c);
   }
   const seenId = new Set();
-  const seenText = new Map();
   const unique = [];
   const duplicates = [];
   for (const c of live) {
-    if (seenId.has(c.id)) { duplicates.push({ ...c, duplicateOf: seenText.get(c.text) || '' }); continue; }
-    if (seenText.has(c.text)) { duplicates.push({ ...c, duplicateOf: seenText.get(c.text) }); continue; }
+    if (seenId.has(c.id)) { duplicates.push({ ...c, duplicateOf: c.id }); continue; }
+
     seenId.add(c.id);
-    seenText.set(c.text, c.id);
     unique.push(c);
   }
   unique.sort((a, b) => (a.at || 0) - (b.at || 0) || a.id.localeCompare(b.id));
@@ -267,7 +268,7 @@ export function buildTriageMessages(batch = []) {
 分类标准：
 - hard_rule：只有 owner=true（管理员本人）明确下的、无场合限制的长期行为要求/硬性命令，或涉及安全/隐私/权限/身份/额度/不可逆操作的要求。owner=false 一律不许判 hard_rule（群友的话不算数，最多 needs_her_input）。ruleText 写成可执行规则句；topic 写主题；impression 留空。
 - culture：可复用的风格/场合口径。管理员对「什么时候/对什么人/什么场合怎么说话」的纠正、吐槽、反思要求，即使语气是批评，也优先判 culture。例：
-  · 「你在群里突然起话题被说了一顿」→ culture：topic=群内主动起话题，impression=不主动在群里起话题，ruleText=在群里不要主动挑起话题，先看场合。
+  · 「10点半你在群友C群里突然起话题，你反思一下吧」→ culture：topic=群内主动起话题，impression=不主动在群里起话题，ruleText=在群里不要主动挑起话题，先看场合。
   · 「你只回表情算什么意思」→ culture：topic=回复方式，impression=别只回表情，接话要带内容。
   必须归纳成通用原则，不出现具体人名/群名/单次事件/原话；owner=false 也能判 culture，但只能当候选（需多条独立证据），confidence 压低（0.4~0.6）。
 - hypothesis：从群聊现象/别人说法里归纳出的、关于她该怎么做的一条可验证做法（不是管理员命令，也不是风格口径），例如群友说「你们是成熟的ai，要学会自己在网上拔信息」→ hypothesis：topic=自主查证，ruleText=被问到没把握的信息时先自己联网查证再回答。作为 lessons 候选，带证据引用，不置 active；这类本来就需要多条证据，confidence 0.4~0.7 都可以。
@@ -363,13 +364,20 @@ export async function classifyBatch({
   const completionTokens = Number(usage.completion_tokens) || Math.ceil(content.length / 2);
   out.tokens = Number(usage.total_tokens) || promptTokens + completionTokens;
   out.costCny = Math.round(((promptTokens / 1e6) * Number(pricing?.inputPerM || 2) + (completionTokens / 1e6) * Number(pricing?.outputPerM || 8)) * 1e6) / 1e6;
+  if (ctrl.signal.aborted || data?.choices?.[0]?.finish_reason === 'length') {
+    out.failed = batch.length;
+    out.error = 'incomplete';
+    return out;
+  }
   const parsed = parseTriageContent(content);
   const rows = extractResults(parsed);
   if (!rows.length) { out.failed = batch.length; out.error = 'parse_failed'; return out; }
   const byIndex = new Map();
   for (const row of rows) {
-    const i = Number(row?.i);
-    if (Number.isInteger(i)) byIndex.set(i, row);
+    if (!Number.isInteger(row?.i) && !(typeof row?.i === 'string' && /^(0|[1-9]\d*)$/.test(row.i))) continue;
+    const i = Number(row.i);
+    if (i < 0 || i >= batch.length) continue;
+    byIndex.set(i, byIndex.has(i) || !validVerdict(row) ? null : row);
   }
   for (let i = 0; i < batch.length; i += 1) {
     const row = byIndex.get(i);
@@ -378,6 +386,12 @@ export async function classifyBatch({
   }
   if (typeof log === 'function') log(`[分诊] flash 批次 ${batch.length} 条：返回 ${out.decisions.size}、缺 ${out.failed}、${out.tokens} tokens`);
   return out;
+}
+
+// Missing, malformed and ambiguous results have no authority to enter a plan.
+function validVerdict(row) {
+  return row && !row.failedToClassify && TRIAGE_KINDS.includes(row.kind) &&
+    Number.isFinite(row.confidence) && row.confidence > 0 && row.confidence <= 1;
 }
 
 async function runPool(tasks, concurrency = 4) {
@@ -395,7 +409,7 @@ async function runPool(tasks, concurrency = 4) {
   return results;
 }
 
-/** 已有规则/文化/教训的近似重复检测（bigram Jaccard）。只做「明显重复」的兜底，不参与分类。 */
+/** 已有规则/文化/教训的近似重复检测（bigram Jaccard）。仅作诊断，相似度不授权丢弃或合并证据。 */
 function bigrams(text) {
   const t = String(text || '').replace(/[^\u4e00-\u9fa5A-Za-z0-9]/g, '');
   const s = new Set();
@@ -429,17 +443,30 @@ export function findDuplicate(decision = {}, existing = {}) {
   return null;
 }
 
-function loadExistingCorpus({ stateDir }) {
-  const exp = path.join(stateDir, EXP_DIR);
-  const rules = [];
-  try {
-    const meta = readJson(path.join(stateDir, 'rules-meta.json'), null);
-    for (const r of Array.isArray(meta?.rules) ? meta.rules : []) rules.push({ id: '', text: String(r?.text || '') });
-  } catch {}
-  const ruleInbox = readJsonl(path.join(exp, FILE_RULE_INBOX)).map((r) => ({ id: r.id, text: r.ruleText }));
-  const culture = readJsonl(path.join(exp, 'culture.jsonl')).filter((c) => !c.supersededBy).map((c) => ({ id: c.id, text: `${c.topic} ${c.impression}` }));
-  const lessons = readJsonl(path.join(exp, FILE_LESSONS)).map((l) => ({ id: l.id, text: l.text }));
-  return { rules: [...rules, ...ruleInbox], culture, lessons };
+// Only the current decision for a given inbox id counts. An archived guess,
+// draft, withdrawn version, or lexical neighbour cannot veto new evidence.
+function loadExistingCorpus({ stateDir, activeRuleRows }) {
+  const file = path.join(stateDir, 'rules-meta.json');
+  const meta = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { rules: [] };
+  if (!Array.isArray(meta?.rules)) throw new Error('invalid rules meta');
+  const rows = activeRuleRows ? activeRuleRows(meta.rules) : meta.rules;
+  const current = r => !r.supersededBy && !r.invalidated && !r.disputed;
+  const rules = new Set(rows.filter(r => r && current(r) && (!r.section || r.section === 'owner') &&
+    (!r.status || r.status === 'active' || r.status === 'approved')).map(r => normalizeText(r.text)));
+  const latest = new Map();
+  for (const r of readJsonl(path.join(stateDir, EXP_DIR, FILE_RULE_INBOX))) {
+    if (r?.id) latest.set(r.id, r);
+  }
+  // The inbox is a history, not proof a once-approved rule is still in force.
+  return { rules, latest };
+}
+
+// Compare the full, guarded action. Independent experiences stay independent
+// candidates, never extra votes here. Do not treat owner teaching as trash.
+function alreadyCurrent(d, corpus, row, ownerQQ) {
+  if (!d.isOwner && !(d.kind === 'needs_her_input' && row && pendingOwner(row, ownerQQ))) return false;
+  const action = d.kind === 'hard_rule' ? d.ruleText || d.text : d.text;
+  return Boolean(action && !action.endsWith('…') && corpus.rules.has(action));
 }
 
 /** 每类抽样。优先 owner 来源，再按置信度高→低。 */
@@ -468,7 +495,12 @@ function countBy(rows = [], keyFn = (x) => x.kind) {
 export function loadTriageLedger({ stateDir, now = Date.now() } = {}) {
   const file = path.join(stateDir, FILE_LEDGER);
   const today = dayKey(now);
-  const raw = readJson(file, null);
+  const exists = fs.existsSync(file);
+  const raw = exists ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
+  if (exists && (!/^\d{4}-\d{2}-\d{2}$/.test(raw?.day) || raw.day > today ||
+      ![raw.tokens, raw.needsInput, raw.hardRules].every(n => Number.isSafeInteger(n) && n >= 0))) {
+    throw new Error('invalid pending triage budget');
+  }
   const base = { day: today, tokens: 0, costCny: 0, calls: 0, failed: 0, hardRules: 0, needsInput: 0, written: { ruleInbox: 0, culture: 0, lessons: 0 }, deleted: 0, lastRunAt: 0 };
   const out = raw && typeof raw === 'object' ? { ...base, ...raw } : base;
   if (out.day !== today) { out.lastDay = out.day; out.day = today; Object.assign(out, { tokens: 0, costCny: 0, calls: 0, failed: 0, hardRules: 0, needsInput: 0, written: { ruleInbox: 0, culture: 0, lessons: 0 }, deleted: 0 }); }
@@ -476,7 +508,7 @@ export function loadTriageLedger({ stateDir, now = Date.now() } = {}) {
 }
 
 function saveTriageLedger({ stateDir, ledger }) {
-  try { writeJsonAtomic(path.join(stateDir, FILE_LEDGER), ledger); } catch {}
+  writeJsonAtomic(path.join(stateDir, FILE_LEDGER), ledger);
 }
 
 function loadProcessed({ stateDir } = {}) {
@@ -492,7 +524,7 @@ function backupFile(file) {
   const d = new Date();
   const p = (n) => String(n).padStart(2, '0');
   const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
-  const dest = `${file}.bak-pre-triage-${stamp}`;
+  const dest = `${file}.bak-pre-triage-${stamp}-${crypto.randomUUID()}`;
   fs.copyFileSync(file, dest);
   return dest;
 }
@@ -512,6 +544,8 @@ export async function runPendingRulesTriage({
   rootDir = process.cwd(),
   stateDir = path.join(rootDir, 'state'),
   mode = 'dry-run',
+  ownerQQ = '',
+  activeRuleRows = null,
   maxItems = TRIAGE_DEFAULTS.maxItemsPerRun,
   days = TRIAGE_DEFAULTS.days,
   model = TRIAGE_DEFAULTS.model,
@@ -535,29 +569,47 @@ export async function runPendingRulesTriage({
   const startedAt = now();
   const expDir = path.join(stateDir, EXP_DIR);
   const pendingFile = path.join(stateDir, FILE_PENDING);
-  const pool = readJson(pendingFile, { items: [] });
-  const prepared = prepareCandidates(Array.isArray(pool?.items) ? pool.items : [], { days, maxItems, now: startedAt });
+  const pool = readPending(pendingFile);
+  const life = Math.max(1, Number(days) || 7) * 86400000;
+  const liveAt = (row, at) => Number.isSafeInteger(row.at) && row.at > 0 && row.at <= at && at - row.at < life;
+  // Preserve original indices. Reject contradictory private provenance before
+  // deduplication, prompts, caching, owner merges, and any writer.
+  // Conflicting generations with one id are ambiguous. Keep both originals.
+  const seen = new Map(), conflicts = new Set();
+  for (const row of pool.items) {
+    if (!row.pendingId) continue;
+    if (seen.has(row.pendingId) && pendingRevision(seen.get(row.pendingId)) !== pendingRevision(row)) conflicts.add(row.pendingId);
+    seen.set(row.pendingId, row);
+  }
+  const sources = pool.items.map(row => conflicts.has(row.pendingId) || !Number.isSafeInteger(row.at) || row.at <= 0 || row.at > startedAt ||
+    (row.source !== 'group' && !pendingOwner(row, ownerQQ)) ? null : row);
+  const prepared = prepareCandidates(sources, { days, maxItems: 0, now: startedAt });
   const ledger = loadTriageLedger({ stateDir, now: startedAt });
-  const processed = mode === 'apply' ? loadProcessed({ stateDir }) : new Set();
+  const processed = loadProcessed({ stateDir });
   const remainingTokenBudget = Math.max(0, Number(dailyTokenCap) - Number(ledger.tokens || 0));
   const budgetExhausted = mode === 'apply' && (remainingTokenBudget <= 0 || Number(ledger.tokens || 0) >= dailyTokenCap);
 
-  const existing = loadExistingCorpus({ stateDir });
   const decisions = [];
   let calls = 0;
   let tokens = 0;
   let costCny = 0;
   let failed = 0;
 
-  const pendingItems = prepared.live.filter((c) => {
-    if (mode !== 'apply') return true;
-    if (processed.has(c.id)) return false;
-    return true;
+  const available = prepared.live.filter(c => {
+    const row = pool.items[c.rawIndex];
+    const tag = row.triage;
+    if (!liveAt(row, startedAt) || row.truncated || pendingEligible(row)) return false;
+    // Historic zero-confidence fallbacks were sometimes marked processed.
+    if (tag?.kind === 'needs_her_input' || tag?.kind === 'retry' || tag?.failedToClassify || row.failedToClassify) return true;
+    if (tag?.kind === 'deferred') return tag.day !== ledger.day;
+    return !processed.has(c.id);
   });
+  const pendingItems = Number(maxItems) > 0 ? available.slice(0, Number(maxItems)) : available;
+  prepared.truncated = available.length - pendingItems.length;
   if (mode === 'apply' && budgetExhausted) {
     const report = {
       version: TRIAGE_VERSION, mode, at: startedAt, day: dayKey(startedAt), durationMs: now() - startedAt, model,
-      pool: { total: Array.isArray(pool?.items) ? pool.items.length : 0, live: prepared.allLive.length, considered: 0, classified: 0, duplicates: prepared.duplicates.length, expired: prepared.expired.length, truncated: prepared.truncated, skippedProcessed: prepared.live.length - pendingItems.length, budgetExhausted },
+      pool: { total: Array.isArray(pool?.items) ? pool.items.length : 0, live: prepared.allLive.length, considered: 0, classified: 0, duplicates: prepared.duplicates.length, expired: prepared.expired.length, truncated: prepared.truncated, skippedProcessed: prepared.live.length - available.length, budgetExhausted },
       calls: 0, tokens: 0, costCny: 0, failed: 0,
       counts: { hard_rule: 0, culture: 0, hypothesis: 0, needs_her_input: 0, junk: 0 },
       written: { ruleInbox: 0, culture: 0, lessons: 0 }, deleted: 0, keptForHer: 0, deferred: 0, backups: {},
@@ -567,15 +619,19 @@ export async function runPendingRulesTriage({
     return { ok: true, mode, report, decisions: [], plan: { hardRules: [], cultures: [], hypotheses: [], needsInput: [], junk: [] } };
   }
 
-  const duplicateDecisions = prepared.duplicates.map((c) => normalizeDecision({ kind: 'junk', reason: '池内重复文本', confidence: 1 }, c));
-  for (const d of duplicateDecisions) decisions.push(d);
-  const keepDup = mode === 'apply' ? prepared.duplicates : [];
-
+  // Duplicate rows are removed only after their primary was successfully
+  // resolved. They must not mark a missing primary as processed.
   const cachedDecisions = [];
   const toClassify = [];
   for (const c of pendingItems) {
-    if (decisionCache && decisionCache.has(c.id)) {
-      const d = normalizeDecision(decisionCache.get(c.id), c);
+    const saved = decisionCache?.get(c.id);
+    if (validVerdict(saved) && saved.guard !== 'already_current' && saved.id === c.id && saved.at === c.at &&
+        saved.source === c.source && saved.text === c.text &&
+        saved.revision === pendingRevision(pool.items[c.rawIndex])) {
+      // Recompute merges and existing-rule checks against this exact batch.
+      const { kind, topic, impression, ruleText, reason, evidence, envHint, confidence } = saved;
+      const d = applyDecisionGuards(normalizeDecision(
+        { kind, topic, impression, ruleText, reason, evidence, envHint, confidence }, c), c, { minConfidence });
       d.fromCache = true;
       cachedDecisions.push(d);
     } else if (!onlyCached) {
@@ -594,34 +650,25 @@ export async function runPendingRulesTriage({
       return { idx, batch, ...r };
     }), concurrency);
     for (const r of results) {
-      if (!r || r.error && !r.batch) { failed += 1; continue; }
+      if (!r || !r.batch) continue;
       calls += 1;
       tokens += Number(r.tokens) || 0;
       costCny += Number(r.costCny) || 0;
-      failed += Number(r.failed) || 0;
       const byI = r.decisions || new Map();
       for (let i = 0; i < r.batch.length; i += 1) {
         const item = r.batch[i];
         const raw = byI.get(i);
         if (raw) {
-          decisions.push(applyDecisionGuards(normalizeDecision(raw, item), item, { minConfidence }));
-        } else {
-          // 模型失败/漏返回：不能套守卫（否则会被当成 junk 删掉）——标记失败，留池重试
-          const fallback = normalizeDecision({ kind: 'needs_her_input', reason: '模型未返回该条', confidence: 0 }, item);
-          fallback.failedToClassify = true;
-          decisions.push(fallback);
+          // A classifier supplies semantic fields, never merge/write metadata.
+          const { kind, topic, impression, ruleText, reason, evidence, envHint, confidence } = raw;
+          decisions.push(applyDecisionGuards(normalizeDecision(
+            { kind, topic, impression, ruleText, reason, evidence, envHint, confidence }, item), item, { minConfidence }));
         }
       }
     }
   }
-  // 模型没覆盖到的（预算耗尽/批失败）→ needs_her_input 兜底，不删
-  for (const c of toClassify) {
-    if (!decisions.some((d) => d.id === c.id)) {
-      const fallback = normalizeDecision({ kind: 'needs_her_input', reason: '模型未返回该条', confidence: 0 }, c);
-      fallback.failedToClassify = true;
-      decisions.push(fallback);
-    }
-  }
+  const unanswered = toClassify.filter(c => !decisions.some(d => d.id === c.id));
+  failed = unanswered.length;
 
   // 环境线索：模型从原话里认出的群名/场合 → 尝试映射成 envKey（池里目前不存群号，能映射多少算多少）
   if (typeof resolveEnvKey === 'function') {
@@ -634,26 +681,22 @@ export async function runPendingRulesTriage({
     }
   }
 
-  // 重复检测（只对要写入的类别做；命中已有规则/文化/教训的降为 junk 并记原因）
-  for (const d of decisions) {
-    if (!['hard_rule', 'culture', 'hypothesis'].includes(d.kind)) continue;
-    const dup = findDuplicate(d, existing);
-    if (dup) {
-      d.duplicateOf = dup;
-      d.kind = 'junk';
-      d.reason = `与已有${dup.type === 'rule' ? '规则' : dup.type === 'culture' ? '文化' : '教训'}重复`;
-      d.guard = 'duplicate_existing';
-    }
-  }
+  // Read the decision after the await. A concurrent approval or withdrawal
+  // supersedes the pre-call state. Fail closed while retaining paid usage.
+  let existing;
+  try { if (decisions.length) existing = loadExistingCorpus({ stateDir, activeRuleRows }); }
+  catch (error) { if (mode !== 'apply') throw error; }
+  const known = existing ? decisions.filter(d => alreadyCurrent(d, existing, pool.items[d.occ], ownerQQ)) : [];
+  for (const d of known) d.guard = 'already_current';
+  const pending = decisions.filter(d => !known.includes(d));
 
-  // 合并：同轮同主题只写一条，后面的并进它 evidence（不占 rule-inbox 名额，也不当垃圾删）
+  // 合并须同来源、场合、主题且做法一致。反向更正不能变成旧判断的证据。
   const mergedLabel = (d) => (d.reason ? `${d.reason}；` : '') + '同主题合并为证据';
   const topicSeen = new Map();
-  const writeTargets = [];
-  for (const d of decisions) {
+  for (const d of pending) {
     if (d.kind !== 'hard_rule' && d.kind !== 'culture') continue;
-    if (!d.topic) { writeTargets.push(d); continue; }
-    const key = `${d.kind}|${d.envKey || ''}|${d.topic.replace(/\s+/g, '')}`;
+    if (!d.topic) continue;
+    const key = JSON.stringify([d.kind, d.source, d.envKey, d.topic, d.impression, d.ruleText || d.text]);
     const prev = topicSeen.get(key);
     if (prev && prev.id !== d.id) {
       prev.mergedCount = (prev.mergedCount || 1) + 1;
@@ -664,50 +707,29 @@ export async function runPendingRulesTriage({
       d.guard = 'merged_same_topic';
     } else {
       topicSeen.set(key, d);
-      writeTargets.push(d);
     }
   }
-  // owner 说的、不是垃圾但没归到写入类的（如 owner 的一句纠正被模型判 needs_her_input）：
-  // 能对到同轮 hard_rule/culture 主题的，作为证据并进去；对不上的留给她认，不删。
-  const sourceOwner = (d) => Boolean(d.isOwner) && d.source !== 'group';
-  for (const d of decisions) {
-    if (d.merged || d.kind === 'hard_rule' || d.kind === 'culture') continue;
-    if (!sourceOwner(d)) continue;
-    let best = null;
-    let bestScore = 0;
-    for (const t of writeTargets) {
-      if (t.merged) continue;
-      const targetText = `${t.topic || ''} ${t.impression || ''} ${t.ruleText || ''}`.trim();
-      if (!targetText) continue;
-      const sameTopic = d.topic && t.topic && d.topic.replace(/\s+/g, '') === t.topic.replace(/\s+/g, '');
-      const score = sameTopic ? 1 : textSimilarity(d.text, targetText);
-      if (score > bestScore) { bestScore = score; best = t; }
-    }
-    if (best && bestScore >= 0.34) {
-      best.mergedCount = (best.mergedCount || 1) + 1;
-      best.mergedTexts = [...new Set([...(best.mergedTexts || []), d.text])].slice(0, 5);
-      d.merged = true;
-      d.mergedInto = best.id;
-      d.reason = mergedLabel(d);
-      d.guard = 'merged_owner_evidence';
-    } else if (d.kind !== 'needs_her_input') {
-      d.guard = d.guard || 'owner_keep';
-      d.kind = 'needs_her_input';
-      d.reason = d.reason || 'owner 说的话，留给她认';
-    }
+  // 未落到规则/文化的主人教学保留原有日记入口，主题相同不等于同意。
+  for (const d of pending) {
+    if (!d.isOwner || d.merged || ['hard_rule', 'culture', 'needs_her_input'].includes(d.kind)) continue;
+    d.guard = d.guard || 'owner_keep';
+    d.kind = 'needs_her_input';
+    d.reason = d.reason || 'owner 说的话，留给她认';
   }
 
-  const counts = countBy(decisions.filter((d) => !d.merged));
-  counts.merged = decisions.filter((d) => d.merged).length;
+  const counts = countBy(pending.filter((d) => !d.merged));
+  counts.merged = pending.filter((d) => d.merged).length;
   for (const kind of TRIAGE_KINDS) if (!counts[kind]) counts[kind] = 0;
 
+  counts.alreadyCurrent = known.length;
   const plan = {
-    hardRules: decisions.filter((d) => d.kind === 'hard_rule' && !d.merged),
-    cultures: decisions.filter((d) => d.kind === 'culture' && !d.merged),
-    hypotheses: decisions.filter((d) => d.kind === 'hypothesis' && !d.merged),
-    needsInput: decisions.filter((d) => d.kind === 'needs_her_input' && !d.merged),
-    junk: decisions.filter((d) => d.kind === 'junk' && !d.merged),
-    merged: decisions.filter((d) => d.merged),
+    known,
+    hardRules: pending.filter((d) => d.kind === 'hard_rule' && !d.merged),
+    cultures: pending.filter((d) => d.kind === 'culture' && !d.merged),
+    hypotheses: pending.filter((d) => d.kind === 'hypothesis' && !d.merged),
+    needsInput: pending.filter((d) => d.kind === 'needs_her_input' && !d.merged),
+    junk: pending.filter((d) => d.kind === 'junk' && !d.merged),
+    merged: pending.filter((d) => d.merged),
   };
 
   const report = {
@@ -720,12 +742,14 @@ export async function runPendingRulesTriage({
     pool: {
       total: Array.isArray(pool?.items) ? pool.items.length : 0,
       live: prepared.allLive.length,
-      considered: decisions.length,
-      classified: toClassify.length,
+      considered: pendingItems.length,
+      classified: toClassify.length, // The existing scheduler uses attempts for all-failed retries.
+      resolved: decisions.length,
+      conflictingIds: conflicts.size,
       duplicates: prepared.duplicates.length,
       expired: prepared.expired.length,
       truncated: prepared.truncated,
-      skippedProcessed: mode === 'apply' ? prepared.live.length - pendingItems.length : 0,
+      skippedProcessed: mode === 'apply' ? prepared.live.length - available.length : 0,
       reusedDecisions: cachedDecisions.length,
       skippedNotCached: prepared.live.filter((c) => !decisions.some((d) => d.id === c.id)).length,
       budgetExhausted,
@@ -756,6 +780,7 @@ export async function runPendingRulesTriage({
     };
     report.decisions = decisions.map((d) => ({
       id: d.id, text: d.text, source: d.source, isOwner: d.isOwner, at: d.at,
+      revision: pendingRevision(pool.items[d.occ]),
       kind: d.kind, topic: d.topic, impression: d.impression, ruleText: d.ruleText,
       reason: d.reason, confidence: Number(d.confidence.toFixed(3)), guard: d.guard || '',
       envHint: d.envHint || '', envKey: d.envKey || '', envLabel: d.envLabel || '',
@@ -766,148 +791,228 @@ export async function runPendingRulesTriage({
   }
 
   // ── apply：备份 → 写入 → 删除 → 报表 ───────────────────────────
-  const currentItems = Array.isArray(pool?.items) ? pool.items : [];
-  report.backups.pending = backupFile(pendingFile);
-  const todayLedger = loadTriageLedger({ stateDir, now: startedAt });
-  let hardRuleBudget = Math.max(0, Number(hardRulePerDay) - Number(todayLedger.hardRules || 0));
-  let needsInputBudget = Math.max(0, Number(TRIAGE_DEFAULTS.needsInputPerDay) - Number(todayLedger.needsInput || 0));
-  const keepOcc = new Set();
-  const removeOcc = new Set();
-  const deferred = [];
+  return withPendingWrite(stateDir, () => {
+    const fresh = readPending(pendingFile);
+    const currentItems = fresh.items;
+    const commitAt = now();
+    const todayLedger = loadTriageLedger({ stateDir, now: commitAt });
+    todayLedger.tokens += tokens;
+    todayLedger.costCny = Math.round((Number(todayLedger.costCny || 0) + costCny) * 1e6) / 1e6;
+    todayLedger.calls += calls;
+    todayLedger.failed += failed;
+    todayLedger.lastRunAt = commitAt;
+    // Allow appended rows and acknowledged display counts, never overwrite a
+    // concurrent edit, removal, reordering or another triage result.
+    if (pool.items.some((row, i) => !currentItems[i] || pendingRevision(row) !== pendingRevision(currentItems[i])) ||
+        currentItems.slice(pool.items.length).some(row => row.pendingId && seen.has(row.pendingId)) ||
+        decisions.some(d => !liveAt(currentItems[d.occ], commitAt))) {
+      saveTriageLedger({ stateDir, ledger: todayLedger });
+      report.note = 'pending_pool_changed';
+      return { ok: false, mode, report, decisions, plan };
+    }
+    if (decisions.length) {
+      let current;
+      try { current = loadExistingCorpus({ stateDir, activeRuleRows }); } catch {}
+      if (!existing || !current || decisions.some(d => known.includes(d) !== alreadyCurrent(d, current, pool.items[d.occ], ownerQQ))) {
+        saveTriageLedger({ stateDir, ledger: todayLedger });
+        report.note = 'pending_rule_archive_changed';
+        return { ok: false, mode, report, decisions, plan };
+      }
+      existing = current;
+    }
+    report.backups.pending = backupFile(pendingFile);
+    let hardRuleBudget = Math.max(0, Number(hardRulePerDay) - Number(todayLedger.hardRules || 0));
+    let needsInputBudget = Math.max(0, Number(TRIAGE_DEFAULTS.needsInputPerDay) - Number(todayLedger.needsInput || 0));
+    const keepOcc = new Set();
+    const removeOcc = new Set(known.map(d => d.occ));
+    const deferred = unanswered.map(c => ({ id: c.id, reason: 'unclassified' }));
+    const admitted = new Map();
 
-  const applied = { ruleInbox: [], culture: [], lessons: [], needsInput: [] };
-  const failedIds = new Set();          // 写失败/被日限延后：不进 processed，留池下次重试
-  const ruleInboxFile = path.join(expDir, FILE_RULE_INBOX);
-  const lessonsFile = path.join(expDir, FILE_LESSONS);
-  const effectiveWriters = writers || {
-    writeRuleInbox: (entry) => { appendJsonl(ruleInboxFile, entry); return { ok: true, path: ruleInboxFile }; },
-    writeCulture: null,
-    writeLesson: (lesson) => { appendJsonl(lessonsFile, lesson); return { ok: true, id: lesson.id }; },
-  };
+    const applied = { ruleInbox: [], culture: [], lessons: [], needsInput: [] };
+    const failedIds = new Set();          // 写失败/被日限延后：不进 processed，留池下次重试
+    const ruleInboxFile = path.join(expDir, FILE_RULE_INBOX);
+    const lessonsFile = path.join(expDir, FILE_LESSONS);
+    const effectiveWriters = writers || {
+      writeRuleInbox: (entry) => { appendJsonl(ruleInboxFile, entry); return { ok: true, path: ruleInboxFile }; },
+      writeCulture: null,
+      writeLesson: (lesson) => { appendJsonl(lessonsFile, lesson); return { ok: true, id: lesson.id }; },
+    };
 
-  // 1) hard_rule → rule-inbox（≤3/天）；超额的留池等明天
-  for (const d of plan.hardRules) {
-    if (hardRuleBudget <= 0) { deferred.push({ id: d.id, kind: d.kind, reason: 'hard_rule_daily_cap' }); failedIds.add(d.id); if (d.occ >= 0) keepOcc.add(d.occ); continue; }
-    const entry = buildRuleInboxEntry(d, startedAt);
-    let r = { ok: false, reason: 'no_writer' };
-    try { if (typeof effectiveWriters.writeRuleInbox === 'function') r = effectiveWriters.writeRuleInbox(entry); } catch (e) { r = { ok: false, reason: String(e?.message ?? e) }; }
-    if (r?.ok) { hardRuleBudget -= 1; if (d.occ >= 0) removeOcc.add(d.occ); report.written.ruleInbox += 1; applied.ruleInbox.push({ id: entry.id, topic: entry.topic, ruleText: entry.ruleText, quote: entry.quote, mergedQuotes: entry.mergedQuotes || [], confidence: entry.confidence, sourceText: d.text }); }
-    else { failedIds.add(d.id); deferred.push({ id: d.id, kind: d.kind, reason: r?.reason || 'rule_inbox_write_failed' }); if (d.occ >= 0) keepOcc.add(d.occ); }
-  }
-
-  // 2) culture → ownerCulture（candidate；active 需 owner / ≥2 证据，这里绝不 active）
-  for (const d of plan.cultures) {
-    const culture = buildCultureRecord(d, startedAt);
-    let r = { ok: false, reason: 'no_writer' };
-    try { if (typeof effectiveWriters.writeCulture === 'function') r = effectiveWriters.writeCulture(culture); } catch (e) { r = { ok: false, reason: String(e?.message ?? e) }; }
-    // 群来源的口径常带祈使句（别/要），experience-core 安全闸会拒；转成 lessons candidate 保住内容
-    if (!r?.ok && !d.isOwner && /unsafe/.test(String(r?.reason || '')) && typeof effectiveWriters.writeLesson === 'function') {
-      const lesson = buildLessonCandidate({ ...d, reason: `${d.reason}（culture 安全闸拒绝，转 lesson 候选）` }, startedAt);
-      let r2 = { ok: false, reason: 'lesson_write_failed' };
-      try { r2 = effectiveWriters.writeLesson(lesson); } catch (e) { r2 = { ok: false, reason: String(e?.message ?? e) }; }
-      if (r2?.ok) {
-        if (d.occ >= 0) removeOcc.add(d.occ);
-        report.written.lessons += 1;
-        applied.lessons.push({ id: lesson.id, topic: d.topic || '', ruleText: lesson.text, sourceText: d.text, confidence: lesson.confidence, fallbackFromCulture: true });
-        d.guard = 'culture_unsafe_to_lesson';
+    // 1) hard_rule → rule-inbox（≤3/天）；超额的留池等明天
+    for (const d of plan.hardRules) {
+      if (hardRuleBudget <= 0) { deferred.push({ id: d.id, kind: d.kind, reason: 'hard_rule_daily_cap' }); failedIds.add(d.id); if (d.occ >= 0) keepOcc.add(d.occ); continue; }
+      const entry = buildRuleInboxEntry(d, startedAt);
+      const previous = existing.latest.get(entry.id);
+      if (previous) {
+        if (previous.recordId === d.id && previous.ruleText === entry.ruleText && previous.topic === entry.topic &&
+            previous.source === entry.source && previous.quote === entry.quote && previous.status === 'candidate') { removeOcc.add(d.occ); continue; }
+        failedIds.add(d.id);
+        deferred.push({ id: d.id, kind: d.kind, reason: 'rule_inbox_conflict' });
         continue;
       }
+      let r = { ok: false, reason: 'no_writer' };
+      try { if (typeof effectiveWriters.writeRuleInbox === 'function') r = effectiveWriters.writeRuleInbox(entry); } catch (e) { r = { ok: false, reason: String(e?.message ?? e) }; }
+      if (r?.ok) { hardRuleBudget -= 1; if (d.occ >= 0) removeOcc.add(d.occ); report.written.ruleInbox += 1; applied.ruleInbox.push({ id: entry.id, topic: entry.topic, ruleText: entry.ruleText, quote: entry.quote, mergedQuotes: entry.mergedQuotes || [], confidence: entry.confidence, sourceText: d.text }); }
+      else { failedIds.add(d.id); deferred.push({ id: d.id, kind: d.kind, reason: r?.reason || 'rule_inbox_write_failed' }); if (d.occ >= 0) keepOcc.add(d.occ); }
     }
-    if (r?.ok) { if (d.occ >= 0) removeOcc.add(d.occ); report.written.culture += 1; applied.culture.push({ ...culture, id: r.id || '' }); }
-    else { failedIds.add(d.id); deferred.push({ id: d.id, kind: d.kind, reason: r?.reason || 'culture_write_failed' }); if (d.occ >= 0) keepOcc.add(d.occ); }
-  }
 
-  // 3) hypothesis → lessons candidate
-  for (const d of plan.hypotheses) {
-    const lesson = buildLessonCandidate(d, startedAt);
-    let r = { ok: false, reason: 'no_writer' };
-    try { if (typeof effectiveWriters.writeLesson === 'function') r = effectiveWriters.writeLesson(lesson); } catch (e) { r = { ok: false, reason: String(e?.message ?? e) }; }
-    if (r?.ok) { if (d.occ >= 0) removeOcc.add(d.occ); report.written.lessons += 1; applied.lessons.push({ id: lesson.id, topic: d.topic || '', ruleText: lesson.text, sourceText: d.text, confidence: lesson.confidence }); }
-    else { failedIds.add(d.id); deferred.push({ id: d.id, kind: d.kind, reason: r?.reason || 'lesson_write_failed' }); if (d.occ >= 0) keepOcc.add(d.occ); }
-  }
-
-  // 4) needs_her_input → 留池（每天最多标记 3 条；其余也留池，只是不标记）
-  for (const d of plan.needsInput) {
-    if (d.occ >= 0) keepOcc.add(d.occ);
-    if (needsInputBudget > 0) { needsInputBudget -= 1; report.keptForHer += 1; applied.needsInput.push({ id: d.id, text: d.text, reason: d.reason, confidence: d.confidence }); }
-  }
-
-  // 5) 已并入证据的条目 → 从池里移除（不算 junk，不写 deleted 日志）
-  for (const d of plan.merged) { if (d.occ >= 0) removeOcc.add(d.occ); }
-
-  // 6) junk → 删除（写 deleted 日志）
-  const deletedRows = [];
-  for (const d of plan.junk) {
-    if (d.occ >= 0) removeOcc.add(d.occ);
-    deletedRows.push({ id: d.id, text: d.text, source: d.source, at: d.at, kind: 'junk', reason: d.reason, confidence: d.confidence, guard: d.guard || '', deletedAt: startedAt });
-  }
-  if (deletedRows.length) {
-    const deletedFile = path.join(stateDir, FILE_DELETED);
-    try { for (const row of deletedRows) appendJsonl(deletedFile, row); } catch (e) { log(`[分诊] deleted 日志写入失败：${String(e?.message ?? e)}`); }
-    report.deleted = deletedRows.length;
-  }
-
-  // 7) 写池：删掉已处理/垃圾；needs_her_input 打标；其余原样保留
-  const decisionByOcc = new Map(decisions.filter((d) => d.occ >= 0).map((d) => [d.occ, d]));
-  const nextItems = [];
-  const expireCutoff = startedAt - Math.max(1, Number(days) || 7) * 86400000;
-  let expiredCleaned = 0;
-  for (let idx = 0; idx < currentItems.length; idx += 1) {
-    const raw = currentItems[idx];
-    const c = normalizeCandidate(raw, idx);
-    if (!c.text) continue;
-    if (removeOcc.has(c.rawIndex)) continue;
-    if (c.at && c.at < expireCutoff) { expiredCleaned += 1; continue; }   // 过期条目桥接本来就不读，顺手 compact
-    if (keepOcc.has(c.rawIndex)) {
-      const d = decisionByOcc.get(c.rawIndex);
-      const row = { ...raw };
-      if (d && d.kind === 'needs_her_input') {
-        row.triage = { kind: 'needs_her_input', at: startedAt, reason: d.reason, confidence: Number(d.confidence.toFixed(3)), topic: d.topic || '' };
-      } else if (d) {
-        row.triage = { kind: d.kind, at: startedAt, reason: d.reason, confidence: Number(d.confidence.toFixed(3)) };
+    // 2) One short durable append for this triage batch. Preserve injected
+    // single-entry writers for callers outside the standard production path.
+    const cultures = plan.cultures.map(d => buildCultureRecord(d, startedAt, ownerQQ));
+    let receipts = [];
+    if (cultures.length) {
+      try {
+        receipts = typeof effectiveWriters.writeCultures === 'function'
+          ? effectiveWriters.writeCultures(cultures)
+          : cultures.map(c => {
+            try { return effectiveWriters.writeCulture?.(c); }
+            catch { return null; }
+          });
+      } catch { receipts = []; }
+    }
+    for (const [i, d] of plan.cultures.entries()) {
+      const culture = cultures[i];
+      const r = receipts?.[i];
+      // 群来源的口径常带祈使句（别/要），experience-core 安全闸会拒；转成 lessons candidate 保住内容
+      if (!r?.ok && !d.isOwner && ['unsafe_impression', 'unsafe_detail', 'missing_or_unsafe_topic'].includes(r?.reason) && typeof effectiveWriters.writeLesson === 'function') {
+        const lesson = buildLessonCandidate({ ...d, reason: `${d.reason}（culture 安全闸拒绝，转 lesson 候选）` }, startedAt);
+        let r2 = { ok: false, reason: 'lesson_write_failed' };
+        try { r2 = effectiveWriters.writeLesson(lesson); } catch (e) { r2 = { ok: false, reason: String(e?.message ?? e) }; }
+        if (r2?.ok) {
+          if (d.occ >= 0) removeOcc.add(d.occ);
+          if (!r2.recovered) report.written.lessons += 1;
+          applied.lessons.push({ id: lesson.id, topic: d.topic || '', ruleText: lesson.text, sourceText: d.text, confidence: lesson.confidence, fallbackFromCulture: true });
+          d.guard = 'culture_unsafe_to_lesson';
+          continue;
+        }
       }
-      nextItems.push(row);
-    } else if (processed.has(c.id)) {
-      // 已处理过但还在池里（历史残留）→ 保留原样，等人工
-      nextItems.push(raw);
-    } else {
-      nextItems.push(raw);
+      if (r?.ok) {
+        if (d.occ >= 0) removeOcc.add(d.occ);
+        if (!r.recovered) report.written.culture += 1;
+        applied.culture.push({ ...culture, id: r.id || '', ...(r.recovered ? { recovered: true } : {}) });
+      }
+      else { // Preserve the original revision so an approved decision can be retried without a model call.
+        failedIds.add(d.id);
+        deferred.push({ id: d.id, kind: d.kind, reason: r?.reason || 'culture_write_failed' });
+      }
     }
-  }
-  writeJsonAtomic(pendingFile, { items: nextItems });
 
-  // 8) 处理集合 + 账本 + 报表
-  const processedNext = loadProcessed({ stateDir });
-  for (const d of decisions) { if (!d.failedToClassify && !failedIds.has(d.id)) processedNext.add(d.id); }
-  saveProcessed({ stateDir, ids: [...processedNext] });
-  todayLedger.tokens += tokens;
-  todayLedger.costCny = Math.round((Number(todayLedger.costCny || 0) + costCny) * 1e6) / 1e6;
-  todayLedger.calls += calls;
-  todayLedger.failed += failed;
-  todayLedger.hardRules += report.written.ruleInbox;
-  todayLedger.needsInput += report.keptForHer;
-  todayLedger.written.ruleInbox += report.written.ruleInbox;
-  todayLedger.written.culture += report.written.culture;
-  todayLedger.written.lessons += report.written.lessons;
-  todayLedger.deleted += report.deleted;
-  todayLedger.lastRunAt = startedAt;
-  saveTriageLedger({ stateDir, ledger: todayLedger });
-  report.ledger = { day: todayLedger.day, tokens: todayLedger.tokens, costCny: todayLedger.costCny, calls: todayLedger.calls, hardRules: todayLedger.hardRules, needsInput: todayLedger.needsInput, written: todayLedger.written, deleted: todayLedger.deleted };
-  report.deferred = deferred;
-  report.pool.expiredCleaned = expiredCleaned;
-  report.applied = applied;
-  report.mergedEvidence = plan.merged.map((d) => ({ text: d.text, mergedInto: d.mergedInto || '', reason: d.reason }));
-  report.pool.remaining = nextItems.length;
-  try { writeJsonAtomic(path.join(stateDir, FILE_REPORT), report); } catch (e) { log(`[分诊] 报表写入失败：${String(e?.message ?? e)}`); }
-  log(`[分诊] 完成：${counts.hard_rule} hard / ${counts.culture} culture / ${counts.hypothesis} lessons / ${counts.needs_her_input} 留她认 / ${counts.junk} 删除；tokens=${tokens} cost≈¥${costCny.toFixed(3)}`);
-  return { ok: true, mode, report, decisions, plan };
+    // 3) hypothesis → lessons candidate
+    for (const d of plan.hypotheses) {
+      const lesson = buildLessonCandidate(d, startedAt);
+      let r = { ok: false, reason: 'no_writer' };
+      try { if (typeof effectiveWriters.writeLesson === 'function') r = effectiveWriters.writeLesson(lesson); } catch (e) { r = { ok: false, reason: String(e?.message ?? e) }; }
+      if (r?.ok) { if (d.occ >= 0) removeOcc.add(d.occ); if (!r.recovered) report.written.lessons += 1; applied.lessons.push({ id: lesson.id, topic: d.topic || '', ruleText: lesson.text, sourceText: d.text, confidence: lesson.confidence }); }
+      else { failedIds.add(d.id); deferred.push({ id: d.id, kind: d.kind, reason: r?.reason || 'lesson_write_failed' }); if (d.occ >= 0) keepOcc.add(d.occ); }
+    }
+
+    // 4) needs_her_input → 留池（每天最多标记 3 条；其余也留池，只是不标记）
+    for (const d of plan.needsInput) {
+      if (d.occ >= 0) keepOcc.add(d.occ);
+      const row = currentItems[d.occ];
+      const triage = { kind: d.kind, at: commitAt, reason: d.reason, confidence: d.confidence, topic: d.topic || '', guard: d.guard || '' };
+      const canShow = pendingOwner(row, ownerQQ) && triage.guard !== 'hard_rule_not_owner' &&
+        !UNSAFE_RULE_RE.test(row.text) && pendingEligible({ ...row, failedToClassify: false, triage });
+      if (!canShow || needsInputBudget <= 0) {
+        failedIds.add(d.id);
+        deferred.push({ id: d.id, kind: d.kind, reason: canShow ? 'needs_input_daily_cap' : 'not_displayable' });
+        continue;
+      }
+      admitted.set(d.occ, triage);
+      needsInputBudget -= 1;
+      report.keptForHer += 1;
+      applied.needsInput.push({ id: d.id, text: d.text, reason: d.reason, confidence: d.confidence });
+    }
+
+    // 5) 已并入证据的条目 → 从池里移除（不算 junk，不写 deleted 日志）
+    for (const d of plan.merged) {
+      if (failedIds.has(d.mergedInto) || !decisions.some(parent => parent.id === d.mergedInto && !parent.merged && removeOcc.has(parent.occ))) {
+        failedIds.add(d.id);
+        deferred.push({ id: d.id, kind: d.kind, reason: 'parent_not_written' });
+      } else if (d.occ >= 0) removeOcc.add(d.occ);
+    }
+
+    // 6) junk → 删除（写 deleted 日志）
+    const deletedRows = [];
+    for (const d of plan.junk) {
+      if (d.occ >= 0) removeOcc.add(d.occ);
+      deletedRows.push({ id: d.id, text: d.text, source: d.source, at: d.at, kind: 'junk', reason: d.reason, confidence: d.confidence, guard: d.guard || '', deletedAt: startedAt });
+    }
+    for (const dup of prepared.duplicates) {
+      const parent = decisions.find(d => d.id === dup.duplicateOf && !failedIds.has(d.id));
+      if (parent && parent.source === dup.source &&
+          pendingRevision(currentItems[parent.occ]) === pendingRevision(currentItems[dup.rawIndex]) &&
+          (removeOcc.has(parent.occ) || admitted.has(parent.occ))) {
+        removeOcc.add(dup.rawIndex);
+        deletedRows.push({ id: dup.id, text: dup.text, source: dup.source, at: dup.at, kind: 'junk', reason: '池内重复文本', deletedAt: commitAt });
+      }
+    }
+    if (deletedRows.length) {
+      const deletedFile = path.join(stateDir, FILE_DELETED);
+      try { for (const row of deletedRows) appendJsonl(deletedFile, row); } catch (e) { log(`[分诊] deleted 日志写入失败：${String(e?.message ?? e)}`); }
+      report.deleted = deletedRows.length;
+    }
+
+    // 7) 写池：删掉已处理/垃圾；needs_her_input 打标；其余原样保留
+    const decisionByOcc = new Map(decisions.filter((d) => d.occ >= 0).map((d) => [d.occ, d]));
+    const nextItems = [];
+    const expireCutoff = commitAt - Math.max(1, Number(days) || 7) * 86400000;
+    let expiredCleaned = 0;
+    for (let idx = 0; idx < currentItems.length; idx += 1) {
+      const raw = currentItems[idx];
+      const c = normalizeCandidate(raw, idx);
+      if (!c.text) { nextItems.push(raw); continue; }
+      if (removeOcc.has(c.rawIndex)) continue;
+      if (c.at && c.at <= expireCutoff) { expiredCleaned += 1; continue; }   // 过期条目桥接本来就不读，顺手 compact
+      if (unanswered.some(x => x.rawIndex === idx)) {
+        nextItems.push({ ...raw, triage: { kind: 'retry', at: commitAt } });
+        continue;
+      }
+      if (keepOcc.has(c.rawIndex)) {
+        const d = decisionByOcc.get(c.rawIndex);
+        const row = { ...raw };
+        if (d && d.kind === 'needs_her_input') {
+          delete row.failedToClassify;
+          row.triage = admitted.get(c.rawIndex) || { kind: 'deferred', day: todayLedger.day, at: commitAt };
+        } else if (d) {
+          row.triage = { kind: d.kind, at: startedAt, reason: d.reason, confidence: Number(d.confidence.toFixed(3)) };
+        }
+        nextItems.push(row);
+      } else {
+        nextItems.push(raw);
+      }
+    }
+    // Persist the budget before exposing newly eligible rows. If disk I/O
+    // fails, fail closed rather than letting the next run spend the same slots.
+    todayLedger.hardRules += report.written.ruleInbox;
+    todayLedger.needsInput += report.keptForHer;
+    todayLedger.written.ruleInbox += report.written.ruleInbox;
+    todayLedger.written.culture += report.written.culture;
+    todayLedger.written.lessons += report.written.lessons;
+    todayLedger.deleted += report.deleted;
+    saveTriageLedger({ stateDir, ledger: todayLedger });
+    writeJsonAtomic(pendingFile, { ...fresh, items: nextItems });
+    const processedNext = loadProcessed({ stateDir });
+    for (const c of unanswered) processedNext.delete(c.id);
+    for (const d of decisions) if (!failedIds.has(d.id)) processedNext.add(d.id);
+    saveProcessed({ stateDir, ids: [...processedNext] });
+    report.ledger = { day: todayLedger.day, tokens: todayLedger.tokens, costCny: todayLedger.costCny, calls: todayLedger.calls, hardRules: todayLedger.hardRules, needsInput: todayLedger.needsInput, written: todayLedger.written, deleted: todayLedger.deleted };
+    report.deferred = deferred;
+    report.pool.expiredCleaned = expiredCleaned;
+    report.applied = applied;
+    report.mergedEvidence = plan.merged.map((d) => ({ text: d.text, mergedInto: d.mergedInto || '', reason: d.reason }));
+    report.pool.remaining = nextItems.length;
+    try { writeJsonAtomic(path.join(stateDir, FILE_REPORT), report); } catch (e) { log(`[分诊] 报表写入失败：${String(e?.message ?? e)}`); }
+    log(`[分诊] 完成：${counts.hard_rule} hard / ${counts.culture} culture / ${counts.hypothesis} lessons / ${counts.needs_her_input} 留她认 / ${counts.junk} 删除；tokens=${tokens} cost≈¥${costCny.toFixed(3)}`);
+    return { ok: true, mode, report, decisions, plan };
+  });
 }
 
 /**
  * 生产用 writers（CLI 与 bridge 自动分诊共用）：
- *   rule-inbox / lessons 直接 append（目前没有导出 API）；culture 走注入的 experience-core upsertCulture。
+ *   运行时由经验核心确认教训和群文化落盘。未接入运行核心的独立工具可直接追加。
  */
-export function createStateWriters({ stateDir, upsertCulture = null } = {}) {
+export function createStateWriters({ stateDir, upsertCulture = null, upsertTriageLesson = null } = {}) {
   const expDir = path.join(stateDir, EXP_DIR);
   const ruleInboxFile = path.join(expDir, FILE_RULE_INBOX);
   const lessonsFile = path.join(expDir, FILE_LESSONS);
@@ -915,27 +1020,36 @@ export function createStateWriters({ stateDir, upsertCulture = null } = {}) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.appendFileSync(file, `${JSON.stringify(row)}\n`, { encoding: 'utf8', mode: 0o600 });
   };
+  function writeCultures(cultures) {
+    if (typeof upsertCulture !== 'function') return [];
+    const pendingBatch = cultures.map(c => ({ ...c, status: c.status || 'candidate', at: c.source?.at }));
+    const ack = upsertCulture({ requirePersisted: true, pendingBatch });
+    return cultures.map((c, i) => {
+      if (ack?.ok !== true || ack.persisted !== true || ack.results?.length !== cultures.length) {
+        return { ok: false, reason: 'culture_unconfirmed' };
+      }
+      const r = ack.results[i];
+      if (r?.ok !== true || !r.entry?.id ||
+          !c.source?.recordId || r.entry.source?.recordId !== c.source.recordId) {
+        return { ok: false, reason: r?.reason || 'culture_unconfirmed' };
+      }
+      return { ok: true, id: r.entry.id, recovered: r.recovered === true };
+    });
+  }
   return {
     files: { ruleInbox: ruleInboxFile, lessons: lessonsFile },
     writeRuleInbox(entry) { append(ruleInboxFile, entry); return { ok: true, path: ruleInboxFile }; },
-    writeLesson(lesson) { append(lessonsFile, lesson); return { ok: true, id: lesson.id }; },
-    writeCulture(culture) {
-      if (typeof upsertCulture !== 'function') return { ok: false, reason: 'culture_writer_unavailable' };
-      const r = upsertCulture({
-        topic: culture.topic,
-        impression: culture.impression,
-        detail: culture.detail,
-        scope: culture.scope,
-        source: culture.source,
-        priority: culture.priority,
-        status: culture.status || 'candidate',
-        ownerTeaching: Boolean(culture.ownerTeaching),
-        evidence: culture.evidence,
-        at: culture.source?.at,
-      });
-      if (!r?.ok) return { ok: false, reason: r?.reason || 'upsert_culture_failed' };
-      return { ok: true, id: r.entry?.id || '' };
+    writeLesson(lesson) {
+      if (upsertTriageLesson === null) {
+        append(lessonsFile, lesson);
+        return { ok: true, id: lesson.id };
+      }
+      const ack = upsertTriageLesson(lesson, lessonsFile);
+      return ack?.ok === true && ack.persisted === true && ack.id === lesson.id
+        ? ack : { ok: false, reason: 'lesson_unconfirmed' };
     },
+    writeCultures,
+    writeCulture(culture) { return writeCultures([culture])[0] || { ok: false, reason: 'culture_writer_unavailable' }; },
   };
 }
 
@@ -943,7 +1057,8 @@ export function createStateWriters({ stateDir, upsertCulture = null } = {}) {
 export function buildRuleInboxEntry(decision = {}, at = Date.now()) {
   const topic = decision.topic || clip(decision.ruleText || decision.text, 20) || '未命名规则';
   return {
-    id: `rule_${sha1Short(topic)}`,
+    // Review is keyed by id. Reusing a topic key rewrites the previous verdict.
+    id: `rule_${sha1Short(JSON.stringify([topic, decision.id]))}`,
     topic,
     ruleText: clip(decision.ruleText || decision.text, 120),
     scope: {},
@@ -960,17 +1075,21 @@ export function buildRuleInboxEntry(decision = {}, at = Date.now()) {
   };
 }
 
-/** ownerCulture 记录（candidate，绝不 active）。scope 为空=全局；有 envKey 才带作用域。 */
-export function buildCultureRecord(decision = {}, at = Date.now()) {
-  const owner = Boolean(decision.isOwner) && decision.source !== 'group';
+/** 群体口径仅候选。核实后的私聊教导保留原有即时生效资格，但只在本人会话中生效。 */
+export function buildCultureRecord(decision = {}, at = Date.now(), ownerQQ = '') {
+  const owner = Boolean(decision.isOwner) && ['private', 'owner-extract-miss'].includes(decision.source);
+  // 提及群名只说明话题，不能据模型给的群名或环境提示扩大可见性。
+  const scopeKey = owner && ownerQQ ? 'private:' + ownerQQ : String(decision.envKey || '');
+  const privateSource = owner || ['private', 'owner-extract-miss'].includes(decision.source)
+    || /^(private|solo):/.test(scopeKey);
   const evidence = [{ source: owner ? 'owner_teaching' : 'pending_triage', text: clip(decision.text, 80), at: Number(decision.at) || at, id: decision.id }];
   for (const t of Array.isArray(decision.mergedTexts) ? decision.mergedTexts : []) evidence.push({ source: 'pending_triage_merged', text: clip(t, 80), at, id: '' });
   return {
     topic: clip(decision.topic, 20) || '未命名口径',
     impression: clip(decision.impression, 40),
     detail: clip(decision.ruleText || decision.text, 200),
-    scope: decision.envKey ? { envKey: String(decision.envKey) } : {},
-    source: { type: owner ? 'owner_teaching' : 'manual', recordId: decision.id, visibility: 'public', at },
+    scope: scopeKey ? { envKey: scopeKey } : {},
+    source: { type: owner ? 'owner_teaching' : 'manual', recordId: decision.id, visibility: privateSource ? 'private' : 'public', at },
     priority: 1,
     status: owner ? 'active' : 'candidate',   // active 需 owner 或 ≥2 独立证据；owner 教学 → active
     ownerTeaching: owner,
@@ -989,7 +1108,8 @@ export function buildLessonCandidate(decision = {}, at = Date.now()) {
     text,
     claim: text,
     envKey: decision.envKey ? String(decision.envKey) : '',
-    sourceVisibility: 'public',
+    sourceVisibility: decision.isOwner || ['private', 'owner-extract-miss'].includes(decision.source)
+      || /^(private|solo):/.test(String(decision.envKey || '')) ? 'private' : 'public',
     recordId: decision.id,
     scope: decision.envKey ? { envKey: String(decision.envKey), contextId: '', goalId: '', strategy: 'speak' } : { envKey: '', contextId: '', goalId: '', strategy: 'speak' },
     at: Number(decision.at) || at,

@@ -1,8 +1,8 @@
-// 2026-11-09（P1 安全/上下文）：pendingThoughts 的来源标记与注入过滤。
-// 背景：wishLines 默认把 [当前会话, ownerKey] 的念想合并；ownerKey 是管理员私聊，
-// 导致群聊 prompt 里出现私聊念想原文（今天 44 条群 prompt 有 32 条命中）。
-// 这里只做「来源标记/是否保留/渲染标签/排序」的纯函数，wishLines 负责遍历与状态读取。
-// B 开关（socialV2.wish.includePrivateInGroup，默认 false）开启时保留私聊念想但标注+降权。
+// pendingThoughts 的来源标记与渲染（wishLines 用）。
+// 2026-12-15（task-40，10:19 修正）：记忆不分区——群里也能看到私聊/别群来的念想；
+// 不再按房间默认过滤，改为标出处（【念想·私聊】/【念想·群<号>】）并按来源降权；
+// 群里怎么说由开口前红线把关（可泛化/旁敲侧击，不报私聊具体内容）。
+// 显式 opts.excludePrivateOrigin=true 仍保留给需要硬过滤的调用/测试（默认 false）。
 
 /** 会话 key → 来源类型：'private' | 'group'。 */
 export function originKindOf(conversationKey) {
@@ -15,10 +15,9 @@ export function originKindOf(conversationKey) {
  * includePrivateInGroup=true（B 调试开关）时群会话也不过滤（改为标注+降权）。
  */
 export function resolveExcludePrivateOrigin({ currentKey, opts = {}, includePrivateInGroup = false } = {}) {
+  // 2026-12-15（task-40）：默认不按房间过滤（群/私聊都可读）；显式 excludePrivateOrigin=true 才硬过滤。
   if (typeof opts.excludePrivateOrigin === 'boolean') return opts.excludePrivateOrigin;
-  const isGroup = String(currentKey || '').startsWith('group:');
-  if (!isGroup) return false;
-  return !includePrivateInGroup;
+  return false;
 }
 
 /** 给 normalize 后的念想打来源标记（不落盘，只用于本次渲染）。 */
@@ -36,11 +35,15 @@ export function shouldIncludeThought({ item, currentKey, excludePrivateOrigin = 
   return true;
 }
 
-/** 渲染标签：room 目标 / 私聊来源（B 开关开启时）/ 普通念想。 */
+/** 渲染标签：room 目标 / 私聊来源 / 群来源（带群号）/ 普通念想。 */
 export function thoughtLabel(item) {
   if (!item) return '【念想】';
   if (item.goal) return '【房间目标】';
-  if (item.privateOrigin) return '【念想·私聊里想的，群里别提】';
+  const key = String(item.originKey || '').trim();
+  if (key.startsWith('group:')) return `【念想·群${key.slice(6)}】`;
+  const privateOrigin = item.privateOrigin === true || item.originKind === 'private' || originKindOf(key) === 'private';
+  if (privateOrigin) return '【念想·私聊】';
+  if (item.originKind === 'group') return '【念想·群聊】';
   return '【念想】';
 }
 
@@ -139,9 +142,13 @@ export function buildReflectionRecord({ date = '', text = '', at = Date.now(), o
   };
 }
 
-/** 群视图只放 origin=group 的反思；私聊视图全放（含旧记录/private）。 */
-export function filterReflectionsForView(records, { currentKey } = {}) {
+/**
+ * 反思视图：2026-12-15（task-40）记忆不分区——群/私聊都返回全部（含私聊/群/旧记录）；
+ * 由渲染处标出处（私聊 / 群聊 / 旧记录）。显式 `onlyOrigin` 仍可用于筛选。
+ */
+export function filterReflectionsForView(records, { currentKey = '', onlyOrigin = '' } = {}) {
   const list = Array.isArray(records) ? records : [];
-  if (!String(currentKey || '').startsWith('group:')) return [...list];
-  return list.filter((r) => reflectionOriginOf(r) === 'group');
+  const only = String(onlyOrigin || '').trim();
+  if (only === 'group' || only === 'private') return list.filter((r) => reflectionOriginOf(r) === only);
+  return [...list];
 }

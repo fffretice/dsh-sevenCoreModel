@@ -10,7 +10,20 @@ This is not another "LLM wired to a chat app" framework. It gives the model an i
 a memory that forgets, a circadian rhythm, and two hands (QQ + Bilibili) — and it makes
 all of those things **interact**, so behaviour changes with state instead of being executed.
 
-Current release: **2.2.2**.
+Current release: **2.3.0**.
+
+## What's new in 2.3.0 — Remembering the “unless”
+
+A role that remembers only the first half of a sentence gets more wrong the better its memory is. Version 2.3 pays attention to the second half: does the condition still hold, who said it, and does that old lesson still count?
+
+- **Remember the “unless”.** A long usage taught to the character is kept whole when it fits; if it does not fit in a private chat, the prompt points back to review it. Older records missing the second half are marked as uncertain.
+- **Understand the joke before joining it.** When a new word comes up again in the same group, a candidate meaning that was researched with evidence can help the character understand the sentence. It is not yet confirmed usage, so it does not rush to use it.
+- **Give an old lesson a chance to change its mind.** Someone speaking right after in a group may be talking about something else; checking the quote helps decide who is replying to whom. If the only evidence behind a lesson is withdrawn, earlier pass records cannot keep it active by themselves.
+
+Try it yourself: teach the character a usage with an exception in a private chat, then try a normal case and an exception case a few turns later. Actual replies depend on the model and character card you choose.
+
+
+> Upgrade note: group-chat thinking may reference memories from broader sources; private-chat and group-chat inputs are not guaranteed to be isolated at the model-input layer. Check your memory permissions before enabling.
 
 ## What's new in 2.2.2 — Maintenance: inbox keys, 04:00 rotation, archive dedupe, config drift
 

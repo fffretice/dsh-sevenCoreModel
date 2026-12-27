@@ -18,9 +18,11 @@ import { characterPersonaMeta, readCurrentCharacter } from './character-persona.
 
 const BV_RE = /\bBV[0-9A-Za-z]{10}\b/;
 
-// 2026-12-14（身份收口）：没有 ~/.dsh/surfcore/bili.config.json 时，
-// B站侧身份曾经退化成「B站账号 / mid 未知」。现在昵称取当前角色名、mid 取凭据里的 dedeuserid；
-// 两者都没有时才显示「B站账号 / 未知」。有 bili.config 或角色/凭据时仍以它们为准。
+// 2026-12-14（身份收口）：生产环境没有 ~/.dsh/surfcore/bili.config.json 时，
+// B站侧身份曾经退化成「B站账号 / mid 未知」。当前角色是 角色，B站号 mid 1000000007
+// （凭据里的 dedeuserid 也是 1000000007）；有角色/凭据时仍优先动态读取，这里只做最后兜底。
+const BILI_SELF_MID_FALLBACK = '1000000007';
+const BILI_SELF_NAME_FALLBACK = '角色';
 
 // 政治 / 娱乐圈：分享与记忆里一律避开（用户明确要求）。
 const BLOCKED_RE = /政治|时政|新闻联播|两会|人大|政协|习近平|总书记|主席|总统|首相|政府|国务院|外交部|国防|军事|战争|俄乌|乌克兰|俄罗斯|巴以|以色列|巴勒斯坦|加沙|特朗普|拜登|普京|泽连斯基|选举|大选|民主党|共和党|台湾|台独|南海|香港|新疆|西藏|六四|文革|法轮|股市|A股|美股|基金|楼市|房价|经济|资本|制裁|联合国|外交|明星|娱乐圈|综艺|八卦|绯闻|恋情|分手|离婚|结婚|塌房|饭圈|粉丝|偶像|爱豆|演唱会|追星|演员|歌手|选秀|热巴|杨幂|肖战|王一博|易烊千玺/;
@@ -185,13 +187,13 @@ export function createBiliMemory({ stateDir, home = os.homedir(), log = () => {}
         name = String(meta?.name || cur.name || '').trim();
       }
     } catch {}
-    let mid = '';
+    let mid = BILI_SELF_MID_FALLBACK;
     try {
       const cred = readJson(paths.credentials, {}) ?? {};
       const id = String(cred?.dedeuserid ?? '').trim();
       if (/^\d{3,15}$/.test(id)) mid = id;
     } catch {}
-    return { name, mid };
+    return { name: name || BILI_SELF_NAME_FALLBACK, mid };
   }
 
   function cfg() {
@@ -528,7 +530,7 @@ export function createBiliMemory({ stateDir, home = os.homedir(), log = () => {}
     lines.push('');
     lines.push('## 一、我是谁（B 站侧）');
     lines.push('');
-    lines.push(`- B 站账号：**${self.name || 'B站账号'}**（mid ${self.mid || '未知'}）。`);
+    lines.push(`- B 站账号：**${self.name || BILI_SELF_NAME_FALLBACK}**（mid ${self.mid || BILI_SELF_MID_FALLBACK}）。`);
     const ownerTitle = String(persona.ownerTitle ?? '').trim();
     lines.push(`- 那边的我就是同一个角色${persona.name ? `（也叫 **${persona.name}**）` : ''}${ownerTitle && ownerTitle !== '主人' ? `，称呼主人为「${ownerTitle}」` : ''}；QQ 和 B 站是同一个人。`);
     lines.push('- 群友用「B站那个号」「B站的我」或账号昵称称呼我时，说的就是我本人，不是别人。');
@@ -580,12 +582,12 @@ export function createBiliMemory({ stateDir, home = os.homedir(), log = () => {}
     const lines = [];
     lines.push('## B站记忆（自动同步；这些是我自己的真实经历，不是别人）');
     lines.push('');
-    lines.push(`群友用「B站那个号」「B站的我」或账号昵称提到我时，说的就是**我本人**：我的 B 站账号叫「${self.name || 'B站账号'}」${persona.name ? `，那边的我也叫「${persona.name}」` : ''}。QQ 和 B 站是同一个人，不要当成别人，也不要说“我认识她/那是另一个号”。`);
+    lines.push(`群友用「B站那个号」「B站的我」或账号昵称提到我时，说的就是**我本人**：我的 B 站账号叫「${self.name || BILI_SELF_NAME_FALLBACK}」${persona.name ? `，那边的我也叫「${persona.name}」` : ''}。QQ 和 B 站是同一个人，不要当成别人，也不要说“我认识她/那是另一个号”。`);
     // 「认得出自己」不能只靠昵称：群友经常直接把 B 站主页截图/资料卡甩进群里，
     // 而模型看到一张图时默认会把它当成「别人的东西」。这里把可核对的锚点（昵称、mid、
     // 空间地址）和一条明确规则一起给出来，看到图就能对上号。
-    const selfName = self.name || 'B站账号';
-    const selfMid = String(self.mid ?? '').trim();
+    const selfName = self.name || BILI_SELF_NAME_FALLBACK;
+    const selfMid = String(self.mid ?? '').trim() || BILI_SELF_MID_FALLBACK;
     const selfSpace = /^\d{3,}$/.test(selfMid) ? `https://space.bilibili.com/${selfMid}` : '';
     // 2026-12-09（identity-hard）：不再「看到昵称/头像就认成自己」——先核对账号/UID/主页锚点；
     // 只头像或昵称长得像不算数，拿不准就问她一句，别自动认领。
@@ -765,7 +767,7 @@ export function createBiliMemory({ stateDir, home = os.homedir(), log = () => {}
     const lower = q.toLowerCase();
     const bv = extractBv(q);
     const tokens = tokenize(q);
-    // 2026-12-09（identity-hard）：B站 记忆召回不再因「招牌词/招牌词/养鱼」这类身份/鱼词触发
+    // 2026-12-09（identity-hard）：B站 记忆召回不再因「招牌词/鲸鱼/养鱼」这类身份/鱼词触发
     //（鱼话题不是她）；仍按 B站/视频/动态等普通话题或索引命中召回。
     const trigger = /B站|b站|bilibili|视频|动态|评论|弹幕|up主|BV|投稿|收藏|刷到|看过|记得|日记|账号/.test(q)
       || tokens.length > 0;
@@ -895,7 +897,7 @@ export function createBiliMemory({ stateDir, home = os.homedir(), log = () => {}
     status,
     /** 当前配置的 B站 账号昵称（给动态同步/分享文案用；不写死任何具体账号）。 */
     selfName() {
-      return String(cfg()?.self?.name ?? '').trim();
+      return String(cfg()?.self?.name ?? '').trim() || BILI_SELF_NAME_FALLBACK;
     },
     /** B站 账号的身份锚点（昵称 + mid）：跨平台自我识别用（见 src/self-identity.js）。 */
     selfInfo() {

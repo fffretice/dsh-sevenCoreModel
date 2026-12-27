@@ -9,7 +9,7 @@
  *   node scripts/recent-events.mjs                 # 提取并写 state/recent-events.json
  *   node scripts/recent-events.mjs --dry/--json    # 只打印
  *   node scripts/recent-events.mjs --hours 72
- *   node scripts/recent-events.mjs --check 香名江  # 验证事件是否存在 + 打印各会话渲染行
+ *   node scripts/recent-events.mjs --check 阿某  # 验证事件是否存在 + 打印各会话渲染行
  *   node scripts/recent-events.mjs --sample 20     # 抽 20 个真实唤醒轮，生成人工噪音评分表
  *   node scripts/recent-events.mjs --stats         # 数据概况
  */
@@ -320,7 +320,7 @@ async function main() {
   }
   if (args.has('--check')) {
     const term = String(argValue('--check') || '').trim();
-    if (!term) { console.error('--check 需要关键词，如 --check 香名江'); process.exit(2); }
+    if (!term) { console.error('--check 需要关键词，如 --check 阿某'); process.exit(2); }
     const hits = Object.entries(data.conversations).flatMap(([key, v]) => (v.events || []).filter((e) => e.text.includes(term) || (e.tokens || []).some((t) => t.includes(term))).map((e) => ({ key, e })));
     console.log(`# 检查「${term}」：${hits.length} 条事件（窗口 ${hours}h / 消息 ${messages.length}）`);
     for (const { key, e } of hits) console.log(`- ${key}：${e.text}（${e.participants} 人 / ${e.mentions} 次 / active=${e.active} / heat6h=${e.heat6h}）\n  别名：${e.aliases.join(' / ')}\n  sample：${e.sample.slice(0, 70)}`);

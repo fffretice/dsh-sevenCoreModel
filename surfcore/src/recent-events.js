@@ -1,7 +1,7 @@
 /**
  * 最近事件层（recent-events）—— 纯逻辑模块（task-26，2026-11-09）
  *
- * 背景：昨晚群里已经在聊「氷渡香名江 実装決定」，今天 09:40 她看到相关调𰋵漫画时
+ * 背景：昨晚群里已经在聊「阿某 実装決定」，今天 09:40 她看到相关调𰋵漫画时
  * 像第一次看到——「最近群里在聊什么」在新回合里默认失踪。原料在 memory-inbox 里，
  * 但没变成「最近事件」进入群上下文。
  *
@@ -96,14 +96,14 @@ function eventTypeOf(text) {
 // ── 别名表（2026-11-09，PM 拍板 B+ 锚点触发用）──────────────────────────────
 // 当前聊天提到任一别名 → 才注入对应事件行。静态种子 + 提取时观察到的变体，事件条目带 aliases[]。
 export const EVENT_ALIASES = Object.freeze({
-  '香名江': ['香名江', '名江', '氷渡', '冰渡', '氷渡香名江', '冰渡香名江', 'ひめ', 'hime'],
+  '阿某': ['阿某', '名江', '阿某', '冰渡', '阿某', '冰渡阿某', 'ひめ', 'hime'],
   '双人曲': ['双人曲', '学马双人曲', '专辑第二弹'],
   '卡池': ['卡池', '池子', '抽卡', '11/16', '11-16'],
   '学马': ['学马', '学园偶像大师', 'gakumas', '初星'],
-  '美铃': ['美铃', '美鈴'],
+  '示例角色': ['示例角色', '美鈴'],
   '千奈': ['千奈'],
   '甜甜圈': ['甜甜圈', 'donut', '甜甜圈梗'],
-  '常服': ['常服', '常服设定', '常服公布'],  // 2026-11-09：去掉「女仆/女仆装」——太泛，会把「香名江女仆」误挂到常服事件（memory-watch 复核）
+  '常服': ['常服', '常服设定', '常服公布'],  // 2026-11-09：去掉「女仆/女仆装」——太泛，会把「阿某女仆」误挂到常服事件（memory-watch 复核）
   '努努': ['努努'],
   '林酱': ['林酱'],
   'syngup': ['syngup', '前队友'],
@@ -137,7 +137,7 @@ export function eventMatchesText(event, text) {
 
 // 事件词本身不能当专名（「账号公布」「学马氏活动」这类是描述，不是名字）
 const EVENT_WORD_RE = /实装|卡池|活动|联动|直播|公布|约定|梗|话题|周年|公告|官宣/;
-// 含这些高频虚词/通用字的 n-gram 基本不是专名（香名江/冰渡/美铃/千奈都不含）
+// 含这些高频虚词/通用字的 n-gram 基本不是专名（阿某/冰渡/示例角色/千奈都不含）
 const COMMON_CHARS = /[的了们吗呢吧我你他她它在有就都说要这那个上下出来去事话时天点人次吧呀啊哦嗯]/;
 
 function properBonus(token) {
@@ -229,7 +229,7 @@ export function extractEventsForMessages(messages, { now = Date.now(), knownName
     if (picked.some((p) => p.eventType === rec.eventType && (p.token.includes(rec.token) || rec.token.includes(p.token) || overlapRatio(p.token, rec.token) >= 0.5))) continue;
     picked.push(rec);
   }
-  if (process.env.RE_DEBUG) { const t = stats.get('香名江'); if (t) console.error('[re-debug] 香名江', JSON.stringify({ n: t.n, senders: t.senders.size, texts: t.texts.size, types: [...t.types.keys()] })); }
+  if (process.env.RE_DEBUG) { const t = stats.get('阿某'); if (t) console.error('[re-debug] 阿某', JSON.stringify({ n: t.n, senders: t.senders.size, texts: t.texts.size, types: [...t.types.keys()] })); }
   const normal = picked.map((rec) => {
     const type = rec.eventType || '话题';
     const d = new Date(rec.latest);
@@ -237,7 +237,7 @@ export function extractEventsForMessages(messages, { now = Date.now(), knownName
     const head = `${rec.token}${type}`;
     let text = `${head}（${timeLabel}，${rec.participants}人）`;
     if (text.length > MAX_EVENT_CHARS) text = `${head.slice(0, Math.max(6, MAX_EVENT_CHARS - 14))}…（${timeLabel}）`;
-    // 别名：静态 + 同批候选里观察到、包含该 token 的更长变体（如 香名江 → 冰渡香名江）
+    // 别名：静态 + 同批候选里观察到、包含该 token 的更长变体（如 阿某 → 冰渡阿某）
     const observed = [...stats.keys()].filter((t) => t !== rec.token && t.includes(rec.token) && t.length >= 2 && t.length <= 8 && !EVENT_MASK_RE.test(t) && (stats.get(t)?.n || 0) >= 2);
     return {
       id: `ev_${rec.token}_${rec.latest}`,
@@ -423,7 +423,7 @@ export function extractPlannedEvents(messages, { now = Date.now(), knownNames = 
 
 // 首轮兜底口径（2026-11-09 10:37 冻结为 shadow 基线；变更需通知 memory-watch 重基线）
 export const FIRSTTURN_RULES = Object.freeze({ silenceBypassH: 2, freshH: 12, oncePerDay: 1 });
-// 首轮兜底的事件类型权重（memory-watch 复核：07:40 大小姐梗 score 会压过香名江，需要类型优先）
+// 首轮兜底的事件类型权重（memory-watch 复核：07:40 大小姐梗 score 会压过阿某，需要类型优先）
 export const FIRSTTURN_TYPE_WEIGHT = Object.freeze({ 实装: 2, 卡池: 2, 活动: 2, 公布: 2, 直播: 2, 约定: 2, 曲: 1, 梗: -2 });
 
 /**
@@ -446,7 +446,7 @@ export function firstTurnFallbackDecision({ data, convKey, now = Date.now(), rec
   const last2h = msgs.filter((m) => now - m.at <= 2 * 3600_000).map((m) => m.text).join('\n');
   const anchorHay = `${last10}\n${last2h}`;
   // 补丁 A（memory-watch 2026-11-09）：静默 ≥2h 的首轮免锚点（用 24h 热度+类型权重）；
-  // 静默 <2h 才要求「最近 10 条 / 最近 2h」对话锚点。解决 07:40 隔夜首轮进不了香名江的问题。
+  // 静默 <2h 才要求「最近 10 条 / 最近 2h」对话锚点。解决 07:40 隔夜首轮进不了阿某的问题。
   const lastMsgAt = msgs.length ? Number(msgs[msgs.length - 1].at) : 0;
   const silenceMs = lastMsgAt ? Math.max(0, now - lastMsgAt) : Infinity;
   const anchorRequired = silenceMs < FIRSTTURN_RULES.silenceBypassH * 3600_000;

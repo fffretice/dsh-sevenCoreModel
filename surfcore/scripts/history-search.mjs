@@ -2,7 +2,7 @@
 /**
  * history-search.mjs — 记忆Wiki P0：历史索引查询 CLI
  *
- * 契约：记忆 Wiki 契约 §3（内部设计文档）
+ * 契约：character-pm/knowledge/memory-wiki-contract.md §3
  *   node scripts/history-search.mjs --q "关键词" [--from YYYY-MM-DD] [--to YYYY-MM-DD]
  *        [--conv group:...] [--speaker self|owner|other|system]
  *        [--kind msg|fact|correction|...] [--visibility private|group:<id>|public]
@@ -11,12 +11,14 @@
  * 语义：
  *   - q 为空：按时间/过滤条件列出（at desc）。
  *   - q 非空：英文/数字走 docs_fts MATCH；中文走 bigram OR（docs_bi_fts）；
- *     单字中文用 FTS 前缀（"鲸"* → 命中「招牌词」这种 bigram token，不再静默 0 条）；
+ *     单字中文用 FTS 前缀（"鲸"* → 命中「鲸鱼」这种 bigram token，不再静默 0 条）；
  *     两路取并集、按 at desc 去重、limit 截断。
  *   - 只读打开 SQLite；参数化 SQL；内部预算默认 700ms（bridge 硬超时 1000ms），超时先返回 {ok:false,error} 再 exit 1。
  *   - stdout 只输出一行 JSON；其它日志一律走 stderr。
  */
 import fs from 'node:fs';
+import os from 'node:os';
+import { projection, resolveDefaultMemoryDir } from './history-evidence.mjs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -35,7 +37,7 @@ const SHANGHAI_OFFSET = 8 * 3600e3; // Asia/Shanghai，固定 +08:00
 // 内部预算：bridge 硬超时 1000ms（SIGKILL），这里留出启动/收尾余量
 const DEFAULT_BUDGET_MS = Number(process.env.HISTORY_SEARCH_TIMEOUT_MS || 700);
 
-const KINDS = new Set(['msg', 'sent', 'fact', 'correction', 'diary', 'room', 'note', 'teaching', 'inject']);
+const KINDS = new Set(['msg', 'sent', 'fact', 'correction', 'archive', 'diary', 'room', 'note', 'teaching', 'inject']);
 const SPEAKERS = new Set(['self', 'owner', 'other', 'system']);
 
 // ────────────────────────────────────────────────────────────── 参数
@@ -94,8 +96,8 @@ function ftsQuote(token) { return `"${String(token).replace(/"/g, '""')}"`; }
 
 /**
  * 中文 token → FTS 表达式。
- * 索引侧长 CJK 串只写 bigram（「招牌词」→ token 招牌词），单字查询「鲸」用精确 token 永远 0 命中；
- * 单字一律改前缀匹配 `"鲸"*`，既能命中「招牌词」，也能命中孤立单字 token（索引侧单字残留）。
+ * 索引侧长 CJK 串只写 bigram（「鲸鱼」→ token 鲸鱼），单字查询「鲸」用精确 token 永远 0 命中；
+ * 单字一律改前缀匹配 `"鲸"*`，既能命中「鲸鱼」，也能命中孤立单字 token（索引侧单字残留）。
  */
 function cjkQueryToken(token) {
   const t = String(token);
@@ -126,7 +128,7 @@ function main() {
     fail(err.message);
   }
   if (opts.help) {
-    const usage = '用法: node scripts/history-search.mjs --q "关键词" [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--conv private:<qq>|group:<id>] [--speaker self|owner|other|system] [--kind msg|sent|fact|correction|diary|room|note|teaching] [--visibility private|group:<id>|public] [--limit 50] [--json]';
+    const usage = '用法: node scripts/history-search.mjs --q "关键词" [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--conv private:<qq>|group:<id>] [--speaker self|owner|other|system] [--kind msg|sent|fact|correction|archive|diary|room|note|teaching] [--visibility private|group:<id>|public] [--limit 50] [--json]';
     if (opts.json) emit({ ok: true, usage });
     else process.stdout.write(`${usage}\n`);
     process.exit(0);
@@ -180,19 +182,41 @@ function main() {
   if (toMs != null) { where.push('d.at <= ?'); params.push(toMs + DAY_MS - 1); }
   if (opts.conv != null) { where.push('d.conv = ?'); params.push(opts.conv); }
   if (opts.speaker != null) { where.push('d.speaker = ?'); params.push(opts.speaker); }
-  if (kinds) { where.push(`d.kind IN (${kinds.map(() => '?').join(',')})`); params.push(...kinds); }
+  if (kinds) {
+    // An indexed correction can be withdrawn (or confirmed again) before the next build.
+    const indexed = new Set(kinds);
+    if (indexed.has('archive')) { indexed.add('correction'); indexed.add('fact'); }
+    if (indexed.has('correction')) indexed.add('archive');
+    where.push(`d.kind IN (${[...indexed].map(() => '?').join(',')})`);
+    params.push(...indexed);
+  }
   if (opts.visibility != null) { where.push('d.visibility = ?'); params.push(opts.visibility); }
   const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
 
   const cols = 'd.id, d.at, d.day, d.conv, d.kind, d.speaker, d.text, d.src, d.srcRef, d.visibility';
   const merge = new Map();
+  const useActiveCard = dbPath === path.join(ROOT, 'state', 'history-index.sqlite');
+  const project = projection(path.dirname(dbPath), useActiveCard
+    ? () => resolveDefaultMemoryDir(process.env.DSH_HOME || path.join(os.homedir(), '.dsh')) : null);
+  function collect(sql, args) {
+    let kept = 0;
+    // Apply the limit to eligible hits, not stale rows. Stop the iterator as soon
+    // as one branch has its original quota. Bigrams and Latin stay independent.
+    for (const raw of db.prepare(sql).iterate(...args, -1)) {
+      if (elapsedProcMs() > budgetMs) throw Object.assign(new Error('查询超时'), { timeout: true });
+      const row = project(raw);
+      if (!row || (kinds && !kinds.includes(row.kind))) continue;
+      if (!merge.has(row.id)) merge.set(row.id, row);
+      if (++kept >= limit) break;
+    }
+  }
 
   try {
     const q = opts.q == null ? '' : String(opts.q).trim();
     if (!q) {
       // 空查询：按时间列
       const sql = `SELECT ${cols} FROM docs d ${whereSql} ORDER BY d.at DESC, d.rowid DESC LIMIT ?`;
-      for (const row of db.prepare(sql).all(...params, limit)) merge.set(row.id, row);
+      collect(sql, params);
     } else {
       // 英文/数字 → docs_fts；中文 bigram → docs_bi_fts；两路并集
       const latinTokens = [...new Set((q.match(/[A-Za-z0-9_]+/g) || []))].filter((t) => t.length > 0);
@@ -214,8 +238,7 @@ function main() {
       }
       for (const query of queries) {
         if (elapsedProcMs() > budgetMs) throw Object.assign(new Error(`查询超时（预算 ${budgetMs}ms）`), { timeout: true });
-        const rows = db.prepare(query.sql).all(query.expr, ...params, limit);
-        for (const row of rows) if (!merge.has(row.id)) merge.set(row.id, row);
+        collect(query.sql, [query.expr, ...params]);
       }
     }
   } catch (err) {

@@ -15,7 +15,7 @@ let ok = 0; const cases = [];
 const check = (name, pass, got = '') => { cases.push({ name, pass, got }); if (pass) ok += 1; };
 const now = Date.now();
 const day = firstTurnDay(now);
-const ev = (over = {}) => ({ text: over.text || '香名江话题（11-10 09:00，5人）', tokens: over.tokens || ['香名江'], aliases: over.aliases || ['香名江', '名江'], eventType: over.eventType || '实装', time: over.time || now - 3600e3, participants: over.participants ?? 5, active: true, score: 1, anchorEligible: true, ...over });
+const ev = (over = {}) => ({ text: over.text || '阿某话题（11-10 09:00，5人）', tokens: over.tokens || ['阿某'], aliases: over.aliases || ['阿某', '名江'], eventType: over.eventType || '实装', time: over.time || now - 3600e3, participants: over.participants ?? 5, active: true, score: 1, anchorEligible: true, ...over });
 const data = (eventsByConv = {}, shared = []) => ({ generatedAt: now, windowHours: 48, conversations: Object.fromEntries(Object.entries(eventsByConv).map(([k, evs]) => [k, { events: evs }])), sharedEvents: shared });
 const recent = (...texts) => texts.map((t) => ({ at: now - 1000, text: t }));
 const cfgShadow = { mode: 'shadow', maxChars: 120 };
@@ -28,37 +28,37 @@ check('S3 token 只取前 2 天（不含今天）', (() => { let s = normalizeBr
 
 // 2) shadow / inject / 过期 / 已标记
 {
-  const d = data({ 'group:860': [ev()] });
-  const shadow = decideFirstTurnFallback({ data: d, convKey: 'group:860', now, cfg: cfgShadow, recentMessages: recent('香名江实装了') });
+  const d = data({ 'group:1000000002': [ev()] });
+  const shadow = decideFirstTurnFallback({ data: d, convKey: 'group:1000000002', now, cfg: cfgShadow, recentMessages: recent('阿某实装了') });
   check('S4 shadow: wouldLine 有、line 空', shadow.wouldLine.length > 0 && shadow.line === '' && shadow.mode === 'shadow', shadow.reason);
-  const inject = decideFirstTurnFallback({ data: d, convKey: 'group:860', now, cfg: cfgInject, recentMessages: recent('香名江实装了') });
+  const inject = decideFirstTurnFallback({ data: d, convKey: 'group:1000000002', now, cfg: cfgInject, recentMessages: recent('阿某实装了') });
   check('S5 inject: line=wouldLine 且 ≤120', inject.line === inject.wouldLine && inject.line.length <= 120, String(inject.line?.length));
-  const off = decideFirstTurnFallback({ data: d, convKey: 'group:860', now, cfg: { mode: 'off' } });
+  const off = decideFirstTurnFallback({ data: d, convKey: 'group:1000000002', now, cfg: { mode: 'off' } });
   check('S6 off: 空', off.line === '' && off.wouldLine === '' && off.reason === 'off');
-  const stale = decideFirstTurnFallback({ data: { ...d, generatedAt: now - 40 * 60e3 }, convKey: 'group:860', now, cfg: cfgInject, recentMessages: recent('香名江实装了') });
+  const stale = decideFirstTurnFallback({ data: { ...d, generatedAt: now - 40 * 60e3 }, convKey: 'group:1000000002', now, cfg: cfgInject, recentMessages: recent('阿某实装了') });
   check('S7 文件过期 >30min: 空', stale.line === '' && stale.stale === true && stale.reason === 'stale-or-missing');
-  const marked = decideFirstTurnFallback({ data: d, convKey: 'group:860', now, cfg: cfgInject, recentMessages: recent('香名江实装了'), alreadyMarked: true });
+  const marked = decideFirstTurnFallback({ data: d, convKey: 'group:1000000002', now, cfg: cfgInject, recentMessages: recent('阿某实装了'), alreadyMarked: true });
   check('S8 当天已标记: 空', marked.line === '' && marked.reason === 'already-marked-today');
 }
 
 // 3) 群/私聊视图（群只自身事件、私聊含 shared）
 {
-  const d = data({ 'group:860': [ev()] }, [ev({ text: '双人曲话题（11-10 08:00，4人）', tokens: ['双人曲'], aliases: ['双人曲'], eventType: '约定' })]);
-  const g = decideFirstTurnFallback({ data: d, convKey: 'group:860', now, cfg: cfgInject, recentMessages: recent('香名江', '双人曲') });
-  check('V1 群只取群来源（不含 shared）', g.wouldLine.includes('香名江') && !g.wouldLine.includes('双人曲'), g.wouldLine);
-  const p = decideFirstTurnFallback({ data: d, convKey: 'private:1000000001', now, cfg: cfgInject, recentMessages: recent('香名江', '双人曲') });
+  const d = data({ 'group:1000000002': [ev()] }, [ev({ text: '双人曲话题（11-10 08:00，4人）', tokens: ['双人曲'], aliases: ['双人曲'], eventType: '约定' })]);
+  const g = decideFirstTurnFallback({ data: d, convKey: 'group:1000000002', now, cfg: cfgInject, recentMessages: recent('阿某', '双人曲') });
+  check('V1 群只取群来源（不含 shared）', g.wouldLine.includes('阿某') && !g.wouldLine.includes('双人曲'), g.wouldLine);
+  const p = decideFirstTurnFallback({ data: d, convKey: 'private:1000000001', now, cfg: cfgInject, recentMessages: recent('阿某', '双人曲') });
   check('V2 私聊可取共享事件', p.wouldLine.length > 0, p.wouldLine);
-  check('V3 视图安全检查', firstTurnLineSafe('【最近群里在聊】私聊的事', 'group:1') === false && firstTurnLineSafe('【最近群里在聊】香名江', 'group:1') === true && firstTurnLineSafe('x'.repeat(200), 'private:1') === false);
+  check('V3 视图安全检查', firstTurnLineSafe('【最近群里在聊】私聊的事', 'group:1') === false && firstTurnLineSafe('【最近群里在聊】阿某', 'group:1') === true && firstTurnLineSafe('x'.repeat(200), 'private:1') === false);
 }
 
 // 4) 去重输入（memoryTexts / recentInjectedTokens）与锚点
 {
-  const d = data({ 'group:860': [ev()] });
-  const dedup = decideFirstTurnFallback({ data: d, convKey: 'group:860', now, cfg: cfgInject, recentMessages: recent('香名江实装了'), memoryTexts: ['香名江实装决定'] });
+  const d = data({ 'group:1000000002': [ev()] });
+  const dedup = decideFirstTurnFallback({ data: d, convKey: 'group:1000000002', now, cfg: cfgInject, recentMessages: recent('阿某实装了'), memoryTexts: ['阿某实装决定'] });
   check('D1 memoryTexts 含专名 → 不重复', dedup.wouldLine === '' && (dedup.reason === 'dedup-hit' || dedup.reason === 'no-qualified-event'), dedup.reason);
-  const skip = decideFirstTurnFallback({ data: d, convKey: 'group:860', now, cfg: cfgInject, recentMessages: recent('香名江实装了'), recentInjectedTokens: ['香名江'] });
+  const skip = decideFirstTurnFallback({ data: d, convKey: 'group:1000000002', now, cfg: cfgInject, recentMessages: recent('阿某实装了'), recentInjectedTokens: ['阿某'] });
   check('D2 前 2 天注入过 → 跳过', skip.wouldLine === '' && skip.reason === 'recent-day', skip.reason);
-  const noAnchor = decideFirstTurnFallback({ data: d, convKey: 'group:860', now, cfg: cfgInject, recentMessages: recent('今天天气不错') });
+  const noAnchor = decideFirstTurnFallback({ data: d, convKey: 'group:1000000002', now, cfg: cfgInject, recentMessages: recent('今天天气不错') });
   check('D3 无锚点 → 不推', noAnchor.wouldLine === '' && (noAnchor.reason === 'no-recent-anchor' || noAnchor.reason === 'no-qualified-event'), noAnchor.reason);
 }
 

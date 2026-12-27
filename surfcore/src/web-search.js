@@ -5,15 +5,13 @@
 // DSH 的 `web_search` 工具背后是 `@deepseek-ai/dsh-web-search-deepseek`：
 // 向 DeepSeek 的 Anthropic 兼容 Messages 端点发一次带 `web_search_20250305`
 // 服务端工具的请求，从 `web_search_tool_result` 里取结构化结果。本模块照同一
-// 端点/模型/工具参数实现一份最小客户端，于是 QQ 里的 AI 和 DSH 里的 AI 拿到的是
-// **同一路搜索结果**；搜索词只发给 DeepSeek（也就是本来就在处理这段对话的同一家），
-// 不再把群聊里提炼出来的词发给 Bing。
+// 端点/模型/工具参数实现一份最小客户端。auto 模式主通道抛错时，
+// 查询词会依次用于 360、Bing 兜底。每一路都可能无结果。
 //
 // 凭据解析顺序与 DSH 一致：
 //   1. config.json 的 `webSearch.apiKey`（不推荐，明文）
 //   2. 环境变量 `DEEPSEEK_API_KEY`（可用 `webSearch.apiKeyEnv` 改）
 //   3. DSH 的 `$DSH_HOME/.credentials.yaml` → `refs.<ref>`（DSH 的 Models 页写入的 key）
-// 都没有时：回退 Bing（`cn.bing.com` 的 RSS，失败再退回 HTML），保证"永远有一个能用的搜索"。
 //
 // 安全边界：
 // - API key 只发往**校验过**的 HTTPS 端点：必须是 https、必须解析到公网地址
@@ -28,6 +26,11 @@ import https from 'node:https';
 import { URL } from 'node:url';
 import YAML from 'js-yaml';
 import { resolveSafeAddresses, safeFetch } from './safe-fetch.js';
+import * as searchTransport from './safe-fetch.js';
+
+// 兼容仅实现常规地址校验和抓取的旧适配器；专用接口失败时不能改走未校验路径。
+const searchAPI = typeof searchTransport !== 'undefined' ? searchTransport : {};
+const fetchSearchPage = searchAPI.safeSearchFetch ?? safeFetch;
 
 const DEFAULT_BASE_URL = 'https://api.deepseek.com/anthropic/v1';
 const DEFAULT_MODEL = 'deepseek-v4-flash';
@@ -170,7 +173,7 @@ export function mapDeepSeekResponse(response, maxResults = 8) {
 }
 
 /** 校验搜索端点：https + 公网地址。返回 { url, addresses }。 */
-async function validateSearchEndpoint(baseURL) {
+async function validateSearchEndpoint(baseURL, builtIn = false) {
   let url;
   try {
     url = new URL(String(baseURL ?? '').trim());
@@ -179,7 +182,9 @@ async function validateSearchEndpoint(baseURL) {
   }
   if (url.protocol !== 'https:') throw new Error('webSearch.baseURL 必须是 https（API key 只能发给加密端点）');
   if (url.username || url.password) throw new Error('webSearch.baseURL 不能包含凭据');
-  const addresses = await resolveSafeAddresses(url.hostname);
+  const addresses = builtIn && baseURL === DEFAULT_BASE_URL && typeof searchAPI.resolveSearchAddresses === 'function'
+    ? await searchAPI.resolveSearchAddresses(baseURL)
+    : await resolveSafeAddresses(url.hostname);
   return { url, addresses };
 }
 
@@ -280,6 +285,9 @@ async function postJson(url, addresses, options) {
       return await postJsonOnce(url, list[i], { ...options, timeoutMs: budget });
     } catch (error) {
       lastError = error;
+      // Only a refused/unreachable connection proves the paid POST was never delivered.
+      if (error?.syscall !== 'connect' ||
+          !['ECONNREFUSED','ENETUNREACH','EHOSTUNREACH','EADDRNOTAVAIL'].includes(error.code)) break;
     }
   }
   throw lastError ?? new Error('联网搜索请求失败');
@@ -376,8 +384,8 @@ export async function deepseekSearch(query, config = defaultConfig) {
   if (!key) {
     throw Object.assign(new Error('没有可用的 DeepSeek API key'), { code: 'NO_KEY' });
   }
-  const baseURL = config.baseURL || process.env.DEEPSEEK_SEARCH_BASE_URL || DEFAULT_BASE_URL;
-  const { url, addresses } = await validateSearchEndpoint(baseURL);
+  const customBase = config.baseURL || process.env.DEEPSEEK_SEARCH_BASE_URL;
+  const { url, addresses } = await validateSearchEndpoint(customBase || DEFAULT_BASE_URL, !customBase);
   const endpoint = new URL(`${url.toString().replace(/\/+$/, '')}/messages`);
   const body = JSON.stringify({
     model: config.model || DEFAULT_MODEL,
@@ -405,15 +413,9 @@ export async function deepseekSearch(query, config = defaultConfig) {
     timeoutMs: config.timeoutMs || DEFAULT_TIMEOUT_MS
   });
   if (response.status < 200 || response.status >= 300) {
-    // 只回显 HTTP 状态与主体里的简短错误，绝不拼接请求头（里面是 key）。
-    let detail = '';
-    try {
-      const parsed = JSON.parse(response.text);
-      const message = typeof parsed?.error === 'string' ? parsed.error : parsed?.error?.message ?? parsed?.message;
-      if (typeof message === 'string') detail = message.slice(0, 200);
-    } catch {}
+    // 供应商响应正文可能包含提交内容，不进入错误提示。
     throw Object.assign(
-      new Error(`DeepSeek 搜索接口 HTTP ${response.status}${detail ? `：${detail}` : ''}`),
+      new Error(`DeepSeek 搜索接口 HTTP ${response.status}`),
       { code: 'HTTP_ERROR', status: response.status }
     );
   }
@@ -496,29 +498,39 @@ export function parseBingHtml(html, maxResults = 8) {
 }
 
 /** Bing 搜索（RSS 优先，HTML 兜底）。 */
-export async function bingSearch(query, config = defaultConfig) {
+export async function bingSearch(query, config = defaultConfig, pageState = null) {
+  // 外层查询缓存被淘汰时，原始响应仍可能来自传输缓存。只传最终选中页的状态。
+  const selected = (results, res) => {
+    if (pageState) {
+      if (res.cached === true || res.cacheHit === true) pageState.cacheHit = true;
+      if (res.truncated !== false) pageState.incompletePage = true;
+    }
+    return results;
+  };
   const maxResults = config.maxResults || defaultConfig.maxResults;
-  const rss = new URL('https://cn.bing.com/search');
-  rss.searchParams.set('q', query);
-  rss.searchParams.set('format', 'rss');
-  rss.searchParams.set('count', String(Math.min(20, maxResults)));
-  rss.searchParams.set('setlang', 'zh-hans');
-  rss.searchParams.set('cc', 'CN');
+  // 固定直达搜索首页，地域参数曾返回整页无关条目。先逐条校验，再截断。
+  const html = 'https://www.bing.com/search?q=' + encodeURIComponent(query);
+  const select = rows => rows.filter(row => looksRelevant([row], query)).slice(0, maxResults);
+  let rejected = false;
   try {
-    const res = await safeFetch(rss.toString(), 512000);
+    const res = await fetchSearchPage(html + '&format=rss', 512000);
     if (res.statusCode >= 200 && res.statusCode < 300) {
-      const results = parseBingRss(res.body, maxResults);
-      if (results.length) return results;
+      const rows = parseBingRss(res.body, 20);
+      const results = select(rows);
+      if (results.length) return selected(results, res);
+      rejected = rows.length > 0;
     }
   } catch {}
-  const html = new URL('https://cn.bing.com/search');
-  html.searchParams.set('q', query);
-  html.searchParams.set('count', String(Math.min(20, maxResults)));
-  html.searchParams.set('setlang', 'zh-hans');
-  html.searchParams.set('cc', 'CN');
-  const res = await safeFetch(html.toString(), 512000);
-  if (res.statusCode < 200 || res.statusCode >= 300) throw new Error(`Bing 搜索 HTTP ${res.statusCode}`);
-  return parseBingHtml(res.body, maxResults);
+  const res = await fetchSearchPage(html, 512000);
+  if (res.statusCode < 200 || res.statusCode >= 300) {
+    throw Object.assign(new Error(`Bing 搜索 HTTP ${res.statusCode}`), { code: 'HTTP_ERROR', status: res.statusCode });
+  }
+  const rows = parseBingHtml(res.body, 20);
+  const results = select(rows);
+  if (!results.length && (rejected || rows.length)) {
+    throw Object.assign(new Error('结果未通过相关性校验，未采用'), { code: 'NO_RELEVANT_ROWS' });
+  }
+  return selected(results, res);
 }
 
 const cache = new Map(); // `${provider}|${query}` -> { at, value }
@@ -536,25 +548,65 @@ const SO_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.3
 
 function httpTextSimple(target, timeoutMs = 12000) {
   return new Promise((resolve, reject) => {
-    const req = https.get(target, {
-      headers: {
-        'user-agent': SO_UA,
-        'accept-language': 'zh-CN,zh;q=0.9',
-        accept: 'text/html,application/xhtml+xml'
-      },
-      timeout: timeoutMs
-    }, (res) => {
-      const chunks = [];
-      let size = 0;
-      res.on('data', (c) => {
-        size += c.length;
-        if (size > 1200000) { req.destroy(); return; }
-        chunks.push(c);
+    // 整体截止时间涵盖解析、连接、首包与慢速响应，不能只等套接字空闲。
+    let req, response, timer;
+    let settled = false;
+    const finish = (error, html) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      if (!error) { resolve(html); return; }
+      reject(error);
+      response?.destroy?.();
+      req?.destroy?.();
+    };
+    const timeout = () => finish(new Error('360 搜索请求超时'));
+    const interrupted = () => finish(new Error('响应体读取中断'));
+    if (typeof setTimeout === 'function') timer = setTimeout(timeout, timeoutMs);
+    try {
+      req = https.get(target, {
+        headers: {
+          'user-agent': SO_UA,
+          'accept-language': 'zh-CN,zh;q=0.9',
+          accept: 'text/html,application/xhtml+xml'
+        },
+        timeout: timeoutMs
+      }, (res) => {
+        res.on('error', finish);
+        if (settled) { res.destroy?.(); return; }
+        response = res;
+        const status = res.statusCode;
+        if (!Number.isInteger(status) || status < 200 || status >= 300) {
+          finish(Object.assign(new Error('360 搜索 HTTP 状态异常'), { code: 'HTTP_ERROR', status }));
+          return;
+        }
+        const chunks = [];
+        let size = 0;
+        res.on('aborted', interrupted);
+        res.on('close', interrupted);
+        res.on('data', chunk => {
+          if (settled) return;
+          const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          size += bytes.length;
+          if (size > 1200000) {
+            finish(Object.assign(new Error('360 搜索响应过大'), { code: 'BODY_TOO_LARGE' }));
+            return;
+          }
+          chunks.push(bytes);
+        });
+        res.on('end', () => {
+          if (settled) return;
+          if (res.complete === false) { interrupted(); return; }
+          finish(null, Buffer.concat(chunks).toString('utf8'));
+        });
       });
-      res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    });
-    req.on('timeout', () => { req.destroy(new Error('360 搜索请求超时')); });
-    req.on('error', reject);
+      req.on('timeout', timeout);
+      req.on('error', finish);
+      req.on('abort', interrupted);
+      req.on('close', interrupted);
+    } catch (error) {
+      finish(error);
+    }
   });
 }
 
@@ -586,7 +638,7 @@ export async function soSearch(query, config = defaultConfig) {
   const u = 'https://www.so.com/s?q=' + encodeURIComponent(query);
   const html = await httpTextSimple(u);
   const results = parseSoHtml(html, config.maxResults || defaultConfig.maxResults);
-  if (!results.length) throw new Error('360 搜索没解析到结果');
+  if (!results.length) throw Object.assign(new Error('360 搜索没解析到结果'), { code: 'NO_ROWS' });
   return results;
 }
 
@@ -605,10 +657,37 @@ function looksRelevant(results, query) {
   });
 }
 
-/**
- * 统一入口：按配置选择 provider；`auto` 先试 DeepSeek（与 DSH 同源），失败回退 Bing。
- * @returns {{query:string, provider:'deepseek'|'bing', results:object[], fallbackFrom?:string, note?:string}}
- */
+// 出口只返回已知阶段。未带错误码的旧传输层按自身固定提示归类，绝不透传原文。
+export function searchFailureStage(error) {
+  const code = error?.code;
+  const text = typeof error?.message === 'string' ? error.message : '';
+  if (code === 'NO_KEY') return '未取得可用搜索凭据';
+  if (code === 'HTTP_ERROR' && Number.isInteger(error.status) && error.status >= 100 && error.status <= 599) {
+    return `HTTP ${error.status}`;
+  }
+  if (code === 'ERR_DNS_ALL_FAKE_IP') return '地址校验拒绝，仅解析到保留地址';
+  if (code === 'ERR_SEARCH_RESOLUTION') return '搜索加密解析未通过';
+  if (text === '域名解析到内网/本机地址，已阻止' || text === '禁止访问内网/本机地址') return '地址校验拒绝';
+  if (text.startsWith('webSearch.baseURL ')) return '搜索端点配置未通过校验';
+  if (text.startsWith('域名解析失败：') || text === '域名没有解析结果' ||
+      code === 'ENOTFOUND' || code === 'EAI_AGAIN') return '域名解析失败';
+  if (/^(联网搜索请求超时（|360 搜索请求超时|请求超时：)/.test(text) || code === 'ETIMEDOUT') return '请求超时';
+  if (['ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ENETUNREACH', 'EHOSTUNREACH'].includes(code) ||
+      text === '响应体读取中断' || text === '联网搜索响应中断') return '网络传输失败';
+  if (code === 'BAD_BODY') return '响应无法解析';
+  if (code === 'NO_RESULT_BLOCK') return '响应缺少搜索结果块';
+  if (code === 'NO_RELEVANT_ROWS') return '结果未通过相关性校验，未采用';
+  if (code === 'NO_ROWS') return '未解析到条目';
+  if (code === 'BODY_TOO_LARGE') return '响应超过大小限制';
+  return '';
+}
+
+function unavailable(provider, error) {
+  const stage = searchFailureStage(error);
+  return `${provider} 搜索未取得可用结果${stage ? `（${stage}）` : ''}`;
+}
+
+/** auto 依次处理 DeepSeek、360、Bing。明确指定通道时不自动切换。 */
 export async function webSearch(query, options = {}) {
   const q = String(query ?? '').trim();
   if (!q) throw new Error('查询词为空');
@@ -616,15 +695,19 @@ export async function webSearch(query, options = {}) {
   const wanted = options.provider ?? config.provider;
   const cacheKey = `${wanted}|${q}|${config.maxResults}`;
   const cached = cache.get(cacheKey);
-  if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.value;
+  if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
+    // 缓存命中不产生新证据，不能污染首次返回的对象。
+    return { ...cached.value, cacheHit: true };
+  }
 
   const attemptDeepSeek = async () => {
     const results = await deepseekSearch(q, config);
     return { query: q, provider: 'deepseek', results };
   };
   const attemptBing = async () => {
-    const results = await bingSearch(q, config);
-    return { query: q, provider: 'bing', results };
+    const pageState = {};
+    const results = await bingSearch(q, config, pageState);
+    return { query: q, provider: 'bing', results, ...pageState };
   };
 
   let value;
@@ -636,27 +719,31 @@ export async function webSearch(query, options = {}) {
     try {
       value = await attemptDeepSeek();
     } catch (error) {
-      const reason = error?.code === 'NO_KEY' ? '未配置 DeepSeek 搜索凭据' : `DeepSeek 搜索不可用：${error?.message ?? error}`;
+      const reason = unavailable('DeepSeek', error);
       // Bing 在这台机器上不可信：同一个查询它返回过「学信网」「扇贝英语」这种完全无关的页面
       // （查询词像是被丢掉了）。所以顺序改成 360 → Bing，Bing 只作最后兜底。
       try {
         const soResults = await soSearch(q, config);
         value = { query: q, provider: '360', results: soResults, fallbackFrom: 'deepseek', note: `${reason}，已改用 360 搜索` };
       } catch (soError) {
+        const failed = `${reason}；${unavailable('360', soError)}`;
         let bingValue = null;
-        try { bingValue = await attemptBing(); } catch {}
+        let bingFailure;
+        try { bingValue = await attemptBing(); } catch (error) { bingFailure = error; }
         if (!bingValue || !looksRelevant(bingValue.results, q)) {
-          // 宁可明确说「搜不到」，也不要把 Bing 的无关结果给她 —— 她会当真、还会转述给群友。
-          // 这条 note 指向一个现在就能用的替代路径：她的 bili_watch 搜索。
+          // Bing 兜底以最终一次返回为准，空页面和不相关的网页应当分开。
+          const stage = !bingValue ? unavailable('Bing', bingFailure)
+            : Array.isArray(bingValue.results) && bingValue.results.length
+              ? 'Bing 结果未通过相关性校验，未采用' : 'Bing 未解析到条目';
           value = {
             query: q,
             provider: 'none',
             results: [],
             fallbackFrom: 'deepseek',
-            note: `${reason}；360 搜索也被反爬拦了（${soError?.message ?? soError}）。现在没有可用的通用搜索：要查 B 站/二次元内容，改用 bili_watch 的 search；要彻底修好，得配一个搜索 API key（DeepSeek 或 Bocha 都行）。`
+            note: `${failed}；${stage}`
           };
         } else {
-          value = { ...bingValue, fallbackFrom: 'deepseek', note: `${reason}；360 不可用，回退 Bing（结果仅供参考）` };
+          value = { ...bingValue, fallbackFrom: 'deepseek', note: `${failed}，已改用 Bing（结果仅供参考）` };
         }
       }
     }
@@ -667,7 +754,7 @@ export async function webSearch(query, options = {}) {
   // 而缓存里存的是**引用**。反过来写（先缓存、后加 note）时，5 分钟内的重复查询会命中
   // 那个没有 note 的旧对象 —— 恰好是模型最容易开始重试的场景（同一句 query 连着问）。
   if (Array.isArray(value.results) && value.results.length === 0) {
-    value = { ...value, note: [value.note, '没有搜到结果（可换个说法/加限定词；仍为空就不要再重复搜索）'].filter(Boolean).join('；') };
+    value = { ...value, note: [value.note, '本次没有搜到结果，不构成对问题的结论。可补充限定词，仍为空就不要再重复搜索。'].filter(Boolean).join('；') };
   }
   // 只在真正发起请求时记账（缓存命中不花钱）
   try {
@@ -679,7 +766,7 @@ export async function webSearch(query, options = {}) {
       ms: Array.isArray(value.results) ? value.results.__ms || 0 : 0
     }, config);
   } catch {}
-  // 同时留一份「搜过什么」，给注入用（缓存命中时也记，因为那是她真实的一次检索）
+  // 与用量账一致，缓存命中已在入口返回，不重复登记。
   try {
     rememberSearchResult({ query: q, provider: value.provider, results: value.results, note: value.note || '' }, config?.memory || {});
   } catch {}
@@ -688,4 +775,73 @@ export async function webSearch(query, options = {}) {
     for (const key of [...cache.keys()].slice(0, cache.size - CACHE_MAX_ENTRIES)) cache.delete(key);
   }
   return value;
+}
+
+// 同一条工具回执只结算一次。阶段只说明收到了什么，不代表已经读懂或核实。
+export const WEB_SEARCH_TOOL_NAME_RE = /^(?:mcp__web-search-safe__)?web_search$/;
+const readTool = /^(?:mcp__web-search-safe__)?web_(search|fetch|image_preview)$/;
+function validSourceUrl(value) {
+  if (typeof value !== 'string') return false;
+  const raw = value.trim();
+  if (!/^https?:\/\/[^/\\\s]/i.test(raw) || /[\\\s\u0000-\u001f]/.test(raw)) return false;
+  try {
+    const u = new URL(raw);
+    return !!u.hostname && !u.username && !u.password && ['https:', 'http:'].includes(u.protocol);
+  } catch { return false; }
+}
+export function settleWebReceipt(seen, { session, call, name, failed, content }) {
+  const kind = readTool.exec(name)?.[1];
+  if (!kind) return null;
+  const hasId = id => (typeof id === 'string' && id.trim()) || Number.isSafeInteger(id);
+  if (!hasId(session) || !hasId(call)) return { stage: 'ignored' };
+  const token = JSON.stringify([kind, String(session), String(call)]);
+  if (seen.has(token)) return { stage: 'ignored' };
+  seen.add(token);
+  if (seen.size > 1000) seen.delete(seen.values().next().value);
+  if (failed || !Array.isArray(content) || content.some(x => x?.isError)) return { stage: 'error' };
+  const unknown = { stage: 'unknown' };
+  if (kind === 'image_preview') {
+    // 只报告本次工具返回了图片。不给经验库转交图字节、网址、搜索词或说明。
+    const isImage = mime => typeof mime === 'string' && /^image\/(png|jpeg|gif|webp)$/i.test(mime);
+    const preview = content.some(b => {
+      if (b?.type !== 'image') return false;
+      const a = b.attachment;
+      if (a) return isImage(a.mediaType) && Number.isSafeInteger(a.bytes) && a.bytes > 0 &&
+        typeof a.attachmentId === 'string' && !!a.attachmentId.trim();
+      return isImage(b.mimeType) && typeof b.data === 'string' && !!b.data.trim();
+    });
+    return preview ? { stage: 'preview' } : unknown;
+  }
+  const block = content[0];
+  if (content.length !== 1 || (block?.type && block.type !== 'text')) return unknown;
+  const text = block?.text ?? block?.content;
+  if (typeof text !== 'string') return unknown;
+  let data;
+  try { data = JSON.parse(text); } catch { return unknown; }
+  if (!data || typeof data !== 'object' || data.isError || data.error) return unknown;
+  for (const prop of ['cached', 'cacheHit']) {
+    if (data[prop] === true) return { stage: 'cached' };
+    if (Object.hasOwn(data, prop) && data[prop] !== false) return unknown;
+  }
+  const one = (v, n) => v.replace(/\s+/g, ' ').trim().slice(0, n);
+  if (kind === 'search') {
+    if (typeof data.provider !== 'string' || !data.provider.trim() ||
+        data.provider.trim().toLowerCase() === 'none' || !Array.isArray(data.results)) return unknown;
+    const rows = data.results.filter(r => typeof r?.title === 'string' && r.title.trim() && validSourceUrl(r.url));
+    if (!rows.length) return { stage: 'empty' };
+    const brief = rows.slice(0, 3).map(row => {
+      const title = one(row.title, 80);
+      const summary = typeof row.snippet === 'string' ? one(row.snippet, 80) : '';
+      return summary ? title + ' — ' + summary : title;
+    }).join(' | ').slice(0, 200);
+    return { stage: 'candidates', source: { kind: 'search', origin: { url: rows[0].url.trim() }, summary: brief } };
+  }
+  if (!Number.isInteger(data.statusCode)) return unknown;
+  if (data.statusCode < 200 || data.statusCode >= 300) return { stage: 'http-error' };
+  if ([204, 205].includes(data.statusCode) || !validSourceUrl(data.url)) return unknown;
+  const mime = data.contentType;
+  if (mime && (typeof mime !== 'string' || !/^(text\/|application\/(?:json|xml|[a-z0-9.-]+\+(?:json|xml))(?:;|$))/i.test(mime))) return unknown;
+  const body = Object.hasOwn(data, 'text') ? data.text : data.body;
+  if (typeof body !== 'string' || !body.trim() || body.includes('\u0000')) return unknown;
+  return { stage: 'document', source: { kind: 'doc', origin: { url: data.url.trim() }, summary: one(body, 200) } };
 }

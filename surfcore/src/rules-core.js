@@ -24,7 +24,12 @@ const SECTIONS = {
 };
 
 function readFileSafe(file) {
-  try { return fs.readFileSync(file, 'utf8'); } catch { return ''; }
+  try { return fs.readFileSync(file, 'utf8'); }
+  catch (err) {
+    // An unreadable rules file is not an empty first-run file.
+    if (err?.code === 'ENOENT' && !fs.existsSync(file)) return '';
+    throw err;
+  }
 }
 
 /** 把文件按「自动区段」切开；没有标记的文件原样返回。 */
@@ -184,3 +189,63 @@ export function pickForgotten(meta, { now = Date.now(), idleDays = 2, minAgeDays
 }
 
 export const __test = { MARKERS, SECTIONS };
+
+// Older classifiers sometimes saved a failed decision as an automatic rule.
+// Revoke only that decision's authority in the read view. Never edit the archive,
+// reinterpret a manual rule, or identify two teachings by a shared prefix.
+export function reviewedRuleView(body, rows, ownerKey, loadRoutes, protectedRule) {
+  const unchanged = { body, rows };
+  if (!body || !ownerKey || ownerKey === 'private:' || !protectedRule || !Array.isArray(rows)) return unchanged;
+  const suspect = rows.filter(r => r?.section === 'owner' && r.source === 'owner' &&
+    r.via === 'private-teaching-route' && r.gate === 'deep-route' &&
+    r.gateReason === 'route_fallback' && r.fromKey === ownerKey &&
+    Number.isSafeInteger(r.addedAt) && r.addedAt > 0 && typeof r.text === 'string' &&
+    r.text.trim() && r.text.length < 80 && !protectedRule.test(r.text)); // route log clips at 80
+  if (!suspect.length) return unchanged;
+  const lines = body.split('\n');
+  const marker = MARKERS.owner;
+  const start = lines.indexOf(marker);
+  if (start < 0 || start !== lines.lastIndexOf(marker)) return unchanged;
+  const routes = loadRoutes();
+  const hide = new Set(), held = new Set();
+  for (const r of suspect) {
+    if (rows.some(other => other !== r && other?.text === r.text)) continue;
+    const same = routes.filter(e => e?.key === ownerKey && e.text === r.text);
+    if (same.length !== 1) continue;
+    const event = same[0];
+    if (event.v !== 1 || event.kind !== 'fallback_hard_rule' || event.confidence !== 0 ||
+        !Number.isSafeInteger(event.at) || event.at > r.addedAt || r.addedAt - event.at > 120000) continue;
+    const date = new Date(r.addedAt);
+    const stamp = '（' + (date.getMonth() + 1) + '/' + date.getDate() + '）';
+    const item = '- ' + r.text.replace(/\s+/g, ' ').trim() + stamp;
+    const i = lines.indexOf(item);
+    if (i <= start || i !== lines.lastIndexOf(item) ||
+        lines.slice(start + 1, i).some(l => /^\s*(?:#|<!--)/.test(l))) continue;
+    hide.add(i);
+    held.add(r);
+  }
+  if (!hide.size) return unchanged;
+  return { body: lines.filter((_, i) => !hide.has(i)).join('\n'), rows: rows.filter(r => !held.has(r)) };
+}
+
+// Share the exact same eligibility check with the prompt delivery audit.
+export function readRuleView(body, rows, ownerKey, stateDir, protectedRule) {
+  try {
+    return reviewedRuleView(body, rows, ownerKey, () => {
+      const source = path.join(stateDir, 'teaching-route-log.jsonl');
+      if (fs.statSync(source).size > 4 * 1024 * 1024) throw new Error('route history needs review');
+      const routes = [];
+      let skipped = false;
+      for (const line of fs.readFileSync(source, 'utf8').split('\n')) {
+        if (!line.trim()) continue;
+        try { routes.push(JSON.parse(line)); }
+        catch (error) {
+          // 只容忍一行没有 JSON 结构的杂字。半条路由有可能是后来确认，不能擅自跳过。
+          if (skipped || /[{}\[\]"\\:]/.test(line)) throw error;
+          skipped = true;
+        }
+      }
+      return routes;
+    }, protectedRule);
+  } catch { return { body, rows }; }
+}

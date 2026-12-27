@@ -2,7 +2,7 @@
 /**
  * 内容沉淀审计（content-audit）—— 只读、确定性规则，不调用模型。
  *
- * 背景（2026-12-02 内容沉淀审计，设计记录见项目历史）：
+ * 背景：内容审计的回顾体检项。
  *   每轮进 prompt 的「规则核心 / 记忆卡」，按需注入的「learn-ledger / teachings / pending-rules」，
  *   以及经验核心的 env-culture / culture，都可能在自动沉淀时混进原话碎片、自省循环、近重复、
  *   开发侧消息和 last-wins 覆盖。早检此前只看规则文件和 teach 遗漏，查不到这些通道。
@@ -51,7 +51,7 @@ const CHAR_DIR = (() => {
     const cur = JSON.parse(fs.readFileSync(path.join(HOME, '.dsh/surfcore/characters/current.json'), 'utf8'));
     if (cur && cur.dir) return String(cur.dir);
   } catch {}
-  return path.join(HOME, '.dsh/surfcore/characters/char-example');
+  return path.join(HOME, '.dsh/surfcore/characters/char-mvrmbhii');
 })();
 const RULES_FILE = process.env.CONTENT_AUDIT_RULES_FILE || path.join(CHAR_DIR, '规则.md');
 const CARD_PROMPT_FILE = process.env.CONTENT_AUDIT_CARD_PROMPT || path.join(CHAR_DIR, 'memory/memory-card-prompt-qq.md');
@@ -536,16 +536,17 @@ function herQuotes(line) {
   for (const m of String(line).matchAll(/她回：([^\n]*)/g)) out.push({ who: '她回', text: m[1] });
   return out;
 }
-// 2026-12-15（task-23）：群版 prompt + 回顾膨胀/空行体检。
-// 阈值取轻量档：当前生产的 8 条回顾 / 7–8 个板块 / 34–38% 回顾占比 / 0 行间空行都通过；
-// 旧事故形态（17 条回顾挤到只剩 2 板块、null 行渲染成行间空行）会报。
+// 2026-12-15（task-23，12-15 18:08 按管理员 10:19 修正）：统一记忆 prompt + 回顾膨胀/空行体检。
+// 新需求：群/私聊同一份通用记忆（含私聊+所有群+所有回顾，带出处）；红线在开口前（群里别把私聊具体内容说出去）。
+// 阈值：回顾上限 8→12、占比 0.6→0.7；旧事故形态（17 条回顾挤到只剩 2 板块、null 行、群私聊两版不一致）会报。
 const MEMORY_PROMPT_LIMITS = Object.freeze({
-  maxRecapLines: 8,
-  maxRecapCharRatio: 0.6,
+  maxRecapLines: 12,
+  maxRecapCharRatio: 0.7,
   minSections: 5,
   maxBlankLinesBetweenBullets: 0,
 });
-// 群版 prompt 里不该出现的私聊回顾标记（digest 私聊标题 / 旧标题）。
+// 统一记忆 header/footer 必带的红线词（不是禁相关话题，是群里不说私聊具体内容、可旁敲侧击）。
+const UNIFIED_REDLINE_RE = /别把私聊[^\n]*说出去/;
 const PRIVATE_RECAP_MARK_RE = /(最近回顾\s*·\s*私聊|昨天你们聊过（私聊）)/;
 const round3 = (n) => Math.round((Number(n) || 0) * 1000) / 1000;
 
@@ -726,6 +727,8 @@ function auditMemory() {
   if (groupRaw.trim()) {
     const g = analyzeMemoryPrompt(groupRaw);
     const privateRecaps = g.recap.filter((b) => PRIVATE_RECAP_MARK_RE.test(b.text));
+    // 12-15 新需求：群版与私聊版应为同一份统一记忆；群版应能读到私聊回顾（不是隔离）。
+    const unified = groupRaw.trim() === raw.trim();
     info.group = {
       ...info.group,
       exists: true,
@@ -741,12 +744,18 @@ function auditMemory() {
       privateRecapLines: privateRecaps.length,
     };
     info.groupPrivateRecapLines = privateRecaps.length;
+    info.group.privateRecapsExpected = true;
+    info.group.unified = unified;
     issues.push(...memoryThresholdIssues(g, 'group'));
-    if (privateRecaps.length) {
-      issues.push(issue('memory_group_private_recap', P1, {
-        count: privateRecaps.length,
-        samples: privateRecaps.slice(0, 3).map((b) => clip(b.text, 180)),
-        reason: '群版 prompt 混入私聊回顾',
+    if (!unified) {
+      issues.push(issue('memory_group_not_unified', P2, {
+        privateRecapLines: privateRecaps.length,
+        reason: '群版与私聊版记忆不是同一份（12-15 新需求：记忆通用，不按房间分开）',
+      }));
+    }
+    if (!UNIFIED_REDLINE_RE.test(groupRaw) || !UNIFIED_REDLINE_RE.test(raw)) {
+      issues.push(issue('memory_header_redline_missing', P2, {
+        reason: '统一记忆 header/footer 缺「别把私聊具体内容说出去」红线',
       }));
     }
   }

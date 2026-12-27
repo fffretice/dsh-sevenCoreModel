@@ -10,9 +10,9 @@
 //   memory/runs/snapshots/<时间戳>/  重建前的旧文件
 import fs from 'node:fs';
 import path from 'node:path';
-// 2026-11-08（task-12）：主题索引也要分视图——群聊注入只列「群里能说」的样本，
-// 私聊样本只在私聊视图的 _index.md 里。来源判断复用 memory-card 的 originKindOf。
-import { canEnterGroupView, isNoteRecord, isPureMediaPlaceholderText, originKindOf, resolveMemoryCardPaths } from './memory-card.js';
+// 2026-12-15（task-38，记忆不分区）：默认/all 统一读全量主题（私聊+所有群），all 带出处；
+// 显式 view='group' 仅保留旧群视角过滤兼容旧调用；来源判断复用 memory-card 的 originKindOf/originBadgeOf。
+import { isNoteRecord, isPureMediaPlaceholderText, originBadgeOf, originKindOf, resolveMemoryCardPaths } from './memory-card.js';
 // 2026-11-22：主题事实行要能标出「这条记忆带图」——指针落回相册路径的逻辑在 memory-media。
 import { DEFAULT_ALBUM_DIR, formatMediaMarker, projectMediaList } from './memory-media.js';
 // 2026-11-29（P1 记忆卡 self 标注）：主题行也要标「谁说的/谁发的」，她自己的记录一律「你自己」——
@@ -23,17 +23,17 @@ import { SELF_SPEAKER_LABEL } from './memory-attribution.js';
 export const CORE_TOPICS = [
   { name: '群友A', keywords: ['群友A'] },
   { name: '头像', keywords: ['头像', 'qlogo', '自拍'] },
-  { name: '学马', keywords: ['学马', '学园偶像大师', '美铃', '千奈', '卡池', 'フェス', '初星'] },
+  { name: '学马', keywords: ['学马', '学园偶像大师', '卡池', 'フェス', '初星'] },
   { name: '群里的规矩', keywords: ['群里别', '不在群里', '别在群里', '私聊', '转述', '规矩', '规则'] },
   { name: '玩闹', keywords: ['啵', '逗', '玩笑', '耍赖', '欺负', '损'] },
   { name: '表情包', keywords: ['表情'] },
-  { name: 'B站和兴趣', keywords: ['B站', 'bili', '视频', '招牌词娘'] },
+  { name: 'B站和兴趣', keywords: ['B站', 'bili', '视频'] },
   { name: '画画', keywords: ['画画', '画一', '画了', '生图', '出图', '画张'] },
   { name: '这台机器', keywords: ['DSH', '助手', '桥接', 'token', '额度'] },
 ];
 
 // 2026-11-22（PM3 fix3 P1-3 兜底）：带 media 但没命中任何核心主题的记录（纯图/图文混排）归到这里。
-// 不加兜底的话，发图人昵称不含核心关键词（如「群友A」）时纯媒体记忆进不了任何主题，
+// 不加兜底的话，发图人昵称不含核心关键词（如「小夜from野指针」）时纯媒体记忆进不了任何主题，
 // 事后 searchTopics 永远搜不到——P0-1 等于白做。
 export const FALLBACK_TOPIC = '看过的图';
 
@@ -488,12 +488,13 @@ export function rebuildTopics(card, memoryDir, now = Date.now()) {
 
 /**
  * 读索引（给提示词注入用）。
- * view='group' 时读群聊视角索引（_index-group.md）：只含群里能说的样本；
- * 文件不存在就返回空——宁可这次没有目录，也不把私聊样本注入群聊。
+ * 2026-12-15（task-38 记忆不分区）：默认 / 'all' / 'private' 都读统一索引 `_index.md`（含私聊+所有群）；
+ * 显式 view='group' 仍保留旧群视角索引 `_index-group.md`（兼容旧调用；bridge 已统一传 'all'）。
+ * 文件不存在就返回空。
  */
 export function readTopicIndex(memoryDir, maxChars = 1200, { view = 'private' } = {}) {
   const paths = resolveTopicPaths(memoryDir);
-  const file = view === 'group' ? paths.indexGroup : paths.index;
+  const file = String(view ?? '').trim().toLowerCase() === 'group' ? paths.indexGroup : paths.index;
   try {
     const text = fs.readFileSync(file, 'utf8').trim();
     return text.length > maxChars ? `${text.slice(0, maxChars)}…` : text;
@@ -505,21 +506,19 @@ export function readTopicIndex(memoryDir, maxChars = 1200, { view = 'private' } 
 /**
  * 列出主题（内存里读，给工具用）。
  *
- * view='private'（默认，向后兼容）：保持原样，列出全部主题及事实条数/最近日期。
- * view='group'：只列有 group/public 事实的主题（facts/latest 也只统计群/public 事实），
- *   复用 readTopic/searchTopics 同一套 buildRecallOriginIndex + isGroupVisibleFactText 判定，
- *   不泄露仅私聊主题的名称/条数/日期；规则档案页（`规则-*.md`）是群安全的行为规则，
- *   且本来就在群目录 `_index-group.md` 的「规矩档案」里，按原样保留（不把规则页当私聊主题隐藏）。
- *   热卡读不到时返回空（fail-closed，不回退私聊目录）。
+ * 2026-12-15（task-38 记忆不分区）：默认 / 'all' / 'private' 统一列出全部主题（私聊+所有群）；
+ * 事实条数/最近日期按全量主题页统计。view='all' 为 bridge 显式统一读取口径（与默认内容一致）。
+ * 显式 view='group' 仍保留旧群视角过滤（只列有 group/public 事实的主题；规则档案页保留；
+ * 热卡读不到时 fail-closed 返回空），仅为兼容旧调用；新代码应传 'all'/不传。
  */
 export function listTopics(memoryDir, { view = 'private' } = {}) {
   const paths = resolveTopicPaths(memoryDir);
-  const groupView = view === 'group';
+  const viewKey = String(view ?? '').trim().toLowerCase();
+  const groupView = viewKey === 'group';
+  const includeSources = !groupView;
   let originIndex = null;
-  if (groupView) {
-    originIndex = buildRecallOriginIndex(memoryDir);
-    if (!originIndex) return [];
-  }
+  if (groupView || includeSources) originIndex = buildRecallOriginIndex(memoryDir);
+  if (groupView && !originIndex) return [];
   try {
     return fs.readdirSync(paths.dir)
       .filter((f) => f.endsWith('.md') && f !== '_index.md' && f !== '_index-group.md')
@@ -533,7 +532,23 @@ export function listTopics(memoryDir, { view = 'private' } = {}) {
           ? allFacts.filter((l) => isGroupVisibleFactText(l.slice(2), originIndex))
           : allFacts;
         if (groupView && !facts.length) return null;
-        return { name, facts: facts.length, latest: facts[0] ? facts[0].slice(2, 12) : '' };
+        const item = { name, facts: facts.length, latest: facts[0] ? facts[0].slice(2, 12) : '' };
+        // 2026-12-15（task-38）：默认/private/all 统一带 sources（各来源出现的条数；可能有同一行多来源）。
+        if (includeSources) {
+          const sources = { private: 0, group: 0, pet: 0, public: 0, old: 0 };
+          if (originIndex) {
+            for (const line of allFacts) {
+              for (const entry of factOriginEntries(line.slice(2), originIndex)) {
+                const key = entry.kind === 'private' || entry.kind === 'group' || entry.kind === 'pet' || entry.kind === 'public'
+                  ? entry.kind
+                  : 'old';
+                sources[key] += 1;
+              }
+            }
+          }
+          item.sources = sources;
+        }
+        return item;
       })
       .filter(Boolean);
   } catch {
@@ -618,13 +633,21 @@ function mediaForFactText(text, index) {
   return projectMediaList(raw, { albumDir: index.albumDir });
 }
 
-// ── 2026-12-14（task-9）：主题正文的群视角过滤（纯 memory-topics 内实现）────────────
-// 主题正文把私聊/群事实混在同一个文件里；review P0-3 只修了 memory-search，qq_memory_topic
-// 仍会把整页（含私聊事实）返回给群会话。这里按「日期+正文」回查热卡补 originKind，
-// 群视角只放行 group/public 事实，并跳过没有来源依据的「摘要 / 手写」段（可能含私聊结论）。
-// 注意：bridge 的 /api/socialV2/memory-topic 还需把 view 传进来（本任务不改 bridge，已列给 root）。
+// ── 2026-12-14（task-9）→ 2026-12-15（task-38）：主题出处索引 ──────────────────
+// 主题正文把私聊/群事实混在同一个文件里。这里按「日期+正文」回查热卡，补 originKind + 出处标签：
+//   · 默认/all/private：统一全文可读；all 用标签给出处；bridge 统一传 all；
+//   · 显式 view='group'：仅保留旧群视角过滤（group/public + 跳过摘要/手写），兼容旧调用。
 const RECALL_ORIGIN_INDEX_CACHE = new Map(); // cardPath -> { mtimeMs,size,ino,ctimeMs,map }
+const ORIGIN_KIND_ORDER = { private: 0, group: 1, pet: 2, public: 3, unknown: 4 };
+const ORIGIN_KIND_LABEL = { private: 'private', group: 'group', pet: 'pet', public: 'public', unknown: 'unknown' };
 
+/**
+ * 2026-12-15（task-38）：出处索引从「只给群视角判 group/public」扩成「kind + 显示标签」。
+ * key = 日期|归一化正文（与 rebuildTopics/media 索引同口径）→ [{kind,label}]；
+ *  - group 旧视角仍只放 kind=group/public；
+ *  - view='all' 用 label 给事实行加【私聊】/【群号·说话人】/【桌宠】/【公开】/【旧记录】。
+ * 同一行在卡里对应多个来源时保留多个 label；无法对上热卡的历史行不硬造出处。
+ */
 function buildRecallOriginIndex(memoryDir) {
   const cardPath = resolveMemoryCardPaths(memoryDir).json;
   let stat = null;
@@ -643,10 +666,14 @@ function buildRecallOriginIndex(memoryDir) {
       const text = factTextOf(record);
       if (!day || !text) continue;
       const key = `${day}|${mediaKeyText(text)}`;
-      const kind = originKindOf(record);
-      const set = map.get(key);
-      if (set) set.add(kind);
-      else map.set(key, new Set([kind]));
+      const kind = ORIGIN_KIND_LABEL[originKindOf(record)] ? originKindOf(record) : 'unknown';
+      const label = originBadgeOf(record);
+      let bucket = map.get(key);
+      if (!bucket) { bucket = []; map.set(key, bucket); }
+      if (!bucket.some((item) => item.label === label)) bucket.push({ kind, label });
+    }
+    for (const bucket of map.values()) {
+      bucket.sort((a, b) => (ORIGIN_KIND_ORDER[a.kind] ?? 9) - (ORIGIN_KIND_ORDER[b.kind] ?? 9) || a.label.localeCompare(b.label));
     }
   } catch {
     return null;
@@ -655,12 +682,28 @@ function buildRecallOriginIndex(memoryDir) {
   return map;
 }
 
-function isGroupVisibleFactText(text, originIndex) {
-  if (!originIndex) return false;
+/** 一行事实正文（去掉 `- ` 前缀/或带完整行）→ 出处条目。 */
+function factOriginEntries(text, originIndex) {
+  if (!originIndex) return [];
   const m = String(text || '').match(/^(\d{4}-\d{2}-\d{2}) (?:\[[a-z]+\] )?(.+)$/);
-  if (!m) return false;
-  const kinds = originIndex.get(`${m[1]}|${mediaKeyText(m[2])}`);
-  return Boolean(kinds && (kinds.has('group') || kinds.has('public')));
+  if (!m) return [];
+  return originIndex.get(`${m[1]}|${mediaKeyText(m[2])}`) || [];
+}
+
+function isGroupVisibleFactText(text, originIndex) {
+  const entries = factOriginEntries(text, originIndex);
+  return entries.some((item) => item.kind === 'group' || item.kind === 'public');
+}
+
+/** 给一行主题事实加出处标签（只给能对上热卡来源的行；摘要/手写/旧行原样）。 */
+function annotateTopicFactLine(line, originIndex) {
+  if (!originIndex || !String(line).startsWith('- ')) return line;
+  const m = String(line).match(/^(- \d{4}-\d{2}-\d{2})((?: \[[a-z]+\])?) ([\s\S]*)$/);
+  if (!m) return line;
+  const entries = factOriginEntries(String(line).slice(2), originIndex);
+  if (!entries.length) return line;
+  const labels = [...new Set(entries.map((item) => item.label))].join('');
+  return `${m[1]}${m[2]} ${labels} ${m[3]}`;
 }
 
 /** 群视角：只留 group/public 事实行；摘要/手写段无来源依据，一并跳过。没有可展示事实则返回 ''。 */
@@ -696,7 +739,11 @@ function filterTopicTextForView(text, memoryDir, view) {
 
 /**
  * 读一个主题的正文。withMedia=true 时在带图的事实行尾加 ` 📎` 标记（只加在内存里，不改文件）。
- * view='group'：只返回群/public 来源事实（供群会话调用；bridge 需传 view，见上方注释）。
+ * 2026-12-15（task-38 记忆不分区）：
+ *   · 默认 / 'private' / 'all'：全文可读（私聊+所有群+摘要/手写）；bridge 统一传 'all'；
+ *   · view='all' 额外给能对上热卡来源的事实行加出处：【私聊】/【群号·说话人】/【群号】/【桌宠】/【公开】/【旧记录】；
+ *     对不上热卡的历史行、摘要/手写段原样保留；
+ *   · 显式 view='group'：保留旧群视角过滤（只 group/public，跳过摘要/手写），仅为兼容旧调用。
  */
 export function readTopic(memoryDir, name, { withMedia = true, albumDir = DEFAULT_ALBUM_DIR, view = 'private' } = {}) {
   const paths = resolveTopicPaths(memoryDir);
@@ -707,30 +754,33 @@ export function readTopic(memoryDir, name, { withMedia = true, albumDir = DEFAUL
   } catch {
     return '';
   }
-  if (view === 'group') {
+  const viewKey = String(view ?? '').trim().toLowerCase();
+  if (viewKey === 'group') {
     text = filterTopicTextForView(text, memoryDir, 'group');
     if (!text.trim()) return '';
   }
-  if (!withMedia) return text;
-  const index = recallMediaIndex(memoryDir, albumDir);
-  if (!index) return text;
-  let touched = false;
+  const allView = viewKey === 'all';
+  const originIndex = allView ? buildRecallOriginIndex(memoryDir) : null;
+  const index = withMedia ? recallMediaIndex(memoryDir, albumDir) : null;
   const lines = text.split('\n').map((line) => {
-    if (!line.startsWith('- ')) return line;
+    const annotated = allView ? annotateTopicFactLine(line, originIndex) : line;
+    if (!index || !line.startsWith('- ')) return annotated;
+    // 媒体索引按原始行（不带出处标签）查；标签只加在展示行上。
     const media = mediaForFactText(line.slice(2), index);
-    if (!media.length) return line;
-    touched = true;
+    if (!media.length) return annotated;
     // 主题正文一行一条事实，只给相册 id（检索结果那边才带真实路径，免得正文被路径撑爆）。
-    return `${line}${formatMediaMarker(media, { withPath: false })}`;
+    return `${annotated}${formatMediaMarker(media, { withPath: false })}`;
   });
-  return touched ? lines.join('\n') : text;
+  return lines.join('\n');
 }
 
 /**
- * 在主题文件里搜关键词，返回 [{ topic, line, media? }]。
+ * 在主题文件里搜关键词，返回 [{ topic, line, media?, origin? }]。
  * media 只在命中记录带图时出现（[{kind, albumId, messageId, desc, path}]），
  * 不带图的命中结构和以前完全一样。
- * view='group'：只搜群/public 来源事实（跳过私聊/摘要/手写）。
+ * 2026-12-15（task-38）：默认/'private'/'all' 搜全部主题（私聊+所有群）；'all' 下命中能对上
+ * 热卡来源时，line 前加【私聊】/【群号·说话人】/... 并多带一个 origin 字段（多个来源用空格连接）。
+ * 显式 view='group' 保留旧群/public 过滤（兼容旧调用）。
  */
 export function searchTopics(memoryDir, query, limit = 12, { withMedia = true, albumDir = DEFAULT_ALBUM_DIR, view = 'private' } = {}) {
   const q = String(query || '').trim();
@@ -739,18 +789,22 @@ export function searchTopics(memoryDir, query, limit = 12, { withMedia = true, a
   const out = [];
   let files = [];
   try {
-    files = fs.readdirSync(paths.dir).filter((f) => f.endsWith('.md'));
+    // 2026-12-15（task-38）：_index / _index-group 是目录不是主题；搜索只搜主题页，避免旧群目录摘要混进 all 结果。
+    files = fs.readdirSync(paths.dir).filter((f) => f.endsWith('.md') && f !== '_index.md' && f !== '_index-group.md');
   } catch {
     return [];
   }
+  const viewKey = String(view ?? '').trim().toLowerCase();
+  const groupView = viewKey === 'group';
+  const allView = viewKey === 'all';
   let mediaIndex; // undefined=还没算; null=算过但没有可用索引
   const getMediaIndex = () => {
     if (mediaIndex === undefined) mediaIndex = withMedia ? recallMediaIndex(memoryDir, albumDir) : null;
     return mediaIndex;
   };
-  let originIndex; // undefined=还没算; 仅 group 视角需要
+  let originIndex; // undefined=还没算; 仅 group / all 视角需要
   const getOriginIndex = () => {
-    if (originIndex === undefined) originIndex = view === 'group' ? buildRecallOriginIndex(memoryDir) : null;
+    if (originIndex === undefined) originIndex = (groupView || allView) ? buildRecallOriginIndex(memoryDir) : null;
     return originIndex;
   };
   for (const f of files) {
@@ -759,10 +813,19 @@ export function searchTopics(memoryDir, query, limit = 12, { withMedia = true, a
     for (const line of body.split('\n')) {
       if (!line.startsWith('- ')) continue;
       if (!line.includes(q)) continue;
-      if (view === 'group' && !isGroupVisibleFactText(line.slice(2), getOriginIndex())) continue;
-      const hit = { topic: f.replace(/\.md$/, ''), line: line.slice(2, 140) };
+      if (groupView && !isGroupVisibleFactText(line.slice(2), getOriginIndex())) continue;
+      const rawLine = line.slice(2, 140);
+      const hit = { topic: f.replace(/\.md$/, ''), line: rawLine };
+      if (allView) {
+        const entries = factOriginEntries(line.slice(2), getOriginIndex());
+        if (entries.length) {
+          const labels = [...new Set(entries.map((item) => item.label))];
+          hit.line = `${labels.join('')} ${rawLine}`;
+          hit.origin = labels.join(' ');
+        }
+      }
       if (withMedia) {
-        const media = mediaForFactText(hit.line, getMediaIndex());
+        const media = mediaForFactText(rawLine, getMediaIndex());
         if (media.length) hit.media = media;
       }
       out.push(hit);

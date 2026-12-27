@@ -245,6 +245,10 @@ export function onTaught(mood, { weight = 0.05, curiosityGain = 0.03 } = {}, now
   }, now);
 }
 /** 把话说清楚了（引用回复、对上号）：小小的社交满足 —— 不是奖励，是「被看懂」的感觉。 */
+export function onSelfDescriptionSaved(mood, now = Date.now()) {
+  return impulse(mood, { mood: 0.006, curiosity: 0.01 }, now);
+}
+
 export function onUnderstood(mood, now = Date.now()) {
   return impulse(mood, { mood: 0.008, social: 0.006 }, now);
 }

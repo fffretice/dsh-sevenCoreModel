@@ -12,6 +12,10 @@ async function fixture(run, cfg = {}) {
     ...cfg,
   } } });
   h.setMode('reserved2');
+  h.api.sessions.prompt = async params => {
+    h.calls.prompts.push(params);
+    return {result:{ok:true,value:{accepted:true}}};
+  };
   const key = 'group:456';
   const st = h.getSocialV2State(key);
   const server = h.startConsoleServer();

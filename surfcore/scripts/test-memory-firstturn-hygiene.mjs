@@ -8,7 +8,7 @@ const ev = (line, reason = 'inject') => ({ line, reason, event: { text: line } }
 const rec = (o = {}) => ({ id: 'm1', text: '普通记录', createdAt: new Date(now).toISOString(), importance: 50, source: 'qq-owner', ...o });
 
 test('首轮兜底：recent-events 优先，无事件时图片兜底，其余 none', () => {
-  const a = pickFirstTurnAux({ eventDecision: ev('【最近群里在聊】香名江实装'), imageDecision: ev('【最近群里在聊】图片事件'), mediaCount: 2 });
+  const a = pickFirstTurnAux({ eventDecision: ev('【最近群里在聊】阿某实装'), imageDecision: ev('【最近群里在聊】图片事件'), mediaCount: 2 });
   assert.equal(a.source, 'recent-events');
   assert.equal(a.reason, 'event');
   const b = pickFirstTurnAux({ eventDecision: ev('', 'no-qualified-event'), imageDecision: ev('【最近群里在聊】图片事件'), mediaCount: 2 });

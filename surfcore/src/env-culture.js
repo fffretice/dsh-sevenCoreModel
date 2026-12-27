@@ -1135,6 +1135,20 @@ export function isEnvCultureEnabled() {
 export function getEnvCultureLine(envLike) {
   try { return singleton?.getInjectionLine(envLike) || ''; } catch { return ''; }
 }
+// 同一环境的两种提示共用一行。模式保持完整，群印象限于接话提示腾出的空间。
+// 只合并两个原入口已经核过范围的输出，不在这里读别处资料或改写结论。
+export function composeEnvHintLine(patternLine, cultureLine) {
+  if (!patternLine) return cultureLine || '';
+  if (!cultureLine) return patternLine;
+  const pattern = patternLine.trim();
+  const culture = cultureLine.trim();
+  if (!culture || !pattern || /[\n\r\u2028\u2029]/u.test(culture + pattern) || pattern.includes(culture)) return patternLine;
+  const extra = '　' + culture;
+  // S92 的常驻群接话段缩短 57 字。保留整句，不能截去否定或限定条件。
+  if (extra.length > 57) return patternLine;
+  return '\n' + pattern + extra + '\n\n';
+}
+
 /** 低峰每日扫描（异步；失败静默，不阻塞唤醒）。 */
 export function runEnvCultureSweep(opts) {
   if (!singleton) return Promise.resolve({ ok: false, reason: 'not_initialized', ran: [] });

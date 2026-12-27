@@ -197,6 +197,7 @@ function normalizeHistoryEntry(raw) {
   return {
     at,
     outcome: String(raw.outcome ?? '').slice(0, 20),
+    contactAt: Number(raw.contactAt) || 0,
     kind: String(raw.kind ?? '').slice(0, 20),
     need: PURPOSE_NEEDS.includes(raw.need) ? raw.need : '',
     action: String(raw.action ?? '').slice(0, 20),
@@ -369,6 +370,7 @@ export function applyPurposeOutcome(state, {
   now = Date.now(),
   config = DEFAULT_PURPOSE_CONFIG,
   outcome = 'sent',
+  contactAt = 0,
   text = '',
   memo = null,
   planned = null,
@@ -378,25 +380,21 @@ export function applyPurposeOutcome(state, {
   state.lastRunAt = now;
   state.lastOutcome = String(outcome ?? 'sent').slice(0, 24);
   state.lastPurpose = clip(memo?.purpose || planned?.text || state.lastPurpose || '', 120);
-  state.lastText = clip(text || state.lastText || '', 200);
+  state.lastText = state.lastOutcome === 'sent' ? clip(text, 200) : '';
   const need = PURPOSE_NEEDS.includes(memo?.need) ? memo.need : (PURPOSE_NEEDS.includes(planned?.need) ? planned.need : '');
   const action = memo?.action || planned?.action || '';
   const emotion = memo?.emotionText ? '' : (planned?.emotion || '');
   state.lastEmotion = String(emotion || planned?.emotion || state.lastEmotion || '').slice(0, 20);
   state.lastEmotionText = clip(memo?.emotionText || state.lastEmotionText || '', 30);
-  // 目标假设记账：这次主动说了/没说，都会影响下一次的置信度；主人回复在 formGoalHypotheses 里结算。
+  // 只有真的发出，目标才算问过。跳过仍按原调度结束、保留历史与驱动回落。
   const goalId = String(planned?.goalId || '').slice(0, 24);
   const goal = goalId ? (Array.isArray(state.goals) ? state.goals : []).find((g) => g?.id === goalId) : null;
   state.lastGoalId = goalId;
-  if (goal && (state.lastOutcome === 'sent' || state.lastOutcome === 'silent')) {
+  if (goal && state.lastOutcome === 'sent' && state.lastText) {
     goal.attempts = Math.min(20, (Number(goal.attempts) || 0) + 1);
     goal.lastActionAt = now;
-    if (state.lastOutcome === 'sent') {
-      if (goal.status === 'hypothesis') goal.status = 'active';
-      goal.confidence = Math.min(0.95, (Number(goal.confidence) || 0.3) + 0.03);
-    } else {
-      goal.confidence = Math.max(0.05, (Number(goal.confidence) || 0.3) - 0.03);
-    }
+    if (goal.status === 'hypothesis') goal.status = 'active';
+    goal.confidence = Math.min(0.95, (Number(goal.confidence) || 0.3) + 0.03);
   }
   // 驱动满足：真发出去了，对应的「想玩/想装/想陪」才会降；没发出去只轻微回落。
   state.drives = satisfyDrives(state.drives, { need, action, outcome: state.lastOutcome });
@@ -438,6 +436,7 @@ export function applyPurposeOutcome(state, {
 
   state.history.push({
     at: now,
+    contactAt: state.lastText && contactAt > 0 && contactAt <= now ? contactAt : 0,
     outcome: state.lastOutcome,
     kind: clip(memo?.kind || planned?.kind || '', 20),
     need,
@@ -1427,29 +1426,49 @@ function mergeGoal(goals, incoming, { fresh = true } = {}) {
   return goals;
 }
 
-const POSITIVE_REPLY_RE = /好|可以|一起|哈哈|笑死|行|来|试试|喜欢|想|当然|没问题|可爱|不错/;
-const NEGATIVE_REPLY_RE = /不要|不想|不用|没空|没兴趣|算了|下次吧|别|忙/;
-function classifyOwnerReply(text) {
-  const raw = String(text ?? '');
-  if (!raw) return 'none';
-  // 先判否定：否则「不想」会先命中正面的「想」。
-  if (NEGATIVE_REPLY_RE.test(raw)) return 'negative';
-  if (POSITIVE_REPLY_RE.test(raw)) return 'positive';
-  return 'neutral';
+// 只结算一次可归属的直接答复。语义复杂或多轮的情况留给主动回合里的模型，
+// 不用某个字、群里一句话、暂时没空或沉默替任何目标增减置信度。
+function directGoalReply(goal, materials, now, contact) {
+  const at = Number(goal.lastActionAt);
+  if (!(at > 0 && at <= now) || Number(goal.lastFeedbackAt) >= at) return '';
+  let replies;
+  let start = at;
+  if (contact) {
+    const sent = Array.isArray(contact.history) && contact.history.findLast((h) => h?.outcome === 'sent');
+    if (!sent?.text || !sent.contactAt || sent.goalId !== goal.id || Number(sent.at) !== at) return '';
+    start = Number(sent.contactAt);
+    if (!(start > 0 && start <= at)) return '';
+    // 使用本次私聊原有的短窗口，避免素材按权重截断、按文本去重、或混入其他会话。
+    const turns = Array.isArray(contact.recent) ? contact.recent : [];
+    const anchor = turns.findLastIndex((m) => m?.isSelf && messageAt(m) > 0 && messageAt(m) <= at);
+    if (anchor < 0 || messageAt(turns[anchor]) !== start) return '';
+    if (messageText(turns[anchor]) !== clip(redactNumbers(sent.text), 220)) return '';
+    replies = [];
+    for (const m of turns.slice(anchor + 1)) {
+      if (m?.isSelf) break;
+      if (!m?.isOwner || !messageAt(m) || m.history || m.forwardIds?.length || m.media?.length) return '';
+      replies.push({ at: messageAt(m), text: messageText(m) });
+    }
+  } else {
+    // 纯逻辑调用方可直接提供单条归属明确的反馈。混合聊天素材不能作答复。
+    replies = (Array.isArray(materials) ? materials : []).filter((m) =>
+      m?.kind === 'owner' && !m.meta?.key && !m.source && Number(m.at) > at);
+  }
+  if (replies.length !== 1) return '';
+  const reply = replies[0];
+  if (!(reply.at > start && reply.at <= Math.min(now, start + 24 * HOUR))) return '';
+  const answer = String(reply.text ?? '').trim().replace(/[。！!]+$/u, '');
+  // 仅完整的肯定或拒绝可改长期目标。反问、引用、解释和转折不猜。
+  if (/^(?:好啊|可以|愿意|没问题)(?:[，, ]+一起聊聊)?$/u.test(answer)) return 'positive';
+  if (/^(?:不要|不想聊这个|别再提这件事|不用了)(?:[，, ]+没空)?$/u.test(answer)) return 'negative';
+  return '';
 }
 
-/** 目标反馈：主人对她主动消息的回复，会改置信度/状态，而不是让猜测永久变成欲望。 */
-export function applyGoalFeedback(goals, materials, now = Date.now()) {
-  const ownerTexts = (Array.isArray(materials) ? materials : [])
-    .filter((m) => m?.kind === 'owner' && Number(m.at) > 0)
-    .sort((a, b) => Number(a.at) - Number(b.at));
-  for (const goal of Array.isArray(goals) ? goals : []) {
-    if (!goal || !goal.attempts || !goal.lastActionAt) continue;
-    // 同一条主人回复只结算一次：上次反馈之后的才算新反馈。
-    const since = Math.max(Number(goal.lastActionAt) || 0, Number(goal.lastFeedbackAt) || 0);
-    const reply = ownerTexts.filter((m) => Number(m.at) > since && Number(m.at) - since <= 24 * HOUR)
-      .map((m) => String(m.text ?? '')).join(' ');
-    const cls = classifyOwnerReply(reply);
+export function applyGoalFeedback(goals, materials, now = Date.now(), contact = null) {
+  const attempted = (Array.isArray(goals) ? goals : []).filter((g) => g?.attempts && g.lastActionAt);
+  if (!contact && attempted.length !== 1) return goals;
+  for (const goal of attempted) {
+    const cls = directGoalReply(goal, materials, now, contact);
     if (cls === 'positive') {
       goal.status = 'confirmed';
       goal.confidence = Math.min(0.95, Number(goal.confidence) + 0.15);
@@ -1460,14 +1479,6 @@ export function applyGoalFeedback(goals, materials, now = Date.now()) {
       goal.confidence = Math.max(0.05, Number(goal.confidence) - 0.25);
       goal.value = Math.max(0.05, Number(goal.value) - 0.1);
       goal.lastFeedbackAt = now;
-    } else if (cls === 'neutral') {
-      goal.confidence = Math.min(0.95, Number(goal.confidence) + 0.02);
-      goal.lastFeedbackAt = now;
-    } else if (Number(goal.attempts) >= 2 && now - since > 24 * HOUR) {
-      // 问过两次都没回音：别追了，慢慢降（记下检查点，避免每轮重复扣）。
-      goal.confidence = Math.max(0.05, Number(goal.confidence) - 0.08);
-      goal.lastFeedbackAt = now;
-      if (goal.confidence < 0.15) goal.status = 'expired';
     }
   }
   return goals;
@@ -1530,6 +1541,7 @@ function personaGoalSpec(need, persona, { now = Date.now(), lastMasterAt = 0, ho
 }
 
 export function formGoalHypotheses({
+  contact = null,
   materials = [],
   goals = [],
   observations = [],
@@ -1550,7 +1562,7 @@ export function formGoalHypotheses({
   const obs = updateObservations(observations, materials, now, query);
   const obsMap = new Map(obs.map((o) => [o.key, o]));
   let list = normalizeGoals(goals, now);
-  list = applyGoalFeedback(list, materials, now);
+  list = applyGoalFeedback(list, materials, now, contact);
   const hoursSinceMaster = lastMasterAt > 0 ? Math.max(0, (now - lastMasterAt) / HOUR) : 24;
   let memoryGoals = 0;
   for (const material of materials) {
@@ -2006,6 +2018,7 @@ function kindLabel(kind) {
  * 目标不是「让她复述素材」，而是让她先形成一个自己的目的，再按目的说话。
  */
 export function buildPurposePrompt({
+  lastOwnerAt = 0,
   now = Date.now(),
   config = DEFAULT_PURPOSE_CONFIG,
   mode = 'reserved2',
@@ -2128,7 +2141,15 @@ export function buildPurposePrompt({
     lines.push('');
   }
 
-  lines.push('【现在做】');
+  const sentAt = Number(recent.at(-1)?.contactAt);
+  const incoming = Number(lastOwnerAt);
+  if (sentAt > 0 && sentAt <= now && incoming > 0 && incoming <= now && incoming !== sentAt) {
+    lines.push(incoming > sentAt
+      ? '上次主动开口后有新私聊。看对方后来实际说了什么，不沿用旧猜测。'
+      : '上次主动开口后还没看到新私聊。没回不说明心情，不必追着要答复。');
+  }
+  lines.push('【现在做】先看最近私聊和眼下的时机。说忙只代表当时，后来重新邀请就看新话。尊重明确的拒绝。');
+  lines.push('有话也可以暂时不打扰。决定跳过时不调用发送工具，只写【目的】无、【状态】跳过。决定联系时再按下面做：');
   lines.push('1) 先在心里选定一个目的：它得是你此刻真的想弄明白 / 想做的事，不是「到点该发消息了」。可以从上面的方向里挑，也可以改写成更像你的说法。');
   lines.push(`2) 按这个目的给${owner}发 1~2 条私聊（只发私聊，不要 @ 人、不要发群）：`);
   lines.push('   - 分享：说具体的那件事 / 那个念头 / 那点🧀（你脑子里刚冒出来的想法），别只发「想你了」；');
@@ -2137,7 +2158,7 @@ export function buildPurposePrompt({
   lines.push('   - 不要每句都提问；不要复述素材原文；不要提群友 QQ 号 / 群号；群友的私事只说事不说人。');
   lines.push('3) 像突然想起来一样自然。不要写「定时 / 机制 / 任务 / 我刚醒 / 系统提示」，也不要说「我刚看到你的消息」（根本没有消息）。');
   if (String(mode) === 'reserved2') {
-    lines.push(`4) 发送方式：必须真的用工具发出去 —— 调用 qq_send_private_message，参数 userId 填 ${uin || '<主人QQ>'}、${token ? `token 填 ${token}、` : 'token 必填、'}message 填你要说的话；也可以用 qq_send_message，key 填 private:${uin || '<主人QQ>'}。只输出文字不会发到 QQ。`);
+    lines.push(`4) 发送方式：只有决定联系时才用工具发出去 —— 调用 qq_send_private_message，参数 userId 填 ${uin || '<主人QQ>'}、${token ? `token 填 ${token}、` : 'token 必填、'}message 填你要说的话；也可以用 qq_send_message，key 填 private:${uin || '<主人QQ>'}。只输出文字不会发到 QQ。`);
   } else {
     lines.push('4) 直接输出你要发的话（当前模式会自动转发），不要解释、不要加引号。');
   }
@@ -2148,7 +2169,7 @@ export function buildPurposePrompt({
   lines.push('【类型】分享 / 索取 / 关心 / 好奇');
   lines.push('【状态】完成 / 待续 / 跳过');
   lines.push('【待续】下次还想追问什么；没有就写「无」');
-  lines.push('如果翻完这些真的没有想说的，不要硬发：写【目的】无、【状态】跳过，然后结束回合。');
+  lines.push('没有想说的或时机不合适，都可以跳过，不要硬发。');
 
   let text = lines.join('\n');
   const max = Math.max(4000, Number(config.promptMaxChars) || DEFAULT_PURPOSE_CONFIG.promptMaxChars);

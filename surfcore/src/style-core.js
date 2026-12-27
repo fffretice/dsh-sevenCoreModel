@@ -267,13 +267,13 @@ export function styleLine(state, { key, at = Date.now(), opts = {} } = {}) {
       })();
       line += `- 最近 ${semiSampleN} 条里，句尾带「（」的 ${semiFlags.filter(Boolean).length} 条`
         + (run >= 3 ? `（最后 ${run} 条连着带）` : '')
-        + `；群里 ${Math.round(otherSemiRatio * 100)}%\n`;
-      line += `  · 「（」是你作为人的习惯，别一起戒——少说空话就行\n`;
+        + `；其他人${bucket.otherN ? `累计 ${bucket.otherN} 条中约 ${Math.round(otherSemiRatio * 100)}%` : '还没有可比记录'}\n`;
+      line += `  · 想想这个句尾传达了什么。玩笑、认真回答和跟着大家复读，语气可以不同。\n`;
     }
     if (isCommenty) {
       // 只报事实，不写「别这样」：把判断权还给她（管理员 11-06 的要求）。
-      line += `- 最近 ${cRecent.length} 条文字里 ${cRecentHits} 条是「看一眼、一句短评价」（短句、不带问、句尾「（」）\n`;
-      line += `  · 可以接人的话、问一句，或者只发个图——不用每件事都评一句\n`;
+      line += `- 最近 ${cRecent.length} 条文字里 ${cRecentHits} 条形式相似（短句、不带问、句尾「（」）\n`;
+      line += `  · 看眼下是在认真说事、接梗还是原样跟读。想想自己有没有要补的。\n`;
       bucket.lastCommentHintAt = at;
     }
   }
@@ -368,7 +368,8 @@ export function exclaimHint(state, { key, level = 0, scene = 'chat', mood = null
   const tailFlags = flags.slice(-6).filter(Boolean);
   // 2026-11-19（review-talk-normal P0）：「2/3 档」是内部术语，她历史上有把内部词
   // （管理员/被拦/白名单）说进群的记录，改成自然说法。
-  const parts = [`这条有点出乎意料`];
+  // 来了新消息不代表发生了意外。保留频次信息，让会话结合前文判断。
+  const parts = [`【当下反应】刚看到、没看懂、和预想不同是几回事。自己感到有趣或意外时，顺着当下的气氛就好`];
   if (tailFlags.length >= 3) parts.push('你最近反应有点密');
   if (recentWords.length) parts.push(`最近用过：${recentWords.slice(-4).join('、')}`);
   return parts.join('。') + '。\n';
@@ -390,3 +391,62 @@ export function summarize(state) {
 }
 
 export const __test = { emptyStyle, normalizeStyle, recordSample, styleLine, summarize, detectExclaim, exclaimHint, recordExclaimOutcome };
+
+// 接话与发前复核共用当前语言风格。调用方提供实际可用的结束动作。
+export function conversationGuidance({ scope, enabled, closeAction }) {
+  return scope === 'group' && enabled
+      ? `【接话】先看谁在跟谁说什么。学过的办法能用，玩笑看这个群、彼此的关系和眼下语气。平时爱闹也有认真的时候。\n熟悉的事半句就够，易混就点明对象。求助就讲清关键，拿不准可查或直说。话说完就收住，半括号留给需要缓和的玩笑，不照搬旧句尾。复读照原样，不加图。别主动交代后台记录、提醒或运行细节，别泄露私密材料。\n双方确实聊完了才用 ${closeAction}。没想说的就听着。\n\n`
+      : scope === 'private' && enabled
+        ? `【接话】对方是想分享、求助、开玩笑，还是只想让你听听？按你们的关系和他此刻的语气来。没想好怎么接，就先听他说完。\n熟悉的事，半句话、一个反应就够，主语可以省。容易弄混就点明对象。问原因做法就讲清关键。照实说，拿不准可核对或说不确定。\n先想一句能自然收住的话。认真听、关心人、答问题时，话说到就够。半括号能帮人听出自嘲或缓和调侃才留，别照着自己的旧句尾写。别主动交代后台记录、提醒或运行细节，别泄露私密材料。\n双方确实聊完了才用 ${closeAction}。这轮没话说，直接停就好。\n\n`
+        : `【接话】先看在跟谁说话，对方想分享、问个明白，还是开个玩笑。想接就接，没想说的可以听着。\n你们都知道的事，接着聊就好。有时一个反应、半句话就够，主语也可以省。几句话连着看，已经说到的地方就收住。\n容易弄混就点明是哪件事。对方想知道原因或做法，就把关键的讲清楚。记得的照实说，拿不准可以核对，也可以说还不确定。\n跟着大家复读时保留原样。平常按自己的语气说。别主动交代后台记录、提醒或运行细节，别泄露私密材料。\n双方确实聊完了才用 ${closeAction}。这轮没话说，直接停就好。\n\n`;
+}
+
+function groupEndingEvidence(drafts, recent, now, echo) {
+  if (drafts.length !== 1 || !Array.isArray(recent)) return {};
+  const draft = String(drafts[0] || '');
+  const other = recent.filter(m => m && m.isSelf === false).slice(-6);
+  const plain = other.filter(m => !m.history && !m.hasMedia && !m.media?.length && !m.hasForward
+    && !m.quote && !m.replyToMessageId && !m.quoteTargetIsSelf && m.kind !== 'poke'
+    && m.time > 0 && m.time <= now && now - m.time <= echo.windowMs
+    && typeof m.text === 'string' && m.text.trim() && !/^[\[【]|[\r\n]/.test(m.text)
+    && String(m.userId || m.senderId || '').trim());
+  const latest = other.at(-1);
+  const speakers = rows => new Set(rows.map(m => String(m.userId || m.senderId).trim())).size;
+  if (!latest || recent.at(-1) !== latest || plain.at(-1) !== latest || speakers(plain) < echo.minSenders) return {};
+  const original = latest.text;
+  if (original.length >= echo.minChars && original.length <= echo.maxChars
+      && speakers(plain.filter(m => m.text === original)) >= echo.minSenders) {
+    if (draft === original) return { exact: true };
+    if (draft === original + '（' || draft === original + '(') return { extra: true };
+  }
+  if (!/[（(]\s*$/.test(draft) || !/[^（(\s]/.test(draft) || plain.length < 3
+      || plain.some(m => /[（(]\s*$/.test(m.text))) return {};
+  return { contrast: true };
+}
+// 下一稿只认同一场合、非点名非引用的相同正文。只返回临时摘要和时间。
+export function reviewGroupStyle({ drafts, recent, directed, bucket, previous = {}, now, digest, echo }) {
+  const { retry, ...next } = previous;
+  const done = (hint = '', preserve = false) => ({ next, hint, preserve });
+  const single = !directed && drafts.length === 1;
+  const draft = single ? String(drafts[0]).trim() : '';
+  const scene = single ? groupEndingEvidence(drafts, recent, now, echo) : {};
+  if (scene.exact || (single && retry && now >= retry.at && now - retry.at < 90000 && retry.signatures.includes(digest(draft)))) {
+    return done('', true);
+  }
+  if (now - (previous.lastHold || 0) < 10 * 60 * 1000) return done();
+  const flags = bucket?.recentSemiFlags?.slice(-6) || [];
+  const contrast = scene.contrast && now - (previous.lastTone || 0) >= STYLE_DEFAULTS.minIntervalMs &&
+    flags.length === 6 && flags.filter(Boolean).length >= 4 && flags.slice(-3).every(Boolean);
+  if (scene.extra || contrast) {
+    if (contrast) next.lastTone = now;
+    next.lastHold = now;
+    next.retry = { at: now, signatures: [digest(draft), digest(draft.replace(/[（(]$/, '').trim())] };
+    return done(scene.extra ? '【说话前检查】刚才几个人发的是同一句。想跟读就照原句发，字和标点都保留，别补图。若在另开玩笑，按你的本意说。'
+      : '【说话前检查】最近记录里你连着用了半括号，刚才几句群友没用。先读一遍自然收住的版本。少了它意思也一样，就发干净那句。确实靠它传玩笑或缓和语气，可以保留。不用改成问句或配图。');
+  }
+  const comments = bucket?.recentCommentFlags?.slice(-6) || [];
+  const hits = comments.filter(Boolean).length;
+  if (comments.length < 6 || hits < 4 || !drafts.some(t => isCommentyText(String(t || '').trim()))) return done();
+  next.lastHold = now;
+  return done(`【说话前检查】你最近 6 条里有 ${hits} 条是「看一眼、一句短评价」，这条也是同型。想想要接的是谁、哪件事。已经说到就收住，确实想跟着玩就按本意说。`);
+}

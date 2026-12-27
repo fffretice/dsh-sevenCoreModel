@@ -87,7 +87,7 @@ const limit = 60;
   const links = readJsonl(linksFile);
   assert.ok(observations.length >= r.observationsAdded, `observations 文件应有新增行，实际 ${observations.length}`);
   const targetObs = observations.find((o) => String(o.sourceRef || '').includes('deadbeefdeadbeefdeadbeefdeadbeef'));
-  assert.ok(targetObs, `08:57 美铃图应进观察：${observations.slice(0, 3).map((o) => o.sourceRef).join(',')}`);
+  assert.ok(targetObs, `08:57 示例角色图应进观察：${observations.slice(0, 3).map((o) => o.sourceRef).join(',')}`);
   assert.match(targetObs.envKey, /^env:[a-f0-9]{16}$/, '私聊来源观察的 envKey 应是 HMAC');
   assert.ok(String(targetObs.caption).includes('blue hair'), 'caption 应来自相册（500M 英文描述）');
   assert.ok(String(targetObs.context).includes('这是群友A'), `context 应含「这是群友A」：${targetObs.context}`);
@@ -104,7 +104,7 @@ const limit = 60;
   assert.equal(crypto.createHash('md5').update(fs.readFileSync(path.join(albumDir, 'index.json'))).digest('hex'), albumIndexHash, '相册索引不得改动');
   assert.equal(crypto.createHash('md5').update(fs.readFileSync(path.join(albumDir, targetEntry.file))).digest('hex'), albumFileHash, '相册图片不得改动');
   assert.equal(crypto.createHash('md5').update(fs.readFileSync(path.join(stateDir, 'social-v2.json'))).digest('hex'), socialHash, '聊天状态（social-v2）不得改动');
-  ok(`--yes：新增 observations ${r.observationsAdded} / media-links ${r.linksAdded}；08:57 美铃图进观察且 context 含「这是群友A」；隐私 0 明文；相册未动`);
+  ok(`--yes：新增 observations ${r.observationsAdded} / media-links ${r.linksAdded}；08:57 示例角色图进观察且 context 含「这是群友A」；隐私 0 明文；相册未动`);
 }
 
 // ── 3. 幂等：第二次 --yes 新增 0，且自动备份 ─────────────────────────────────

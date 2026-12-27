@@ -23,7 +23,7 @@ import {
   maintainMemoryCard, markOwnerNotified, memoryCardStatus, mergeMemories, needsDailyDecay, normalizeMemoryCardConfig,
   readAllFullRecords, recallFullMemory, renderFullMemoryCard, renderMemoryCard,
   saveFullMemoryCard, saveMemoryCardOutputs, shouldNotifyOwner,
-} from '../../../src/memory-card.js?rev=20261025-pet-memory2';
+} from '../../../src/memory-card.js?rev=20261220-current-evidence';
 
 const EMPTY_CONFIG = normalizeMemoryCardConfig({});
 const TICK_MS = 10 * 60 * 1000;
@@ -485,7 +485,7 @@ export function memoryCardPromptBlock(platform = 'bili') {
 }
 
 /** 容量告警：同一档 12 小时只通知一次；只私聊管理员，不发群。 */
-export function notifyOwnerIfNeeded({ callBridge, log = () => {}, config = memoryCardConfig(), now = Date.now() } = {}) {
+export function notifyOwnerIfNeeded({ callBridge, manual = false, log = () => {}, config = memoryCardConfig(), now = Date.now() } = {}) {
   // 和写卡共用同一条串行链：通知成功后会写 alerts.lastNotified，
   // 不能拿「通知前读到的旧卡」覆盖掉期间维护新增的记忆。
   return serialize(async () => {
@@ -497,13 +497,16 @@ export function notifyOwnerIfNeeded({ callBridge, log = () => {}, config = memor
     if (!shouldNotifyOwner(card, level, now)) return { ok: true, skipped: 'cooldown' };
     if (typeof callBridge !== 'function') return { ok: false, error: '桥接控制不可用' };
     const result = await callBridge('/api/memory-card/notify', {
+      timeoutMs: 20_000,
       method: 'POST',
-      body: { level, chars: status.chars, maxChars: status.maxChars, percent: status.percent },
+      body: { level, chars: status.chars, maxChars: status.maxChars, percent: status.percent, manual },
     });
-    if (!result.ok) {
+    if (!result.ok || result.data?.ok !== true) {
       log(`记忆卡告警通知失败：${result.data?.error ?? result.error ?? `HTTP ${result.status}`}`);
       return { ok: false, error: result.data?.error ?? result.error ?? `HTTP ${result.status}` };
     }
+    // 跳过、退避不等于实际送达，不改卡，也不占用下一次真实告警的通知窗口。
+    if (result.data?.skipped) return { ok: true, skipped: result.data.skipped, notified: false };
     markOwnerNotified(card, level, now);
     card.alerts.notifiedAt = new Date(now).toISOString();
     writeJsonAtomic(pathsNow().json, card);
